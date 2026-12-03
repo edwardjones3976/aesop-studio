@@ -1449,9 +1449,12 @@ async function bootData() {
     banner(e.message, "bad");
     return;
   }
-  const last = localStorageGet("aesop.project");
-  if (last && S.projects.some((p) => p.id === last)) await openProject(last);
-  else if (!S.projects.length) renderWelcome(); else await openProject(S.projects[0].id);
+  if (!S.global && S.tab === "arena") await openArena(); // opened while startup requests were pending: keep it, now with routes and projects
+  else {
+    const last = localStorageGet("aesop.project");
+    if (last && S.projects.some((p) => p.id === last)) await openProject(last);
+    else if (!S.projects.length) renderWelcome(); else await openProject(S.projects[0].id);
+  }
   if (recovered) banner(recovered);
 }
 
