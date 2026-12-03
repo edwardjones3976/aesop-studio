@@ -121,20 +121,26 @@ class TestSupervision(Base):
             self.assertEqual(len(out.encode("utf-8")), len(text.encode("utf-8")))
             self.assertNotIn("[output truncated at limit]", out)
 
-        # Concurrent supervisor tasks each keep their own bounded log and persisted result
-        # (BIGOUT fixture streams 3 MB, over the 2 MiB ceiling, so every saved reply is marked).
-        tids = [self.sup.create(self.p, "simulated", "BIGOUT", mode="chat", timeout=60) for _ in range(3)]
-        results = [wait(self.sup, tid, timeout=120) for tid in tids]
+        # Concurrent supervisor tasks: each checkpoint persists its own near-ceiling final
+        # reply in full. The FULLREPLY fixture writes a ~2 MiB payload to last_file (which the
+        # supervisor prefers for checkpoint["result"]), so the persisted bytes are asserted
+        # exactly -- they must survive intact, unmarked, with no clipping mistaken for complete.
+        n = MAX_OUTPUT_BYTES - 1024
+        expected = "x" * n
+        os.environ["AESOP_SIM_FULLREPLY_BYTES"] = str(n)
+        try:
+            tids = [self.sup.create(self.p, "simulated", "FULLREPLY", mode="chat", timeout=60) for _ in range(3)]
+            results = [wait(self.sup, tid, timeout=120) for tid in tids]
+        finally:
+            os.environ.pop("AESOP_SIM_FULLREPLY_BYTES", None)
         for t in results:
             self.assertEqual(t["state"], "COMPLETED")
-            self.assertLess(os.path.getsize(t["output_path"]), MAX_OUTPUT_BYTES + 512)
-            self.assertIn("[output truncated at limit]", Path(t["output_path"]).read_text(encoding="utf-8")[-60:])
-            # The subprocess-lane checkpoint holds the short status reply; the full
-            # 3 MB reply persists (bounded, marked) in the task log asserted above.
             cp = json.loads(t["checkpoint"])
-            result_text = cp.get("result", "")
-            self.assertLessEqual(len(result_text.encode("utf-8")), MAX_OUTPUT_BYTES)
-            self.assertNotIn("[output truncated at limit]", result_text)
+            self.assertEqual(cp.get("result"), expected)
+            self.assertEqual(len(cp["result"].encode("utf-8")), n)
+            self.assertNotIn("[output truncated at limit]", cp["result"])
+            self.assertFalse(cp.get("output_truncated"))
+        self.assertEqual(len({t["output_path"] for t in results}), 3)
         self.assertEqual(len({t["output_path"] for t in results}), 3)
 
     def test_oversized_saved_reply_is_explicitly_marked(self):  # issue #8: never silently present clipped as complete
