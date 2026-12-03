@@ -2,7 +2,7 @@ param([int]$Port = 0, [string]$Data = (Join-Path $env:LOCALAPPDATA "AesopStudio"
 # Stops the Studio server that owns this data directory, using the pid the server recorded itself.
 # -Port is accepted for older callers and ignored: the server records its own port.
 . (Join-Path $PSScriptRoot "scripts\studio-common.ps1")
-$files = "server.pid", "server.port", "launch-link.txt" | ForEach-Object { Join-Path $Data $_ }
+$files = "server.pid", "server.port", "launch-link.txt", "relogin.request" | ForEach-Object { Join-Path $Data $_ }
 $state = Get-StudioState $Data
 $srv = if ($state.Pid) { Get-CimInstance Win32_Process -Filter "ProcessId=$($state.Pid)" -ErrorAction SilentlyContinue }
 if (-not $srv -or $srv.CommandLine -notmatch 'aesop_studio') {

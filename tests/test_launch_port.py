@@ -2,7 +2,10 @@
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
@@ -159,6 +162,86 @@ class TestPortClaim(unittest.TestCase):
         srv = make_server(str(self.tmp / "c"), self.port, tries=1)  # same data dir: lock must be free again
         srv.server_close()
         srv.app._instance_lock.close()
+
+
+class TestMakeServerFallback(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aesop-port-fb-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_port_zero_sets_actual_bound_port(self):
+        srv = make_server(str(self.tmp / "z"), 0, tries=1)
+        try:
+            actual = srv.server_address[1]
+            self.assertGreater(actual, 0)
+            self.assertEqual(srv.app.port, actual)
+            self.assertIn(f"127.0.0.1:{actual}", srv.app.allowed_hosts())
+        finally:
+            srv.server_close()
+            srv.app._instance_lock.close()
+
+    def test_fallback_ephemeral_recovers_when_scan_window_is_busy(self):
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name == "nt":
+            holder.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        self.addCleanup(holder.close)
+        busy = holder.getsockname()[1]
+
+        with self.assertRaises(PortUnavailableError):
+            make_server(str(self.tmp / "strict"), busy, tries=1, fallback_ephemeral=False)
+
+        srv = make_server(str(self.tmp / "fb"), busy, tries=1, fallback_ephemeral=True)
+        try:
+            self.assertNotEqual(srv.app.port, busy)
+            self.assertEqual(srv.app.port, srv.server_address[1])
+            self.assertGreater(srv.app.port, 0)
+            self.assertIn(f"127.0.0.1:{srv.app.port}", srv.app.allowed_hosts())
+        finally:
+            srv.server_close()
+            srv.app._instance_lock.close()
+
+    def test_cli_startup_clears_stale_relogin_request(self):
+        data_dir = self.tmp / "cli"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        relogin = data_dir / "relogin.request"
+        relogin.write_text("1", encoding="utf-8")
+        env = dict(os.environ, AESOP_PROBE_OFFLINE="1", AESOP_SIMULATED_ROUTE="1")
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-m", "aesop_studio", "--port", "0", "--data", str(data_dir)],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            link_file = data_dir / "launch-link.txt"
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not link_file.is_file():
+                if proc.poll() is not None:
+                    self.fail(f"server exited early ({proc.returncode}): {proc.stderr.read()}")
+                time.sleep(0.1)
+            self.assertTrue(link_file.is_file(), "launch-link.txt was not written")
+            first_link = link_file.read_text(encoding="utf-8").strip()
+            self.assertFalse(relogin.exists(), "stale relogin.request should be cleared on startup")
+            bound_port = int((data_dir / "server.port").read_text(encoding="utf-8").strip())
+            self.assertGreater(bound_port, 0)
+            self.assertTrue(first_link.startswith(f"http://127.0.0.1:{bound_port}/login?code="))
+            # Wait past relogin_watch's 0.5s tick to verify the fresh link was not invalidated.
+            time.sleep(0.8)
+            self.assertEqual(link_file.read_text(encoding="utf-8").strip(), first_link)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

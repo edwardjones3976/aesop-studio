@@ -15,12 +15,22 @@ function Test-StudioPort([int]$Port) {
   } catch { return $false }
 }
 
+function Read-IntFile([string]$Path) {
+  if (-not (Test-Path $Path)) { return 0 }
+  $raw = Get-Content $Path -Raw -ErrorAction SilentlyContinue
+  if ([string]::IsNullOrWhiteSpace($raw)) { return 0 }
+  $n = 0
+  if ([int]::TryParse($raw.Trim(), [ref]$n)) { return $n }
+  return 0
+}
+
 function Get-StudioState([string]$Data) {
   # Returns @{ Running; Port; Pid } for the Studio that owns this data directory.
   $portFile = Join-Path $Data "server.port"
   $pidFile = Join-Path $Data "server.pid"
-  $port = if (Test-Path $portFile) { [int](Get-Content $portFile -Raw).Trim() } else { 0 }
-  $procId = if (Test-Path $pidFile) { [int](Get-Content $pidFile -Raw).Trim() } else { 0 }
-  $running = $port -gt 0 -and (Test-StudioPort $port)
+  $port = Read-IntFile $portFile
+  $procId = Read-IntFile $pidFile
+  $pidAlive = ($procId -gt 0) -and [bool](Get-Process -Id $procId -ErrorAction SilentlyContinue)
+  $running = $port -gt 0 -and $pidAlive -and (Test-StudioPort $port)
   return @{ Running = $running; Port = $port; Pid = $procId }
 }

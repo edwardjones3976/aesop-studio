@@ -960,28 +960,35 @@ class StudioHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def make_server(data_dir: str, port: int, tries: int = 1) -> ThreadingHTTPServer:
+def make_server(data_dir: str, port: int, tries: int = 1, fallback_ephemeral: bool = False) -> ThreadingHTTPServer:
     """Bind the first free port in [port, port + tries). The data-directory lock is taken first, as before.
 
     On Windows, advance past both in-use ports and excluded ranges (Hyper-V / HTTP.sys): those fail the
     exclusive bind with WinError 10013 ("access permissions") rather than address-in-use. Attempts never
-    exceed TCP port 65535.
+    exceed TCP port 65535. When fallback_ephemeral is True and every port in the scan window fails, ask
+    the OS for any free loopback port (127.0.0.1:0) instead of failing startup.
     """
     app = App(data_dir, port)
     handler = type("BoundHandler", (Handler,), {"app": app})
     errors = []
     start = max(0, int(port))
     stop = min(start + max(1, tries), 65536)
+    srv = None
     for p in range(start, stop):
         try:
             srv = StudioHTTPServer((HOST, p), handler)
             break
         except OSError as e:
             errors.append(f"{p}: {e.strerror or e}")
-    else:
+    if srv is None and fallback_ephemeral and start != 0:
+        try:
+            srv = StudioHTTPServer((HOST, 0), handler)
+        except OSError as e:
+            errors.append(f"0: {e.strerror or e}")
+    if srv is None:
         app._instance_lock.close()
         raise PortUnavailableError("no free loopback port (" + "; ".join(errors) + ")")
-    app.port = p
+    app.port = srv.server_address[1]
     srv.daemon_threads = True
     srv.app = app
     return srv
@@ -996,29 +1003,31 @@ def main(argv=None):
                     help="if --port is busy, try this many consecutive ports in total")
     a = ap.parse_args(argv)
     try:
-        srv = make_server(a.data, a.port, a.port_tries)
+        srv = make_server(a.data, a.port, a.port_tries, fallback_ephemeral=a.port_tries > 1)
     except (InstanceLockError, PortUnavailableError) as e:
         print(f"Aesop Studio not started: {e}", file=sys.stderr)
         raise SystemExit(2)
     a.port = srv.app.port
     # The launchers read these instead of netstat: Windows sometimes hides a listener's owner, and the Store python
     # alias is a launcher stub whose pid is not the server's.
-    pid_file, port_file = Path(a.data) / "server.pid", Path(a.data) / "server.port"
+    data_path = Path(a.data)
+    pid_file, port_file = data_path / "server.pid", data_path / "server.port"
+    link_file, relogin_file = data_path / "launch-link.txt", data_path / "relogin.request"
+    # Clear any stale relogin.request before writing launch-link.txt so relogin_watch cannot invalidate the fresh code.
+    relogin_file.unlink(missing_ok=True)
     pid_file.write_text(str(os.getpid()), encoding="utf-8")
     port_file.write_text(str(a.port), encoding="utf-8")
     url = f"http://127.0.0.1:{a.port}/login?code={srv.app.login_code}"
-    link_file = Path(a.data) / "launch-link.txt"
     link_file.write_text(url, encoding="utf-8")
     print(f"Aesop Studio listening on http://127.0.0.1:{a.port} (loopback only)")
     print(f"One-time launch link written to {link_file}")
 
     def relogin_watch():
-        req = Path(a.data) / "relogin.request"
         while True:
             time.sleep(0.5)
-            if req.exists():
+            if relogin_file.exists():
                 try:
-                    req.unlink()
+                    relogin_file.unlink()
                 except OSError:
                     continue
                 srv.app.login_code = secrets.token_urlsafe(24)  # previous unused code is invalidated
@@ -1032,9 +1041,8 @@ def main(argv=None):
                 print(f"background verification pass failed: {type(e).__name__}")
             time.sleep(600)
 
-    import threading as _threading
-    _threading.Thread(target=relogin_watch, daemon=True).start()
-    _threading.Thread(target=reverify_watch, daemon=True).start()
+    threading.Thread(target=relogin_watch, daemon=True).start()
+    threading.Thread(target=reverify_watch, daemon=True).start()
     if srv.app.reconciled:
         print(f"Reconciled {len(srv.app.reconciled)} unfinished task(s) from the previous run.")
     try:
@@ -1043,7 +1051,7 @@ def main(argv=None):
         srv.app.browser.stop()
         pass
     finally:
-        for f in (link_file, pid_file, port_file):
+        for f in (link_file, pid_file, port_file, relogin_file):
             f.unlink(missing_ok=True)
 
 
