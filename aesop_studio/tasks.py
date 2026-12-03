@@ -28,7 +28,7 @@ from .security import redact
 from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
-MAX_OUTPUT_BYTES = 512 * 1024
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # production full-reply capture ceiling (was 512 KiB; issue #8)
 READ_CHUNK = 64 * 1024
 DEFAULT_TIMEOUT = 15 * 60
 SNAPSHOT_LIMIT = 5000

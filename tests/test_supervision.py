@@ -18,7 +18,7 @@ from aesop_studio import ledger, openai_api, providers  # noqa: E402
 from aesop_studio.server import App, InstanceLockError  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import CHAT_DIR_PREFIX, TERMINAL, Supervisor, diff_snapshots, snapshot  # noqa: E402
+from aesop_studio.tasks import CHAT_DIR_PREFIX, MAX_OUTPUT_BYTES, TERMINAL, _RedactingLog, Supervisor, diff_snapshots, snapshot  # noqa: E402
 
 
 def wait(sup, tid, timeout=40):
@@ -61,11 +61,72 @@ class TestSupervision(Base):
         self.assertIn("timed out", t["error"])
         self.assertLess(time.time() - t0, 20)
 
-    def test_output_is_bounded_without_newlines(self):  # stability-08 / security-07
+    def test_output_is_bounded_without_newlines(self):  # stability-08 / security-07; issue #8 ceiling
         t = wait(self.sup, self.sup.create(self.p, "simulated", "BIGOUT", mode="chat", timeout=60))
         size = os.path.getsize(t["output_path"])
-        self.assertLess(size, 600 * 1024)
+        self.assertLess(size, MAX_OUTPUT_BYTES + 512)
         self.assertIn("[output truncated at limit]", Path(t["output_path"]).read_text(encoding="utf-8")[-60:])
+
+    def test_redacting_log_boundary_just_below_at_and_above_limit(self):  # issue #8
+        # Just below the ceiling: full reply captured, no truncation marker.
+        # Fill with space-separated payloads so the settled prefix flushes promptly.
+        payload = ("word " * ((MAX_OUTPUT_BYTES - 2) // 5))  # one byte below the ceiling
+        log = _RedactingLog(str(self.tmp / "below.log"))
+        log.write(payload)
+        log.close()
+        out_below = Path(self.tmp / "below.log").read_text(encoding="utf-8")
+        self.assertEqual(len(out_below.encode("utf-8")), len(payload.encode("utf-8")))
+        self.assertNotIn("[output truncated at limit]", out_below)
+
+        # Exactly at the ceiling: captured in full with no marker.
+        exact = "word " * (MAX_OUTPUT_BYTES // 5)
+        log = _RedactingLog(str(self.tmp / "exact.log"))
+        log.write(exact)
+        log.close()
+        out_exact = Path(self.tmp / "exact.log").read_text(encoding="utf-8")
+        self.assertEqual(len(out_exact.encode("utf-8")), len(exact.encode("utf-8")))
+        self.assertNotIn("[output truncated at limit]", out_exact)
+
+        # Above the ceiling: capped at the byte limit with a visible truncation marker.
+        above = "word " * ((MAX_OUTPUT_BYTES + 4096) // 5)
+        log = _RedactingLog(str(self.tmp / "above.log"))
+        log.write(above)
+        log.close()
+        out_above = Path(self.tmp / "above.log").read_text(encoding="utf-8")
+        self.assertLessEqual(len(out_above.encode("utf-8")), MAX_OUTPUT_BYTES + 64)
+        self.assertIn("[output truncated at limit]", out_above)
+
+    def test_concurrent_replies_each_get_full_ceiling_headroom(self):  # issue #8
+        # Three concurrent log streams (interleaved fragments) prove each reply has independent headroom.
+        payloads = [f"reply-{i} " + ("word " * ((MAX_OUTPUT_BYTES - 16) // 5)) for i in range(3)]
+
+        def emit(i):
+            log = _RedactingLog(str(self.tmp / f"concurrent-{i}.log"))
+            text = payloads[i]
+            for j in range(0, len(text), 4096):
+                log.write(text[j:j + 4096])
+            log.close()
+
+        threads = [threading.Thread(target=emit, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        for i, text in enumerate(payloads):
+            out = Path(self.tmp / f"concurrent-{i}.log").read_text(encoding="utf-8")
+            self.assertEqual(out, text)
+            self.assertNotIn("[output truncated at limit]", out)
+
+        # Concurrent supervisor tasks each keep their own bounded log and result (BIGOUT = 3 MB fixture).
+        tids = [self.sup.create(self.p, "simulated", "BIGOUT", mode="chat", timeout=60) for _ in range(3)]
+        results = [wait(self.sup, tid, timeout=120) for tid in tids]
+        for t in results:
+            self.assertEqual(t["state"], "COMPLETED")
+            self.assertLess(os.path.getsize(t["output_path"]), MAX_OUTPUT_BYTES + 512)
+            self.assertIn("[output truncated at limit]", Path(t["output_path"]).read_text(encoding="utf-8")[-60:])
+            result_text = json.loads(t["checkpoint"]).get("result", "")
+            self.assertLessEqual(len(result_text.encode("utf-8")), MAX_OUTPUT_BYTES)
+        self.assertEqual(len({t["output_path"] for t in results}), 3)
 
     def test_chat_sandbox_removed_and_raw_last_file_deleted(self):  # stability-17 / security-08
         t = wait(self.sup, self.sup.create(self.p, "simulated", "hello", mode="chat"))
