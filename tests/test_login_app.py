@@ -3,8 +3,11 @@ import importlib.util
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
@@ -188,6 +191,111 @@ class TestLoginApp(unittest.TestCase):
             self.assertEqual(login_app.main([]), 0)
             m_gui.assert_called_once()
         self.assertTrue((tmp / "login_app.log").is_file())
+
+    def test_clean_stale_state_creates_and_holds_server_lock_during_cleanup(self):
+        tmp = self._patch_data()
+        self.assertFalse((tmp / "server.lock").exists())
+        for name in ("server.pid", "server.port", "launch-link.txt", "relogin.request"):
+            (tmp / name).write_text("stale", encoding="utf-8")
+
+        lock_states: list[bool] = []
+        orig_unlink = Path.unlink
+
+        def checking_unlink(path_self: Path, *args, **kwargs):
+            if path_self.parent == tmp and path_self.name in ("server.pid", "server.port", "launch-link.txt", "relogin.request"):
+                lock_states.append(login_app._data_dir_locked())
+            return orig_unlink(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=checking_unlink):
+            self.assertTrue(login_app.clean_stale_state())
+
+        self.assertTrue((tmp / "server.lock").is_file())
+        self.assertEqual(len(lock_states), 4)
+        self.assertTrue(all(lock_states), "server.lock must remain held during every unlink")
+        self.assertFalse(login_app._data_dir_locked(), "server.lock must be released after cleanup")
+
+    def test_invalid_port_tries_defers_to_guarded_startup_error_handler(self):
+        tmp = self._patch_data()
+        for bad in ("", "not-a-number", "0"):
+            with mock.patch.dict(os.environ, {"AESOP_PORT_TRIES": bad}, clear=False):
+                # Importing login_app must not raise on bad env values.
+                spec = importlib.util.spec_from_file_location("aesop_login_app_bad_env", _ROOT / "tools" / "login_app.py")
+                mod = importlib.util.module_from_spec(spec)
+                assert spec and spec.loader
+                spec.loader.exec_module(mod)
+                with mock.patch.object(mod, "DATA", tmp), \
+                     mock.patch.object(mod, "run_gui") as m_gui, \
+                     mock.patch.object(mod, "_show_fatal_error", wraps=mod._show_fatal_error) as m_err:
+                    # Avoid MessageBoxW popup on Windows runners; still log via _log_launcher_error.
+                    if os.name == "nt":
+                        with mock.patch.object(mod.ctypes.windll.user32, "MessageBoxW", return_value=1):
+                            rc = mod.main([])
+                    else:
+                        rc = mod.main([])
+                    self.assertEqual(rc, 1)
+                    m_gui.assert_not_called()
+                    m_err.assert_called_once()
+                    self.assertIn("AESOP_PORT_TRIES", m_err.call_args[0][0])
+        self.assertTrue((tmp / "login_app.log").is_file())
+
+    def test_start_server_locked_wait_ignores_stale_link_until_studio_pid_validates(self):
+        tmp = self._patch_data()
+        lock = _lock_data_dir(str(tmp))
+        self.addCleanup(lock.close)
+        # Stale link left over from a previous crashed run while replacement holds server.lock.
+        (tmp / "launch-link.txt").write_text("http://127.0.0.1:8765/login?code=stale", encoding="utf-8")
+
+        calls = {"n": 0}
+
+        def fake_studio_pid():
+            calls["n"] += 1
+            # Initial check + first two locked-wait ticks: not ready yet despite stale launch-link.txt.
+            return 4242 if calls["n"] >= 4 else None
+
+        with mock.patch.object(login_app, "studio_pid", side_effect=fake_studio_pid), \
+             mock.patch.object(login_app.time, "sleep", return_value=None):
+            self.assertIsNone(login_app.start_server())
+        self.assertGreaterEqual(calls["n"], 4)
+
+    def test_stop_cancels_in_flight_sign_in_and_kills_pre_pid_child(self):
+        tmp = self._patch_data()
+        started = threading.Event()
+        spawned: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(*args, **kwargs):
+            p = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            spawned.append(p)
+            started.set()
+            return p
+
+        cancel = threading.Event()
+        outcome: dict[str, object] = {}
+
+        def worker():
+            try:
+                outcome["result"] = login_app.sign_in(cancel=cancel)
+            except BaseException as exc:  # noqa: BLE001
+                outcome["exc"] = exc
+
+        with mock.patch.object(login_app.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(login_app.webbrowser, "open") as m_open:
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            self.assertTrue(started.wait(timeout=5.0), "child process was not spawned")
+            # server.pid does not exist yet — Stop must still cancel worker and kill child.
+            self.assertFalse((tmp / "server.pid").exists())
+            login_app.stop_server(cancel)
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive(), "sign_in worker did not exit after Stop")
+            m_open.assert_not_called()
+
+        self.assertIsInstance(outcome.get("exc"), login_app.LaunchCancelled)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "pre-PID child process must be terminated by Stop")
 
 
 if __name__ == "__main__":
