@@ -14,18 +14,18 @@ if ($state.Running) {
   exit 0
 }
 $link = Join-Path $Data "launch-link.txt"
-Remove-Item $link, (Join-Path $Data "server.port"), (Join-Path $Data "server.pid") -ErrorAction SilentlyContinue
+Remove-Item $link, (Join-Path $Data "server.port"), (Join-Path $Data "server.pid"), (Join-Path $Data "relogin.request") -ErrorAction SilentlyContinue
 $log = Join-Path $Data "server.log"
 $p = Start-Process -FilePath "python" -ArgumentList @("-u", "-m", "aesop_studio", "--port", $Port, "--data", "`"$Data`"") `
   -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
-for ($i = 0; $i -lt 75 -and -not (Test-Path $link); $i++) {
+for ($i = 0; $i -lt 450 -and -not (Test-Path $link); $i++) {
   if ($p.HasExited) { break }
   Start-Sleep -Milliseconds 200
 }
 if (-not (Test-Path $link)) {
-  $why = Get-Content "$log.err" -ErrorAction SilentlyContinue | Select-Object -Last 1
+  $why = (Get-Content "$log.err" -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -Last 3) -join " | "
   Write-Error "Server did not start: $why (see $log.err)"
 }
 $state = Get-StudioState $Data  # server.pid is written by the server itself: the real process, not a launcher stub
 Write-Host "Aesop Studio running on http://127.0.0.1:$($state.Port) (PID $($state.Pid))"
-if (-not $NoBrowser) { Start-Process (Get-Content $link) }
+if (-not $NoBrowser) { Start-Process ((Get-Content $link -Raw).Trim()) }

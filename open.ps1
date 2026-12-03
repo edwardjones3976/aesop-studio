@@ -8,10 +8,12 @@ $link = Join-Path $Data "launch-link.txt"
 $state = Get-StudioState $Data
 if (-not $state.Running) { & (Join-Path $PSScriptRoot "start.ps1") -Port $Port -Data $Data; exit $LASTEXITCODE }
 $before = if (Test-Path $link) { Get-Content $link -Raw } else { "" }
-New-Item -ItemType File -Force (Join-Path $Data "relogin.request") | Out-Null
+$relogin = Join-Path $Data "relogin.request"
+New-Item -ItemType File -Force $relogin | Out-Null
 for ($i = 0; $i -lt 40; $i++) {
   Start-Sleep -Milliseconds 250
   $now = if (Test-Path $link) { Get-Content $link -Raw } else { "" }
   if ($now -and $now -ne $before) { Start-Process $now.Trim(); exit 0 }
 }
+Remove-Item $relogin -ErrorAction SilentlyContinue
 Write-Error "Studio is running but did not issue a new sign-in link; try stop.ps1 then start.ps1."
