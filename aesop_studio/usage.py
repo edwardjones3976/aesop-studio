@@ -82,13 +82,23 @@ def _model_of(checkpoint: str | None) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+def _spend(row) -> float:
+    if row["status"] == "settled":
+        return row["settled_usd"] or 0.0
+    return row["reservation_usd"] or 0.0 if row["status"] in ("reserved", "ambiguous") else 0.0
+
+
 def collect(store: Store, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     start, end = month_window(now)
     budget = ledger.totals(store)
     purpose = ledger.active_purpose(store)
-    rows = store.q("SELECT l.route, l.billing_basis, l.status, l.reservation_usd, l.settled_usd, t.checkpoint "
-                   "FROM ledger l LEFT JOIN tasks t ON t.id = l.task_ref WHERE l.created >= ?", (start,))
+    # A run counts only when a task really started (a process or API request launched). A reservation that was
+    # refused or settled at $0 before dispatch is exposure bookkeeping, not usage; its spend still counts.
+    rows = store.q("SELECT l.route, l.status, l.reservation_usd, l.settled_usd, t.checkpoint, "
+                   "t.started IS NOT NULL AS dispatched FROM ledger l LEFT JOIN tasks t ON t.id = l.task_ref "
+                   "WHERE l.created >= ?", (start,))
+    first_mission = store.one("SELECT MIN(created) c FROM ledger WHERE purpose='mission'")["c"]
     routes = providers.cached(store)
     panels = []
     for rid, route in sorted(routes.items(), key=lambda kv: kv[1].get("display_name", kv[0])):
@@ -99,45 +109,43 @@ def collect(store: Store, now: float | None = None) -> dict:
         if not usable and not (metered and route.get("state") == "READY_METERED_DISABLED"):
             continue
         mine = [r for r in rows if r["route"] == rid]
-        used = sum((r["settled_usd"] or 0) if r["status"] == "settled" else r["reservation_usd"] or 0
-                   for r in mine if r["status"] in ("settled", "reserved", "ambiguous"))
+        used = sum(_spend(r) for r in mine)
+        runs = sum(1 for r in mine if r["dispatched"])
         models: dict[str, dict] = {}
         for r in mine:
             name = _model_of(r["checkpoint"])
-            if name:
+            if name and (r["dispatched"] or _spend(r)):
                 m = models.setdefault(name, {"model": name, "runs": 0, "used": 0.0})
-                m["runs"] += 1
-                m["used"] += (r["settled_usd"] or 0) if r["status"] == "settled" else r["reservation_usd"] or 0
+                m["runs"] += 1 if r["dispatched"] else 0
+                m["used"] += _spend(r)
         for ex in route.get("models_exhausted") or []:
             m = models.setdefault(ex["model"], {"model": ex["model"], "runs": 0, "used": 0.0})
             m["exhausted"] = True
             m["reset_text"] = ex.get("reset_text") or ""
-            m["reset_at"] = ex.get("expires_at")
+            # expires_at is a retry hold when no reset was parsed; only show it as a reset when one was reported.
+            m["reset_at"] = ex.get("expires_at") if m["reset_text"] else None
         if route.get("model_in_use"):
             models.setdefault(route["model_in_use"], {"model": route["model_in_use"], "runs": 0, "used": 0.0})["in_use"] = True
         for m in models.values():
             m["used"] = round(m["used"], 6)
-            m["window"] = estimate(used=m["used"], limit=None, window_start=start, window_end=end, now=now,
-                                   reset_at=m.get("reset_at"))
+            m["window"] = estimate(used=m["used"], limit=None, window_start=start,
+                                   window_end=None if m.get("exhausted") and m.get("reset_at") is None else end,
+                                   now=now, reset_at=m.get("reset_at"))
         panel = {"route": rid, "name": route.get("display_name", rid), "family": route.get("family"),
                  "state": route.get("state"), "billing_basis": route.get("billing_basis"), "metered": metered,
-                 "runs": len(mine), "models": sorted(models.values(), key=lambda m: m["model"]), "off_reason": None}
+                 "runs": runs, "models": sorted(models.values(), key=lambda m: m["model"]), "off_reason": None,
+                 "allowance": None, "limit_scope": None,
+                 "window": estimate(used=used, limit=None, window_start=start, window_end=end, now=now)}
         if metered and purpose is None:
             panel["off_reason"] = "Off until you set a monthly operating limit or turn on the mission permit."
-            panel["window"] = estimate(used=used, limit=None, window_start=start, window_end=end, now=now)
         elif metered and purpose == "runtime":
             panel["limit_scope"] = "monthly operating limit (shared by every metered route)"
-            panel["window"] = estimate(used=used, limit=budget["runtime_limit"], window_start=start,
-                                       window_end=end, now=now)
-            panel["window"]["remaining"] = max(0.0, budget["runtime_month_remaining"])
+            panel["allowance"] = estimate(used=budget["runtime_month_settled"] + budget["runtime_month_outstanding"],
+                                          limit=budget["runtime_limit"], window_start=start, window_end=end, now=now)
         elif metered:
             panel["limit_scope"] = "mission ceiling (shared, one-time, never resets)"
-            panel["window"] = estimate(used=used, limit=budget["ceiling"], window_start=start, window_end=None,
-                                       now=now)
-            panel["window"]["remaining"] = max(0.0, budget["remaining"])
-        else:
-            panel["limit_scope"] = None
-            panel["window"] = estimate(used=used, limit=None, window_start=start, window_end=end, now=now)
+            panel["allowance"] = estimate(used=budget["committed"], limit=budget["ceiling"],
+                                          window_start=first_mission or start, window_end=None, now=now)
         panels.append(panel)
     return {"generated_at": now, "window": {"start": start, "end": end, "label": "calendar month (local time)"},
             "panels": panels,

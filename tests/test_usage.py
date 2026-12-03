@@ -12,7 +12,9 @@ os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
 from aesop_studio import evidence, ledger, providers, usage  # noqa: E402
-from aesop_studio.store import Store  # noqa: E402
+from aesop_studio.services import Services  # noqa: E402
+from aesop_studio.store import Store, new_id  # noqa: E402
+from aesop_studio.tasks import Supervisor  # noqa: E402
 
 
 def local(y, mo, d, h=0, mi=0):
@@ -80,6 +82,24 @@ class TestCollect(unittest.TestCase):
         self.store = Store(self.tmp / "data")
         providers.refresh(self.store)
         self.now = time.time()
+        root = self.tmp / "proj"
+        root.mkdir()
+        self.project = Services(self.store, Supervisor(self.store)).create_project("Demo", str(root), "simulated")
+
+    def set_routes(self, **states):
+        routes = providers.cached(self.store)
+        for rid, extra in states.items():
+            routes[rid] = dict(routes[rid], **extra)
+        self.store.x("INSERT INTO kv(k,v) VALUES('routes', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                     (json.dumps(routes),))
+
+    def task(self, route, started=True, checkpoint=None):
+        tid = new_id("task")
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,checkpoint,created,started) "
+                     "VALUES(?,?,?,?,?,?,?,?)", (tid, self.project["id"], route, "x",
+                                                  "COMPLETED" if started else "FAILED", json.dumps(checkpoint or {}),
+                                                  self.now, self.now if started else None))
+        return tid
 
     def tearDown(self):
         self.store.close()
@@ -94,51 +114,115 @@ class TestCollect(unittest.TestCase):
         self.assertTrue(all(p["runs"] == 0 for p in panels.values()))
         self.assertTrue(all(p["window"]["used"] == 0 for p in panels.values()))
 
-    def test_included_route_counts_runs_and_estimates_the_reset(self):
-        rid = "codex"
-        routes = providers.cached(self.store)
-        routes[rid] = dict(routes[rid], state="READY_INCLUDED")
-        self.store.x("INSERT INTO kv(k,v) VALUES('routes', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                     (json.dumps(routes),))
-        ledger.reserve(self.store, "x", rid, "subscription_included", None)
-        p = self.panels()[rid]
+    def test_included_route_counts_dispatched_runs_and_estimates_the_reset(self):
+        self.set_routes(codex={"state": "READY_INCLUDED"})
+        ledger.reserve(self.store, "x", "codex", "subscription_included", None, task_ref=self.task("codex"))
+        p = self.panels()["codex"]
         self.assertEqual(p["runs"], 1)
         self.assertIsNone(p["window"]["remaining"])
         self.assertEqual(p["window"]["reset_kind"], "estimate")
 
-    def test_metered_route_is_off_until_a_limit_exists_then_shows_remaining(self):
-        rid = "openai-api"
-        routes = providers.cached(self.store)
-        routes[rid] = dict(routes[rid], state="READY_METERED_DISABLED", billing_basis="metered",
-                           incremental_cost_status="metered; disabled until a limit is set")
-        self.store.x("INSERT INTO kv(k,v) VALUES('routes', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                     (json.dumps(routes),))
-        with mock.patch.object(providers, "HIDDEN_ROUTES", frozenset()):
-            off = self.panels()[rid]
-            self.assertIsNotNone(off["off_reason"])
-            self.assertIsNone(off["window"]["remaining"])
-            ledger.set_runtime_limit(self.store, 10.0)
-            lid = ledger.reserve(self.store, "openai", rid, "metered", 1.0, price_source="test")
-            ledger.settle(self.store, lid, 2.5)
-            on = self.panels()[rid]
-        self.assertIsNone(on["off_reason"])
-        self.assertEqual(on["window"]["used"], 2.5)
-        self.assertEqual(on["window"]["limit"], 10.0)
-        self.assertEqual(on["window"]["remaining"], 7.5)
-        self.assertEqual(on["window"]["reset_kind"], "estimate")
+    def test_undispatched_reservation_is_not_a_run(self):
+        self.set_routes(codex={"state": "READY_INCLUDED"}, antigravity={"state": "READY_INCLUDED"})
+        refused = self.task("antigravity", started=False, checkpoint={"model": "gemini-x"})
+        lid = ledger.reserve(self.store, "x", "antigravity", "subscription_included", None, task_ref=refused)
+        ledger.settle(self.store, lid, 0)
+        panels = self.panels()
+        self.assertEqual(panels["antigravity"]["runs"], 0)
+        self.assertEqual(panels["antigravity"]["models"], [])
+        self.assertTrue(all(p["runs"] == 0 for p in panels.values()))
+        usage_view = usage.collect(self.store, self.now)
+        self.assertTrue(all(not p["runs"] for p in usage_view["panels"]))
 
-    def test_exhausted_model_shows_its_reported_reset(self):
+    def test_outstanding_reservation_counts_as_spend_exposure_but_not_a_run(self):
+        rid = "openai-api"
+        self.set_routes(**{rid: {"state": "READY_METERED_DISABLED", "billing_basis": "metered",
+                                 "incremental_cost_status": "metered; disabled until a limit is set"}})
+        ledger.set_runtime_limit(self.store, 10.0)
+        ledger.reserve(self.store, "openai", rid, "metered", 2.0, task_ref=self.task(rid, started=False),
+                       price_source="test")
+        with mock.patch.object(providers, "HIDDEN_ROUTES", frozenset()):
+            p = self.panels()[rid]
+        self.assertEqual(p["runs"], 0)
+        self.assertEqual(p["window"]["used"], 2.0)
+        self.assertEqual(p["allowance"]["remaining"], 8.0)
+
+    def metered_routes(self):
+        meta = {"state": "READY_METERED_DISABLED", "billing_basis": "metered",
+                "incremental_cost_status": "metered; disabled until a limit is set"}
+        self.set_routes(**{"openai-api": meta, "perplexity-orchestrator": meta})
+
+    def test_metered_route_is_off_until_a_limit_exists(self):
+        self.metered_routes()
+        with mock.patch.object(providers, "HIDDEN_ROUTES", frozenset()):
+            off = self.panels()["openai-api"]
+        self.assertIsNotNone(off["off_reason"])
+        self.assertIsNone(off["allowance"])
+
+    def test_shared_limit_percent_and_remaining_include_spend_on_other_routes(self):
+        self.metered_routes()
+        ledger.set_runtime_limit(self.store, 10.0)
+        here = ledger.reserve(self.store, "openai", "openai-api", "metered", 1.0, price_source="test")
+        ledger.settle(self.store, here, 1.0)
+        there = ledger.reserve(self.store, "perplexity", "perplexity-orchestrator", "metered", 9.0, price_source="test")
+        ledger.settle(self.store, there, 9.0)
+        with mock.patch.object(providers, "HIDDEN_ROUTES", frozenset()):
+            p = self.panels()["openai-api"]
+        self.assertEqual(p["window"]["used"], 1.0)  # route-local usage stays separate
+        al = p["allowance"]
+        self.assertEqual((al["used"], al["limit"], al["remaining"], al["percent_used"]), (10.0, 10.0, 0.0, 100.0))
+        self.assertEqual(al["reset_kind"], "estimate")
+        self.assertEqual(al["pace"], "Allowance used up")
+
+    def test_runtime_allowance_ignores_mission_spend(self):
+        self.metered_routes()
+        ledger.set_permit(self.store, True)
+        m = ledger.reserve(self.store, "openai", "openai-api", "metered", 5.0, price_source="test", purpose="mission")
+        ledger.settle(self.store, m, 5.0)
+        ledger.set_permit(self.store, False)
+        ledger.set_runtime_limit(self.store, 10.0)
+        r = ledger.reserve(self.store, "openai", "openai-api", "metered", 2.0, price_source="test")
+        ledger.settle(self.store, r, 2.0)
+        with mock.patch.object(providers, "HIDDEN_ROUTES", frozenset()):
+            p = self.panels()["openai-api"]
+        self.assertEqual(p["window"]["used"], 7.0)  # route-local: every purpose this month
+        self.assertEqual((p["allowance"]["used"], p["allowance"]["remaining"]), (2.0, 8.0))
+
+    def test_mission_allowance_spans_earlier_months_and_never_resets(self):
+        self.metered_routes()
+        ledger.set_permit(self.store, True)
+        old = ledger.reserve(self.store, "openai", "openai-api", "metered", 20.0, price_source="test")
+        ledger.settle(self.store, old, 20.0)
+        self.store.x("UPDATE ledger SET created=? WHERE id=?", (self.now - 70 * 86400, old))
+        new = ledger.reserve(self.store, "openai", "openai-api", "metered", 5.0, price_source="test")
+        ledger.settle(self.store, new, 5.0)
+        with mock.patch.object(providers, "HIDDEN_ROUTES", frozenset()):
+            p = self.panels()["openai-api"]
+        self.assertEqual(p["window"]["used"], 5.0)
+        al = p["allowance"]
+        self.assertEqual((al["used"], al["remaining"], al["percent_used"]), (25.0, 140.0, 15.2))
+        self.assertIsNone(al["resets_at"])
+
+    def test_bare_429_shows_unknown_reset(self):
         rid = "antigravity"
-        routes = providers.cached(self.store)
-        routes[rid] = dict(routes[rid], state="READY_INCLUDED")
-        self.store.x("INSERT INTO kv(k,v) VALUES('routes', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                     (json.dumps(routes),))
-        providers._save_model_state(self.store, rid, {"model_in_use": "model-b", "models_exhausted": [
-            {"model": "model-a", "reset_text": "Resets in 2h", "at": self.now, "expires_at": self.now + 7200 + 30}]})
+        self.set_routes(**{rid: {"state": "READY_INCLUDED"}})
+        providers.record_model_quota(self.store, rid, "model-a", 1, "429 RESOURCE_EXHAUSTED")
         models = {m["model"]: m for m in self.panels()[rid]["models"]}
         self.assertTrue(models["model-a"]["exhausted"])
-        self.assertEqual(models["model-a"]["window"]["reset_kind"], "reported")
-        self.assertEqual(models["model-a"]["window"]["resets_in_text"], "2h 0m")
+        self.assertIsNone(models["model-a"]["window"]["resets_at"])
+        self.assertIsNone(models["model-a"]["window"]["reset_kind"])
+        self.assertEqual(models["model-a"]["reset_text"], "")
+
+    def test_parsed_reset_is_reported(self):
+        rid = "antigravity"
+        self.set_routes(**{rid: {"state": "READY_INCLUDED"}})
+        providers.record_model_quota(self.store, rid, "model-a", 1, "Individual quota reached. Resets in 2h")
+        providers._save_model_state(self.store, rid, dict(
+            providers._model_state(self.store, rid), model_in_use="model-b"))
+        models = {m["model"]: m for m in self.panels()[rid]["models"]}
+        w = models["model-a"]["window"]
+        self.assertEqual(w["reset_kind"], "reported")
+        self.assertIn(w["resets_in_text"], ("2h 0m", "1h 59m"))
         self.assertTrue(models["model-b"]["in_use"])
         self.assertEqual(models["model-b"]["window"]["reset_kind"], "estimate")
 
