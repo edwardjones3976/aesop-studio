@@ -10,11 +10,12 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import ledger, openai_api, providers  # noqa: E402
+from aesop_studio import ledger, openai_api, providers, research_routes as research_routes_mod  # noqa: E402
 from aesop_studio.server import App, InstanceLockError  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
@@ -68,36 +69,38 @@ class TestSupervision(Base):
         self.assertIn("[output truncated at limit]", Path(t["output_path"]).read_text(encoding="utf-8")[-60:])
 
     def test_redacting_log_boundary_just_below_at_and_above_limit(self):  # issue #8
-        # Just below the ceiling: full reply captured, no truncation marker.
-        # Fill with space-separated payloads so the settled prefix flushes promptly.
-        payload = ("word " * ((MAX_OUTPUT_BYTES - 2) // 5))  # one byte below the ceiling
+        # Exactly one byte below the ceiling: full reply captured, no truncation marker.
+        below_payload = "x" * (MAX_OUTPUT_BYTES - 1)
         log = _RedactingLog(str(self.tmp / "below.log"))
-        log.write(payload)
+        log.write(below_payload)
         log.close()
         out_below = Path(self.tmp / "below.log").read_text(encoding="utf-8")
-        self.assertEqual(len(out_below.encode("utf-8")), len(payload.encode("utf-8")))
+        self.assertEqual(out_below, below_payload)
+        self.assertEqual(len(out_below.encode("utf-8")), MAX_OUTPUT_BYTES - 1)
         self.assertNotIn("[output truncated at limit]", out_below)
 
-        # Exactly at the ceiling: captured in full with no marker.
-        exact = "word " * (MAX_OUTPUT_BYTES // 5)
+        # Exactly the ceiling: captured in full with no marker.
+        exact_payload = "x" * MAX_OUTPUT_BYTES
         log = _RedactingLog(str(self.tmp / "exact.log"))
-        log.write(exact)
+        log.write(exact_payload)
         log.close()
         out_exact = Path(self.tmp / "exact.log").read_text(encoding="utf-8")
-        self.assertEqual(len(out_exact.encode("utf-8")), len(exact.encode("utf-8")))
+        self.assertEqual(out_exact, exact_payload)
+        self.assertEqual(len(out_exact.encode("utf-8")), MAX_OUTPUT_BYTES)
         self.assertNotIn("[output truncated at limit]", out_exact)
 
         # Above the ceiling: capped at the byte limit with a visible truncation marker.
-        above = "word " * ((MAX_OUTPUT_BYTES + 4096) // 5)
+        above_payload = "x" * (MAX_OUTPUT_BYTES + 4096)
         log = _RedactingLog(str(self.tmp / "above.log"))
-        log.write(above)
+        log.write(above_payload)
         log.close()
         out_above = Path(self.tmp / "above.log").read_text(encoding="utf-8")
         self.assertLessEqual(len(out_above.encode("utf-8")), MAX_OUTPUT_BYTES + 64)
         self.assertIn("[output truncated at limit]", out_above)
 
     def test_concurrent_replies_each_get_full_ceiling_headroom(self):  # issue #8
-        # Three concurrent log streams (interleaved fragments) prove each reply has independent headroom.
+        # Three concurrent log streams (interleaved fragments) prove each reply has independent headroom
+        # and that full payloads persist intact to disk through the streaming capture layer.
         payloads = [f"reply-{i} " + ("word " * ((MAX_OUTPUT_BYTES - 16) // 5)) for i in range(3)]
 
         def emit(i):
@@ -115,18 +118,71 @@ class TestSupervision(Base):
         for i, text in enumerate(payloads):
             out = Path(self.tmp / f"concurrent-{i}.log").read_text(encoding="utf-8")
             self.assertEqual(out, text)
+            self.assertEqual(len(out.encode("utf-8")), len(text.encode("utf-8")))
             self.assertNotIn("[output truncated at limit]", out)
 
-        # Concurrent supervisor tasks each keep their own bounded log and result (BIGOUT = 3 MB fixture).
+        # Concurrent supervisor tasks each keep their own bounded log and persisted result
+        # (BIGOUT fixture streams 3 MB, over the 2 MiB ceiling, so every saved reply is marked).
         tids = [self.sup.create(self.p, "simulated", "BIGOUT", mode="chat", timeout=60) for _ in range(3)]
         results = [wait(self.sup, tid, timeout=120) for tid in tids]
         for t in results:
             self.assertEqual(t["state"], "COMPLETED")
             self.assertLess(os.path.getsize(t["output_path"]), MAX_OUTPUT_BYTES + 512)
             self.assertIn("[output truncated at limit]", Path(t["output_path"]).read_text(encoding="utf-8")[-60:])
-            result_text = json.loads(t["checkpoint"]).get("result", "")
+            # The subprocess-lane checkpoint holds the short status reply; the full
+            # 3 MB reply persists (bounded, marked) in the task log asserted above.
+            cp = json.loads(t["checkpoint"])
+            result_text = cp.get("result", "")
             self.assertLessEqual(len(result_text.encode("utf-8")), MAX_OUTPUT_BYTES)
+            self.assertNotIn("[output truncated at limit]", result_text)
         self.assertEqual(len({t["output_path"] for t in results}), 3)
+
+    def test_oversized_saved_reply_is_explicitly_marked(self):  # issue #8: never silently present clipped as complete
+        from aesop_studio.tasks import _cap_output, _log_from
+
+        # Pure-text persistence path: under/at/over the ceiling
+        small = "x" * (MAX_OUTPUT_BYTES - 1)
+        capped, truncated = _cap_output(small)
+        self.assertEqual((capped, truncated), (small, False))
+
+        exact_text = "x" * MAX_OUTPUT_BYTES
+        capped, truncated = _cap_output(exact_text)
+        self.assertEqual((capped, truncated), (exact_text, False))
+
+        big = "x" * (MAX_OUTPUT_BYTES + 100_000)
+        capped, truncated = _cap_output(big)
+        self.assertTrue(truncated)
+        self.assertEqual(len(capped) - len("\n[output truncated at limit]\n"), MAX_OUTPUT_BYTES)
+        self.assertTrue(capped.endswith("[output truncated at limit]\n"))
+
+        # File-polling path: a ceiling-crossing read window surfaces the truncation marker
+        log = _RedactingLog(str(self.tmp / "poll.log"))
+        log.write(big)
+        log.close()
+        tail = _log_from(str(self.tmp / "poll.log"), 0)
+        self.assertIn("[output truncated at limit]", tail)
+
+        # End-to-end persistence: the research route stores reply text in the checkpoint --
+        # an oversized reply is saved WITH its truncation notice, never as apparently complete.
+        routes = providers.refresh(self.store)
+        routes["firecrawl"]["state"] = "READY_INCLUDED"
+        self.store.x("UPDATE kv SET v=? WHERE k='routes'", (json.dumps(routes),))
+        big_reply = "x" * (MAX_OUTPUT_BYTES + 100_000)
+        with mock.patch.object(research_routes_mod, "run",
+                               lambda rid, payload: {"text": big_reply, "latency_s": 0.5, "credits": 1}):
+            t = wait(self.sup, self.sup.create(self.p, "firecrawl", "q", mode="chat"))
+        self.assertEqual(t["state"], "COMPLETED")
+        cp = json.loads(t["checkpoint"])
+        self.assertTrue(cp.get("output_truncated"))
+        self.assertIn("[output truncated at limit]", cp["result"][-60:])
+        self.assertLessEqual(len(cp["result"].encode("utf-8")), MAX_OUTPUT_BYTES + 64)
+        on_disk = Path(t["output_path"]).read_text(encoding="utf-8")
+        self.assertIn("[output truncated at limit]", on_disk[-60:])
+        # The near-ceiling supervisor path stays marker-free: the full reply persists intact.
+        t2 = wait(self.sup, self.sup.create(self.p, "simulated", "hello", mode="chat"))
+        cp2 = json.loads(t2["checkpoint"])
+        self.assertFalse(cp2.get("output_truncated"))
+        self.assertLessEqual(len(cp2["result"].encode("utf-8")), MAX_OUTPUT_BYTES)
 
     def test_chat_sandbox_removed_and_raw_last_file_deleted(self):  # stability-17 / security-08
         t = wait(self.sup, self.sup.create(self.p, "simulated", "hello", mode="chat"))
