@@ -2563,12 +2563,12 @@ async function renderChat() {
       } else banner(e.message, "bad");
     } finally { sending = false; paintSend(); }
   };
-  const sendBtn = btn("Send", () => (working ? stopWork() : send(false)), "primary", "send");
+  const sendBtn = btn("Send", () => (sending ? null : working ? stopWork() : send(false)), "primary", "send");
   // While a provider is working the primary button becomes Stop; it cancels the local process tree / metered stream.
   function paintSend() {
     const stop = (working || stopping) && !sending;
     sendBtn.className = "btn " + (stop ? "danger" : "primary");
-    sendBtn.disabled = stopping || (sending && !working);
+    sendBtn.disabled = stopping || sending;
     sendBtn.toggleAttribute("aria-busy", stopping || sending);
     sendBtn.title = stop ? "Stop the provider: ends the local process tree; remote work cannot be proven stopped" : "";
     sendBtn.replaceChildren(icon(stop ? "stop" : "send"), stopping ? "Stopping…" : stop ? "Stop" : "Send");

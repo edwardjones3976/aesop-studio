@@ -10,12 +10,17 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
+import aesop_studio.tasks as tasks_mod  # noqa: E402
+from aesop_studio import providers  # noqa: E402
 from aesop_studio.server import make_server  # noqa: E402
-from aesop_studio.tasks import TERMINAL  # noqa: E402
+from aesop_studio.services import Services  # noqa: E402
+from aesop_studio.store import Store  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -102,12 +107,88 @@ class ChatStop(unittest.TestCase):
         self.assertEqual((st, out["stopped"]), (200, []))
 
 
+class StopDuringRetry(unittest.TestCase):
+    """Stop while the automatic transient-error retry is backing off or being created must not restart the provider."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aesop-stop-retry-"))
+        (self.tmp / "p").mkdir()
+        self.store = Store(self.tmp / "d")
+        self.sup = Supervisor(self.store)
+        self.svc = Services(self.store, self.sup)
+        providers.refresh(self.store)
+        self.p = self.svc.create_project("P", str(self.tmp / "p"), "simulated")
+        self.c = self.svc.new_conversation(self.p["id"])
+        os.environ["AESOP_SIM_FLAKY_FILE"] = str(self.tmp / "flaky.marker")
+
+    def tearDown(self):
+        os.environ.pop("AESOP_SIM_FLAKY_FILE", None)
+        self.store.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _tasks(self):
+        return self.store.q("SELECT id,state,checkpoint FROM tasks WHERE project_id=? ORDER BY created", (self.p["id"],))
+
+    def _wait_all_terminal(self, n):
+        end = time.time() + 30
+        while time.time() < end:
+            rows = self._tasks()
+            if len(rows) >= n and all(r["state"] in TERMINAL for r in rows):
+                return rows
+            time.sleep(0.1)
+        self.fail(f"tasks did not settle: {[(r['id'], r['state']) for r in self._tasks()]}")
+
+    def test_stop_during_backoff_suppresses_the_successor(self):
+        real_sleep = time.sleep
+        hit = []
+
+        def sleep(secs):
+            if secs == 2 and not hit:  # the retry back-off
+                hit.append(self.svc.stop(self.p["id"], self.c["id"]))
+                return
+            real_sleep(secs)
+
+        with mock.patch.object(tasks_mod, "RETRY_ROUTES", {"simulated"}), mock.patch.object(time, "sleep", sleep):
+            self.svc.send(self.p["id"], self.c["id"], "FLAKY please", [], "simulated")
+            rows = self._wait_all_terminal(1)
+            real_sleep(0.5)
+        self.assertEqual(len(hit), 1)
+        self.assertTrue(hit[0]["stopped"][0]["cancel_signalled"])
+        self.assertEqual(len(self._tasks()), 1, "Stop during back-off must not start a successor task")
+        self.assertEqual(rows[0]["state"], "CANCELLED")
+        self.assertNotIn("retried_as", json.loads(rows[0]["checkpoint"]))
+        self.assertEqual([m["status"] for m in self.svc.messages(self.p["id"], self.c["id"]) if m["role"] == "assistant"],
+                         ["failed"])
+
+    def test_stop_while_the_successor_is_being_created_cancels_it(self):
+        real_create = self.sup.create
+        real_sleep = time.sleep
+        calls = []
+
+        def create(*a, **k):
+            tid = real_create(*a, **k)
+            calls.append(tid)
+            if len(calls) == 2:  # the retry: Stop lands right after it is created, before it is published
+                self.svc.stop(self.p["id"], self.c["id"])
+            return tid
+
+        with mock.patch.object(tasks_mod, "RETRY_ROUTES", {"simulated"}), mock.patch.object(self.sup, "create", create), \
+                mock.patch.object(time, "sleep", lambda secs: None if secs == 2 else real_sleep(secs)):
+            self.svc.send(self.p["id"], self.c["id"], "FLAKY please", [], "simulated")
+            rows = self._wait_all_terminal(2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(rows[1]["state"], "CANCELLED", "the successor must be cancelled, not left to answer")
+        self.assertEqual(self.sup.final(calls[0])["id"], calls[1])
+
+
 class ChatStopUi(unittest.TestCase):
     def test_send_button_becomes_stop_while_a_provider_works(self):
         js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertRegex(js, r'const sendBtn = btn\("Send", \(\) => \(working \? stopWork\(\) : send\(false\)\)')
+        self.assertRegex(js, r'const sendBtn = btn\("Send", \(\) => \(sending \? null : working \? stopWork\(\) : send\(false\)\)')
         self.assertRegex(js, r"function paintSend\(\)[\s\S]*?\(working \|\| stopping\) && !sending[\s\S]*?\"Stop\"")
         self.assertRegex(js, r'api\("POST", `/api/projects/\$\{pid\}/conversations/\$\{cid\}/stop`\)')
+        self.assertIn("sendBtn.disabled = stopping || sending;", js)  # disabled through dispatch even while working
+        self.assertRegex(js, r"\(sending \? null : working \? stopWork\(\) : send\(false\)\)")
         self.assertRegex(js, r"working = pending\.length > 0;[^\n]*paintSend\(\)")
         self.assertRegex(js, r'case "stop"|\bstop:\s*[`"\']')
 
