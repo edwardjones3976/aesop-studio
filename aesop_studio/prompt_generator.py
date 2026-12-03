@@ -68,7 +68,7 @@ ENHANCE_PREFERRED = (
 
 # Studio routes preferred when target is universal / by mode family.
 _ROUTE_HINTS = {
-    "research": ("perplexity-orchestrator", "perplexity", "claude", "codex", "cursor", "antigravity"),
+    "research": ("perplexity-orchestrator", "claude", "codex", "cursor", "antigravity"),
     "code": ("codex", "claude", "cursor", "antigravity", "simulated"),
     "agent": ("codex", "claude", "cursor", "antigravity", "simulated"),
     "writing": ("claude", "codex", "cursor", "antigravity"),

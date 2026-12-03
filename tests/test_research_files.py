@@ -1,4 +1,4 @@
-"""Perplexity/Firecrawl chat routes (network mocked) and file/folder attachments in chat."""
+"""Firecrawl chat route (network mocked) and file/folder attachments in chat."""
 import os
 import shutil
 import tempfile
@@ -10,7 +10,7 @@ from unittest import mock
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import ledger, providers, research_routes, researcher  # noqa: E402
+from aesop_studio import providers, research_routes, researcher  # noqa: E402
 from aesop_studio.services import FILE_BUDGET, Services, _clean_rel_name  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
@@ -21,11 +21,6 @@ def fake_post(url, body, key):
         return {"success": True, "data": {"web": [{"url": "https://ex.org/a", "title": "A", "description": "alpha"}]}}
     if url.endswith("/v2/scrape"):
         return {"data": {"markdown": "[Home](/)\n\n# Page\nBody with [a link](https://x).", "metadata": {"title": "Page"}}}
-    if url.endswith("/chat/completions"):
-        assert body["messages"][-1]["role"] == "user"
-        return {"choices": [{"message": {"content": "Answer [1]."}}], "citations": ["https://ex.org/src"],
-                "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60,
-                          "cost": {"total_cost": 0.0061}}}
     raise AssertionError(url)
 
 
@@ -53,13 +48,10 @@ class Base(unittest.TestCase):
 class TestResearchRoutes(Base):
     def setUp(self):
         super().setUp()
-        self.keys = mock.patch.object(research_routes, "status", lambda: {"firecrawl": True, "perplexity": True})
+        self.keys = mock.patch.object(research_routes, "status", lambda: {"firecrawl": True})
         self.keys.start()
-        # build the two routes as a machine with both keys would see them
         routes = providers.refresh(self.store)
-        for rid in ("firecrawl", "perplexity"):
-            r = routes[rid]
-            r["state"] = "READY_INCLUDED" if rid == "firecrawl" else "READY_METERED_DISABLED"
+        routes["firecrawl"]["state"] = "READY_INCLUDED"
         import json
         self.store.x("UPDATE kv SET v=? WHERE k='routes'", (json.dumps(routes),))
         self.post = mock.patch.object(researcher, "_post", fake_post)
@@ -86,35 +78,11 @@ class TestResearchRoutes(Base):
         row = self.store.one("SELECT * FROM ledger WHERE task_ref=?", (r["task_id"],))
         self.assertEqual(row["billing_basis"], "subscription_included")
 
-    def test_perplexity_metered_with_citations_and_context(self):
-        r = self.svc.send(self.p["id"], self.c["id"], "q1", [], "perplexity", confirm_switch=True)
-        self.assertEqual(self.wait(r["task_id"])["state"], "BLOCKED_OWNER")  # no spend envelope yet
-        ledger.set_permit(self.store, True)
-        r = self.svc.send(self.p["id"], self.c["id"], "what is new?", [], "perplexity", confirm_switch=True)
-        t = self.wait(r["task_id"])
-        self.assertEqual(t["state"], "COMPLETED", t["error"])
-        out = self.sup.output(t["id"])[0]
-        self.assertIn("Answer [1].", out)
-        self.assertIn("[1] https://ex.org/src", out)
-        row = self.store.one("SELECT * FROM ledger WHERE task_ref=?", (t["id"],))
-        self.assertEqual(row["provider"], "perplexity")
-        self.assertAlmostEqual(row["settled_usd"], 0.0061)
-        ctx = self.svc.build_context(self.p["id"], self.c["id"], "follow-up?", [], "perplexity")
-        self.assertIn("Perplexity (Sonar) receives", ctx)
-        with self.assertRaises(ledger.BudgetError):  # still no other metered biller
-            ledger.reserve(self.store, "anthropic", "x", "metered", 0.01)
-
     def test_research_routes_refuse_files(self):
         a = self.svc.attach(self.p["id"], "n.md", b"# hi")
         with self.assertRaises(ValueError) as e:
             self.svc.build_context(self.p["id"], self.c["id"], "x", [a["id"]], "firecrawl")
         self.assertIn("questions and links", str(e.exception))
-
-    def test_perplexity_messages_alternate(self):
-        msgs = research_routes.perplexity_messages([{"role": "assistant", "content": "a0"}, {"role": "user", "content": "u1"},
-                                                    {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}], "q")
-        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user"])
-        self.assertTrue(msgs[0]["content"].startswith("u1\n\nu2"))
 
 
 class TestFilesAndFolders(Base):
@@ -162,7 +130,7 @@ class TestHandoff(Base):
         self.store.x("UPDATE messages SET provider='simulated' WHERE role='assistant'")
         self.assertNotIn("[handoff:", self.svc.build_context(self.p["id"], self.c["id"], "again?", [], "simulated"))
         # a project whose default is another (even unusable) provider still sends without a confirm step
-        self.svc.update_project(self.p["id"], {"provider_default": "perplexity"})
+        self.svc.update_project(self.p["id"], {"provider_default": "openai-api"})
         r = self.svc.send(self.p["id"], self.c["id"], "continue", [], "simulated")
         self.assertEqual(self.wait(r["task_id"])["state"], "COMPLETED")
 

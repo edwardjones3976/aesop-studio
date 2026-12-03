@@ -689,8 +689,7 @@ def probe(store=None) -> dict[str, dict]:
         routes[rid] = r
 
     from . import research_routes
-    have = research_routes.status() if os.environ.get("AESOP_PROBE_OFFLINE") != "1" else {"firecrawl": False,
-                                                                                           "perplexity": False}
+    have = research_routes.status() if os.environ.get("AESOP_PROBE_OFFLINE") != "1" else {"firecrawl": False}
     r = _base("firecrawl", "research API", "api.firecrawl.dev", ["chat"], "api_key", "subscription_included",
               "Web search and page reading on the spot: ask a question for sourced results, or paste a URL to read "
               "the page. Uses Firecrawl plan credits (about 2 per search, 1 per page). No files or photos.")
@@ -700,15 +699,6 @@ def probe(store=None) -> dict[str, dict]:
              evidence=("FIRECRAWL_API_KEY present (value never shown)" if have["firecrawl"]
                        else research_routes.key_problem("firecrawl") or "Set FIRECRAWL_API_KEY to enable"))
     routes["firecrawl"] = r
-    r = _base("perplexity", "research API", "api.perplexity.ai", ["chat"], "api_key", "metered",
-              "Answers with citations (Sonar), using the recent conversation. Metered per call: each call reserves "
-              f"${research_routes.PPLX_RESERVE_USD:.2f} and settles from reported usage. No files or photos.")
-    r.update(state="READY_METERED_DISABLED" if have["perplexity"] else "AUTH_REQUIRED", transport="research",
-             auth_status="api_key" if have["perplexity"] else "missing", last_verified_at=now,
-             incremental_cost_status=f"metered; {research_routes.PPLX_PRICE_NOTE}",
-             evidence=("PERPLEXITY_API_KEY present (value never shown)" if have["perplexity"]
-                       else research_routes.key_problem("perplexity") or "Set PERPLEXITY_API_KEY to enable"))
-    routes["perplexity"] = r
 
     if os.environ.get("AESOP_SIMULATED_ROUTE") == "1":
         r = _base("simulated", "offline_simulation", "simulated_provider.py", ["chat", "agent"], "none",
@@ -744,14 +734,27 @@ DISPLAY = {
 }
 
 
+# Owner decision 2026-12-02: the Sonar chat card "Perplexity" is removed from the program (its DISPLAY entry stays
+# only to label old messages). A route snapshot stored by an older build is filtered on read: removed ids and any id
+# this build does not register are dropped from the view; the stored row and every conversation, task and ledger
+# record stay.
+REMOVED_ROUTES = frozenset({"perplexity"})
+# Retired indefinitely but kept as data: still probed and listed by the API with hidden=true, never drawn in the
+# Provider routes grid.
+HIDDEN_ROUTES = frozenset({"openai-api", "perplexity-orchestrator"})
+
+
 def display_name(route_id: str) -> str:
     return DISPLAY.get(route_id, (route_id, route_id))[0]
 
 
 def _named(routes: dict) -> dict:
+    for rid in [rid for rid in routes if rid in REMOVED_ROUTES or rid not in DISPLAY]:
+        del routes[rid]
     for rid, r in routes.items():
         r["id"] = rid
         r["display_name"], r["family"] = DISPLAY.get(rid, (rid, rid))
+        r["hidden"] = rid in HIDDEN_ROUTES
     return routes
 
 
@@ -763,7 +766,7 @@ def cached(store: Store) -> dict[str, dict]:
 
 def overlay_spend(store: Store, routes: dict[str, dict]) -> dict[str, dict]:
     routes = {rid: dict(route) for rid, route in routes.items()}
-    for rid in ("openai-api", "perplexity", "perplexity-orchestrator"):
+    for rid in ("openai-api", "perplexity-orchestrator"):
         api = routes.get(rid)
         if api and api["state"] == "READY_METERED_DISABLED":
             from . import ledger

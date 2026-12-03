@@ -1,12 +1,13 @@
-"""Perplexity and Firecrawl as chat providers: ask them on the spot, like their own apps.
+"""Firecrawl as a chat provider: ask it on the spot, like its own app.
 
 - Firecrawl (plan credits): a question runs a web search and returns the sources with their excerpts; a message
   that contains URLs reads those pages instead (clean page text, like Firecrawl's playground).
-- Perplexity (metered, Sonar API): a question gets an answer with numbered citations, using the recent
-  conversation for context. Billed per call under the active spend envelope with a bounded reservation.
+
+The Perplexity Sonar chat route was removed from the program (owner, 2026-12-02). Key lookup for Perplexity stays
+here because the Researcher's Search backend and the Orchestrator client read the same PERPLEXITY_API_KEY.
 
 Keys come from the process or Windows user environment (FIRECRAWL_API_KEY, PERPLEXITY_API_KEY) and are never
-logged. Only the user's question (Firecrawl) or the recent conversation (Perplexity) leaves the machine.
+logged. Only the user's question leaves the machine.
 """
 from __future__ import annotations
 
@@ -19,11 +20,6 @@ from .security import redact
 URL_RE = re.compile(r"https?://[^\s<>()\"']+[^\s<>()\"'.,;:!?]")
 MAX_PAGES = 3
 PAGE_CHARS = 12_000
-PPLX_MODEL = "sonar"
-# Sonar (2026-10): $1 / 1M input + $1 / 1M output tokens, plus a $5-$12 per 1K request fee by search context size.
-PPLX_RESERVE_USD = 0.03
-PPLX_PRICE_NOTE = "Perplexity Sonar: $1/M tokens in+out + per-request fee (docs.perplexity.ai/getting-started/pricing)"
-PPLX_MAX_TOKENS = 1200
 
 
 PLACEHOLDER_RE = re.compile(r"your[-_ ]?(new[-_ ]?)?key|key[-_ ]?here|<key>|xxxx|example", re.I)
@@ -122,55 +118,14 @@ def firecrawl(question: str) -> dict:
     return {"text": text + "\n\n_Tip: include a URL in your message to have Firecrawl read that page._", "credits": 2}
 
 
-def perplexity(messages: list[dict]) -> dict:
-    """messages: [{"role": "user"|"assistant", "content": str}], newest last. Returns text, cost, usage."""
-    k = key("perplexity")
-    body = {"model": PPLX_MODEL, "messages": [{"role": "system", "content": "Be precise and concise. Cite sources."}]
-            + messages, "max_tokens": PPLX_MAX_TOKENS}
-    d = researcher._post("https://api.perplexity.ai/chat/completions", body, k)
-    msg = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-    cites = d.get("citations") or [r.get("url") for r in (d.get("search_results") or []) if r.get("url")]
-    if cites:
-        msg += "\n\nSources:\n" + "\n".join(f"[{i}] {u}" for i, u in enumerate(cites, 1))
-    usage = d.get("usage") or {}
-    cost = None
-    c = usage.get("cost")
-    if isinstance(c, dict) and isinstance(c.get("total_cost"), (int, float)):
-        cost = float(c["total_cost"])
-    elif usage.get("total_tokens"):
-        cost = round(usage["total_tokens"] / 1e6 * 1.0 + 0.012, 6)  # tokens + highest request fee: an upper estimate
-    return {"text": redact(msg), "cost_usd": cost, "usage": {"input_tokens": usage.get("prompt_tokens"),
-                                                              "output_tokens": usage.get("completion_tokens")}}
-
-
-def perplexity_messages(history: list[dict], question: str) -> list[dict]:
-    """Recent turns (alternating, as Sonar requires) plus the new question."""
-    msgs: list[dict] = []
-    for h in history[-6:]:
-        role = "assistant" if h["role"] == "assistant" else "user"
-        text = str(h["content"] or "")[:3000]
-        if msgs and msgs[-1]["role"] == role:
-            msgs[-1]["content"] += "\n\n" + text
-        else:
-            msgs.append({"role": role, "content": text})
-    while msgs and msgs[0]["role"] != "user":
-        msgs.pop(0)
-    if msgs and msgs[-1]["role"] == "user":
-        msgs[-1]["content"] += "\n\n" + question
-    else:
-        msgs.append({"role": "user", "content": question})
-    return msgs
-
-
 def status() -> dict:
-    return {rid: key_problem(rid) is None for rid in ("firecrawl", "perplexity")}
+    return {"firecrawl": key_problem("firecrawl") is None}
 
 
 def run(route_id: str, payload: dict) -> dict:
     t0 = time.time()
-    if route_id == "firecrawl":
-        out = firecrawl(payload["question"])
-    else:
-        out = perplexity(payload["messages"])
+    if route_id != "firecrawl":
+        raise ValueError(f"unknown research route: {route_id}")
+    out = firecrawl(payload["question"])
     out["latency_s"] = round(time.time() - t0, 2)
     return out
