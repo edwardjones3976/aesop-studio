@@ -6,7 +6,7 @@ import statistics
 import time
 from pathlib import Path
 
-from . import ledger, providers
+from . import ledger, providers, usage
 from .store import Store
 
 ACCEPTANCE_FILE = Path(__file__).resolve().parent.parent / "docs" / "acceptance.json"
@@ -39,6 +39,7 @@ def collect(store: Store) -> dict:
     period = store.one("SELECT MIN(created) a, MAX(created) b FROM tasks")
     return {
         "generated_at": time.time(),
+        "usage": usage.collect(store),
         "budget": ledger.totals(store),
         "ledger": store.q("SELECT id,provider,route,billing_basis,purpose,reservation_usd,settled_usd,status,created "
                           "FROM ledger ORDER BY created DESC LIMIT 50"),

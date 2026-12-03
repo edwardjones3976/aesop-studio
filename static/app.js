@@ -3915,6 +3915,42 @@ async function postBudget(body, okMsg) {
   });
 }
 function tile(k, v, sub, cls = "") { return h("div", { class: "tile " + cls }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), sub ? h("div", { class: "s" }, sub) : null); }
+function usageWindowLines(w, metered) {
+  const lines = [];
+  if (w.limit != null && w.remaining != null) lines.push(h("span", {}, h("b", {}, "Remaining "), usd(w.remaining), h("span", { class: "faint" }, ` of ${usd(w.limit)}`)));
+  if (w.resets_at != null) {
+    const est = w.reset_kind === "estimate";
+    lines.push(h("span", {}, h("b", {}, est ? "Resets (estimate) " : "Resets "), w.resets_at_text, h("span", { class: "faint" }, ` · ${w.resets_in_text} left`)));
+  } else if (metered) lines.push(h("span", { class: "faint" }, "No reset: one-time allowance"));
+  if (w.pace) lines.push(h("span", { class: "faint" }, w.pace));
+  return lines;
+}
+function usageCard(p) {
+  const w = p.window;
+  const usedTxt = p.metered ? `${usd(w.used)} used` : `${p.runs} run${p.runs === 1 ? "" : "s"} this month`;
+  const bar = w.percent_used != null ? (() => { const i = h("i"); i.style.width = `${w.percent_used}%`; return h("div", { class: "bar", role: "img", "aria-label": `${w.percent_used}% of the limit used` }, i); })() : null;
+  return h("div", { class: "card usage" },
+    h("div", { class: "card-head" }, h("div", { class: "row" }, h("strong", {}, p.name), h("span", { class: "tag " + (p.metered ? "billed" : "route") }, access(p.state))),
+      h("span", { class: "pill " + (p.off_reason ? "warn" : "ok") }, p.off_reason ? "off" : "ready")),
+    h("div", { class: "uval" }, usedTxt, p.metered && p.runs ? h("span", { class: "faint" }, ` · ${p.runs} call${p.runs === 1 ? "" : "s"}`) : null),
+    bar,
+    p.off_reason ? h("p", { class: "muted" }, p.off_reason) : h("div", { class: "ulines" }, ...usageWindowLines(w, p.metered)),
+    !p.off_reason && !p.metered ? h("p", { class: "faint" }, "Studio cannot see this plan's allowance, so no remaining amount is shown.") : null,
+    p.limit_scope ? h("p", { class: "faint" }, `Limit: ${p.limit_scope}.`) : null,
+    p.models.length ? h("div", { class: "umodels" }, ...p.models.map((m) => h("div", { class: "umodel" },
+      h("code", {}, m.model),
+      m.exhausted ? h("span", { class: "pill warn" }, "quota reached") : m.in_use ? h("span", { class: "pill ok" }, "in use") : null,
+      h("span", { class: "faint" }, [m.runs ? `${m.runs} run${m.runs === 1 ? "" : "s"}` : null, m.used ? usd(m.used) : null,
+        m.exhausted && m.window.resets_at != null ? `resets ${m.window.resets_at_text} · ${m.window.resets_in_text} left` : (m.exhausted ? (m.reset_text || "reset time unknown") : null)].filter(Boolean).join(" · ") || "no runs yet")))) : null);
+}
+function usageSection(u) {
+  const win = u.window;
+  const idle = u.panels.every((p) => !p.runs);
+  return section("Usage and resets", `Tracked per provider route, ${win.label}. Counts are local usage, not your account allowance.`,
+    u.panels.length ? h("div", { class: "usagegrid" }, ...u.panels.map(usageCard)) : empty("evidence", "No usable provider routes yet", "Routes appear here once a provider is verified in Providers."),
+    u.panels.length && idle ? h("p", { class: "muted" }, "No usage yet. Panels fill in as Studio dispatches runs.") : null,
+    h("p", { class: "faint" }, u.note));
+}
 async function renderEvidence(budgetOverride) {
   if (S.global !== "evidence") return;
   const gen = ++S.viewGen;
@@ -3966,7 +4002,9 @@ async function renderEvidence(budgetOverride) {
   const accBar = h("div", { class: "stackbar", role: "img", "aria-label": `Acceptance: ${accCounts.ok} passing, ${accCounts.warn} pending, ${accCounts.bad} failing, ${accCounts.n} other` },
     ...Object.entries(accCounts).filter(([, n]) => n).map(([k, n]) => { const i = h("i", { class: k }); i.style.flexGrow = String(n); return i; }));
 
-  $("view").replaceChildren(
+  const more = h("details", { class: "card evmore", id: "evmore" },
+    h("summary", {}, icon("evidence", "sm"), h("span", { class: "st" }, "More evidence"), h("span", { class: "faint" }, "Budget detail, acceptance matrix, task outcomes, latency, backup and restore test")),
+    h("div", { class: "evmore-body" },
     section("Mission budget", "Mission spending (USD). Allocation is not expenditure.",
       h("div", { class: "tiles" }, tile("Ceiling", usd(b.ceiling), null, "lead"), tile("Settled (billed)", usd(b.settled), "actually charged"),
         tile("Outstanding reservations", usd(b.outstanding), "held, not spent"), tile("Remaining", usd(b.remaining))),
@@ -3976,7 +4014,6 @@ async function renderEvidence(budgetOverride) {
       h("div", { class: "tiles" }, tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set: metered routes disabled", "lead"),
         tile("Settled this month", usd(b.runtime_month_settled)), tile("Outstanding this month", usd(b.runtime_month_outstanding)),
         tile("Remaining this month", usd(b.runtime_month_remaining)), tile("Metered calls", String(b.metered_calls ?? "—")))),
-    spend,
     section("Planning envelopes", `Caps, total $${totalCap}. Allocation is not expenditure.`,
       e.allocation.length ? h("div", { class: "card envs" }, ...e.allocation.map((a) => { const i = h("i"); i.style.width = `${(a.cap / maxCap) * 100}%`;
         return h("div", { class: "env" }, h("span", { class: "en" }, a.envelope), h("span", { class: "ev" }, `$${a.cap}`), h("div", { class: "bar", role: "img", "aria-label": `$${a.cap} of $${totalCap}` }, i)); }))
@@ -4010,7 +4047,8 @@ async function renderEvidence(budgetOverride) {
       table(["Source", "Context", "Method", "Result", "Limitations", "Decision"], e.research.map((r) => h("tr", {}, h("td", {}, h("a", { href: r.url, rel: "noopener noreferrer", target: "_blank" }, r.source)), h("td", { class: "wrap" }, r.context), h("td", { class: "wrap" }, r.method), h("td", { class: "wrap" }, r.result), h("td", { class: "wrap" }, r.limitations), h("td", { class: "wrap" }, r.decision))))) : null,
     section("Backup", "Archives Studio data locally; the restore test unpacks the latest backup into a separate folder.",
       h("div", { class: "row" }, btn("Create backup", () => guard(async () => { const r = await api("POST", "/api/backup"); banner(`Backup written: ${r.archive}`, "ok"); }), "", "db"),
-        btn("Test restore of latest backup", () => guard(async () => { const r = await api("POST", "/api/backup/verify"); banner(r.ok ? `Restore test passed in ${r.target}. ${r.reauth}` : `Restore test FAILED: ${JSON.stringify(r)}`, r.ok ? "ok" : "bad"); }), "", "refresh"))));
+        btn("Test restore of latest backup", () => guard(async () => { const r = await api("POST", "/api/backup/verify"); banner(r.ok ? `Restore test passed in ${r.target}. ${r.reauth}` : `Restore test FAILED: ${JSON.stringify(r)}`, r.ok ? "ok" : "bad"); }), "", "refresh")))));
+  $("view").replaceChildren(usageSection(e.usage), spend, more);
 }
 
 boot();
