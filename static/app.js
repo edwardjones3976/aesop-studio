@@ -2329,11 +2329,14 @@ async function shapePrompt(ta, grow, draftKey) {
 // Optional model polish: server only uses included, local or simulated chat routes (never metered).
 async function enhancePrompt(ta, grow, draftKey) {
   if (!S.project) return;
+  const pid = S.project.id;
   const before = ta.value;
   if (before.trim().length < 20) { banner("Write or shape a prompt of at least 20 characters first, then Enhance.", "bad"); ta.focus(); return; }
   banner("Enhancing on an included, local or simulated route…");
   await guard(async () => {
-    const r = await api("POST", `/api/projects/${S.project.id}/prompt-generator/enhance`, { prompt: before });
+    const r = await api("POST", `/api/projects/${pid}/prompt-generator/enhance`, { prompt: before });
+    // The composer may have been re-rendered (leave and return) while this was pending: never write to, or save a draft for, a detached one.
+    if (!ta.isConnected) { banner("Prompt enhanced, but you left that composer — nothing was changed.", "bad"); return; }
     if (ta.value !== before) { banner("Prompt enhanced, but the composer changed meanwhile — left your edit in place.", "bad"); ta.focus(); return; }
     ta.value = r.prompt || before;
     if (typeof grow === "function") grow();
@@ -2357,9 +2360,11 @@ function promptResultDialog(text, tips) {
       title: S.project ? "Polish with an included, local or simulated route (never metered)" : "Open a project to enhance (needs a route to run on)",
       onclick: async () => {
         enh.disabled = true; status.textContent = "Enhancing on an included, local or simulated route…";
+        const sent = ta.value;
         try {
-          const r = await api("POST", `/api/projects/${S.project.id}/prompt-generator/enhance`, { prompt: ta.value });
-          ta.value = r.prompt || ta.value; status.textContent = `Enhanced via ${r.provider || r.route} (no metered spend).`;
+          const r = await api("POST", `/api/projects/${S.project.id}/prompt-generator/enhance`, { prompt: sent });
+          if (ta.value !== sent) status.textContent = "Enhanced, but you edited the text meanwhile — your edit was kept.";
+          else { ta.value = r.prompt || sent; status.textContent = `Enhanced via ${r.provider || r.route} (no metered spend).`; }
         } catch (e) { status.textContent = e.message; } finally { enh.disabled = !S.project; }
       } }, icon("sparkle"), "Enhance");
     f.replaceChildren(h("h2", { id: "dlgTitle" }, "Shaped prompt"), h("div", { class: "field" }, h("label", {}, "Edit, copy or enhance", ta), status),
@@ -2381,10 +2386,15 @@ async function shapePromptStandalone() {
     const r = await buildShapedPrompt(v);
     const out = await promptResultDialog(r.prompt || "", shapedTips(r));
     if (!out || !S.project) return;
+    // Chat has no composer until a conversation exists: pick or create one and stage the text as its draft first.
+    const pid = S.project.id;
+    const convs = await api("GET", `/api/projects/${pid}/conversations`);
+    let cid = S.conv && convs.some((c) => c.id === S.conv) ? S.conv : (convs[0] && convs[0].id);
+    if (!cid) cid = (await api("POST", `/api/projects/${pid}/conversations`, {})).id;
+    if (!S.project || S.project.id !== pid) return;
+    S.conv = cid; ssSet("aesop.draft.chat." + cid, out.text);
     await setTab("chat");
-    const c = S.chatComposer;
-    if (!c || !c.ta.isConnected) { banner("Open a conversation in Chat to use the shaped prompt.", "bad"); return; }
-    c.ta.value = out.text; c.ta.dispatchEvent(new Event("input", { bubbles: true })); c.ta.focus();
+    if (S.chatComposer && S.chatComposer.ta.isConnected) S.chatComposer.ta.focus();
     banner("Prompt placed in the Chat composer.", "ok");
   });
 }

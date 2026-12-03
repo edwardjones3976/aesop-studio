@@ -398,6 +398,12 @@ class TestArenaHttp(unittest.TestCase):
         self.assertIn("function enhancePrompt(", text)
         self.assertIn('label: "Shape a prompt"', text)
         self.assertIn('label: "Enhance the composer prompt"', text)
+        # Review fixes: a detached composer is never written to; dialog edits survive Enhance; Use in Chat
+        # stages the text as the draft of a picked or newly created conversation.
+        self.assertRegex(text, r"async function enhancePrompt\([\s\S]*?if \(!ta\.isConnected\)[\s\S]*?if \(ta\.value !== before\)")
+        self.assertRegex(text, r"const sent = ta\.value;[\s\S]*?if \(ta\.value !== sent\)[\s\S]*?your edit was kept")
+        self.assertRegex(text, r"async function shapePromptStandalone\(\)[\s\S]*?/conversations`, \{\}\)[\s\S]*?"
+                               r'ssSet\("aesop\.draft\.chat\." \+ cid, out\.text\);[\s\S]*?await setTab\("chat"\)')
 
     def test_boot_keeps_arena_opened_during_startup_and_arena_view_scrolls(self):
         st, _, body = self.req("GET", "/app.js")
