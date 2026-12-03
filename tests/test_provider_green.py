@@ -45,7 +45,7 @@ class ProviderGreen(unittest.TestCase):
         self.enterContext(patch("aesop_studio.openai_api.key_present", return_value=False))
         self.enterContext(patch("aesop_studio.perplexity_api.key_present", return_value=False))
         self.enterContext(patch("aesop_studio.research_routes.status",
-                                return_value={"firecrawl": False, "perplexity": False}))
+                                return_value={"firecrawl": False}))
         self.enterContext(patch("aesop_studio.research_routes.key_problem", return_value=None))
         self.attempts, self.exhausted = [], {ARGON}
         return self.enterContext(patch.object(providers, "_contained", side_effect=self.fake_agy))
@@ -53,7 +53,7 @@ class ProviderGreen(unittest.TestCase):
     def test_refresh_and_verify_responses_overlay_mission_permit(self):
         ledger.set_runtime_limit(self.store, 0)
         raw = {rid: {"state": "READY_METERED_DISABLED", "incremental_cost_status": "metered; test"}
-               for rid in ("perplexity", "openai-api", "perplexity-orchestrator")}
+               for rid in ("openai-api", "perplexity-orchestrator")}
         handler = SimpleNamespace(app=SimpleNamespace(store=self.store), json=Mock())
         with patch.object(providers, "probe", side_effect=lambda store: copy.deepcopy(raw)), \
                 patch.object(providers, "verify_live", return_value={"ok": True}):

@@ -2395,7 +2395,7 @@ async function renderChat() {
     const errs = [...photos, ...files].filter((x) => x.state === "error" && x.err);
     const bits = [];
     if (errs.length) bits.push(h("span", { class: "bad" }, errs[errs.length - 1].err));
-    const research = ["firecrawl", "perplexity"].includes(prov);
+    const research = prov === "firecrawl";
     if ((nP || nF) && research) {
       bits.push(h("span", {}, `${routeName(prov)} takes questions and links, not files or photos.`), ...usable.filter(([id]) => PHOTO_ROUTES.includes(id)).map(([id]) => h("button", { type: "button", class: "linkish", onclick: () => {
         provSel.value = id; ssSet(provKey, id); refreshRouteLabels(); refit(); } }, `Use ${routeName(id)}`)));
@@ -3884,7 +3884,7 @@ function linkText(text) {
 async function renderProviders() {
   if (S.global !== "providers") return;
   ++S.viewGen;
-  const entries = Object.entries(S.routes);
+  const entries = Object.entries(S.routes).filter(([, r]) => !r.hidden);
   $("view").replaceChildren(h("div", { class: "row between" }, h("div", { class: "section-head" }, h("h2", {}, "Provider routes", h("span", { class: "count" }, String(entries.length)))),
     btn("Re-verify", () => guard(async () => { banner("Re-verifying via each official CLI…"); S.routes = await api("POST", "/api/routes/refresh"); renderProviders(); if (S.project) renderHeader(); banner("Routes re-verified.", "ok"); }), "primary", "refresh")),
     h("div", { class: "note info" }, icon("shield"), h("span", {}, "States come from each official CLI's own status command. Studio never reads credential files. Handoff routes are not counted as in-app integrations.")),

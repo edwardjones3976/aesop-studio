@@ -23,7 +23,7 @@ MAX_FILES_PER_MESSAGE = 60
 # Text room per provider for attached files (characters). Antigravity takes the prompt as a command-line
 # argument (24k cap); the Codex API reservation is bounded by bytes; CLIs read stdin.
 FILE_BUDGET = {"antigravity": 16_000, "openai-api": 200_000, "default": 160_000}
-RESEARCH_ROUTES = ("firecrawl", "perplexity")  # answer on the spot from the web; questions and links only
+RESEARCH_ROUTES = ("firecrawl",)  # answer on the spot from the web; questions and links only
 MAX_IMAGES_PER_MESSAGE = 12  # 6 photos from the owner; very tall or wide ones may be split into parts
 MAX_IMAGE_BYTES_PER_MESSAGE = 20 * 1024 * 1024
 
@@ -293,16 +293,7 @@ class Services:
         return files, images
 
     def research_payload(self, cid: str | None, text: str, provider: str, before: float | None = None) -> dict:
-        from .research_routes import perplexity_messages
-        hist = []
-        if cid and provider == "perplexity":
-            hist = list(reversed(self.s.q("SELECT role,content,provider FROM messages WHERE conversation_id=? AND status IN "
-                                          "('saved','generated') AND created < ? ORDER BY created DESC LIMIT 8",
-                                          (cid, before if before is not None else float("inf")))))
-        return {"question": text, "messages": perplexity_messages([
-            {"role": h["role"], "content": (f"({providers.display_name(h['provider'])} answered:) " if h["role"] == "assistant"
-                                            and h["provider"] and h["provider"] != "perplexity" else "") + redact(h["content"])}
-            for h in hist], text)}
+        return {"question": text}
 
     def _history(self, cid: str, provider: str, before: float | None = None) -> list[str]:
         """The conversation so far, newest kept first within the provider's room, each answer labelled with who
@@ -413,13 +404,9 @@ class Services:
             if attachment_ids or images:
                 raise ValueError(f"{providers.display_name(provider)} takes questions and links, not files or photos. "
                                  "Remove the attachments, or ask Codex or Claude Code about them")
-            payload = self.research_payload(cid, text, provider, before)
-            if provider == "firecrawl":
-                from .research_routes import URL_RE
-                urls = URL_RE.findall(text)
-                return ("Firecrawl will read: " + ", ".join(urls[:3]) if urls else f"Firecrawl web search: {text}")
-            return "Perplexity (Sonar) receives these turns:\n\n" + "\n\n".join(
-                f"[{m['role']}]\n{m['content']}" for m in payload["messages"])
+            from .research_routes import URL_RE
+            urls = URL_RE.findall(text)
+            return ("Firecrawl will read: " + ", ".join(urls[:3]) if urls else f"Firecrawl web search: {text}")
         if images:
             if provider not in IMAGE_ROUTES:
                 raise ValueError(f"{providers.display_name(provider)} can't see photos. Send this message with "

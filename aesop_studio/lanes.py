@@ -38,7 +38,7 @@ CATALOG = [
     ("antigravity", "Antigravity", "speaker", ["agy", "antigravity"], [_LOCAL / "agy" / "bin" / "agy.exe"],
      ["antigravity"],
      "Google billing not verified as included"),
-    ("perplexity", "Perplexity", "research", ["pplx"], [_HOME / ".local" / "bin" / "pplx.ps1"], ["perplexity"],
+    ("perplexity", "Perplexity", "research", ["pplx"], [_HOME / ".local" / "bin" / "pplx.ps1"], [],
      "research tool; not a conversational speaker"),
     ("firecrawl", "Firecrawl", "research", ["firecrawl"], [], ["firecrawl"],
      "research tool (credit-based); not a conversational speaker"),
