@@ -384,6 +384,25 @@ details.card > pre.out { margin: 0 14px 14px; }
 .switch[aria-checked="true"] { background: var(--amber-bg); border-color: var(--amber); }
 .switch[aria-checked="true"] .knob { transform: translateX(20px); background: var(--amber); }
 #spend { scroll-margin-top: var(--s4); }
+.planner-card { display: flex; flex-direction: column; gap: var(--s3); }
+.planner-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: var(--s3); align-items: end; }
+.planner-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.planner-field label { font-size: 12.5px; color: var(--text-2); }
+.planner-goal { width: 100%; min-height: 68px; resize: vertical; font: inherit; }
+.planner-results { display: flex; flex-direction: column; gap: var(--s3); }
+.planner-note { font-size: 12.5px; color: var(--text-2); display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.planner-recs { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--r-ctl); background: var(--sunken); border: 1px solid var(--border); font-size: 12.5px; color: var(--text); }
+.planner-recs p { margin: 0; line-height: 1.45; }
+.planner-row-sel { background: var(--raised); }
+.planner-click { cursor: pointer; }
+.planner-click:hover { background: var(--sunken); }
+.step-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--text-2); grid-column: 1 / -1; }
+.bar > i.ok { background: var(--mint); }
+.bar > i.warn { background: var(--amber); }
+.bar > i.bad { background: var(--red); }
+.legacy-mission { padding: 12px 14px; }
+.legacy-mission > summary { cursor: pointer; font-weight: 600; color: var(--text-2); font-size: 13.5px; }
+.legacy-mission[open] > summary { margin-bottom: var(--s3); color: var(--text); }
 
 /* ---------- inspector ---------- */
 .inspector { grid-area: inspector; display: flex; flex-direction: column; }
