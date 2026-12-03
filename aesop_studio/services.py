@@ -253,6 +253,33 @@ class Services:
             r["meta"] = json.loads(r["meta"])
         return rows
 
+    def stop(self, pid: str, cid: str) -> dict:
+        """Stop every answer still on its way in this conversation (local process tree / metered stream only).
+
+        Follows an automatic transient retry to the task that is actually running. Remote work cannot be proven
+        stopped, so the reply says so; the message resolves as failed/cancelled through the normal poll."""
+        self.project(pid)
+        self._conv(pid, cid)
+        stopped = []
+        for m in self.s.q("SELECT * FROM messages WHERE conversation_id=? AND status='submitted' ORDER BY created",
+                          (cid,)):
+            meta = json.loads(m["meta"])
+            tid = meta.get("task_id") or self._recover_link(m, meta)
+            if not tid:
+                stopped.append({"message_id": m["id"], "task_id": None, "cancel_signalled": False})
+                continue
+            final = self.sup.final(tid)
+            ids = {tid, (final or {}).get("id") or tid}
+            signalled = False
+            for t in ids:
+                signalled = bool(self.sup.cancel(t)) or signalled
+            stopped.append({"message_id": m["id"], "task_id": (final or {}).get("id") or tid,
+                            "cancel_signalled": signalled})
+        self.s.event("chat_stop", pid, conversation=cid, stopped=len(stopped),
+                     signalled=sum(1 for x in stopped if x["cancel_signalled"]))
+        return {"stopped": stopped,
+                "note": "Local process tree terminated; remote work stop is not provable."}
+
     def _resolve(self, m: dict) -> None:
         meta = json.loads(m["meta"])
         if not meta.get("task_id"):

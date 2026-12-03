@@ -713,7 +713,7 @@ class Supervisor:
                     errf = open(out_path + ".err", "wb") if route_id in SEPARATE_STDERR_ROUTES else None
                     proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=errf if errf else subprocess.STDOUT, creationflags=NEW_GROUP,
-                                            env=env)
+                                            start_new_session=os.name != "nt", env=env)
                     if errf:
                         errf.close()  # the child holds its own handle
                 except OSError as e:

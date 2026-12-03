@@ -2526,7 +2526,7 @@ async function renderChat() {
     if (!got.length) return; // plain text pastes normally
     e.preventDefault(); addFiles(got.map((f) => ({ file: f, path: f.name })));
   };
-  let sending = false;
+  let sending = false, working = false, stopping = false;
   const messageProvider = () => ($("chatProv") && $("chatProv").value) || provPick || S.project.provider_default;
   const send = async (confirm) => {
     if (sending) return;
@@ -2542,7 +2542,7 @@ async function renderChat() {
     if (/^\/study\b/i.test(raw.trim())) { const t = raw.trim().replace(/^\/study\s*/i, ""); ta.value = ""; grow(); ssSet(draftKey, ""); setItab("plan"); renderInspector(); studyDialog(pid, t); return; }
     const text = raw.trim() || (pics.length ? `Please look at the attached photo${pics.length > 1 ? "s" : ""}.` : fids.length ? "Please look at the attached files." : "");
     if (!text) { ta.focus(); return; }
-    sending = true; sendBtn.disabled = true; sendBtn.setAttribute("aria-busy", "true");
+    sending = true; paintSend();
     try {
       await api("POST", `/api/projects/${pid}/conversations/${cid}/messages`,
         { text, attachment_ids: [...chosen(), ...fids, ...pics], provider, confirm_switch: !!confirm });
@@ -2561,9 +2561,30 @@ async function renderChat() {
         ], "Send with this provider");
         if (go) return send(true);
       } else banner(e.message, "bad");
-    } finally { sending = false; sendBtn.disabled = false; sendBtn.removeAttribute("aria-busy"); }
+    } finally { sending = false; paintSend(); }
   };
-  const sendBtn = btn("Send", () => send(false), "primary", "send");
+  const sendBtn = btn("Send", () => (working ? stopWork() : send(false)), "primary", "send");
+  // While a provider is working the primary button becomes Stop; it cancels the local process tree / metered stream.
+  function paintSend() {
+    const stop = (working || stopping) && !sending;
+    sendBtn.className = "btn " + (stop ? "danger" : "primary");
+    sendBtn.disabled = stopping || (sending && !working);
+    sendBtn.toggleAttribute("aria-busy", stopping || sending);
+    sendBtn.title = stop ? "Stop the provider: ends the local process tree; remote work cannot be proven stopped" : "";
+    sendBtn.replaceChildren(icon(stop ? "stop" : "send"), stopping ? "Stopping…" : stop ? "Stop" : "Send");
+  }
+  async function stopWork() {
+    if (stopping) return;
+    stopping = true; paintSend();
+    const giveUp = setTimeout(() => { if (stopping) { stopping = false; paintSend(); } }, 15000); // never leave the button stuck
+    try {
+      const r = await api("POST", `/api/projects/${pid}/conversations/${cid}/stop`);
+      const hit = (r.stopped || []).filter((x) => x.cancel_signalled).length;
+      if (!hit) stopping = false;
+      banner(hit ? "Stop sent. The provider process was ended; remote work cannot be proven stopped." : "Nothing was left running to stop.", hit ? "ok" : "");
+    } catch (e) { stopping = false; clearTimeout(giveUp); banner(e.message, "bad"); }
+    S.msgSig = ""; if (gen === S.viewGen) drawMsgs(); else paintSend();
+  }
   const preview = async () => guard(async () => {
     const provider = messageProvider();
     const r = await api("POST", `/api/projects/${pid}/conversations/${cid}/preview`,
@@ -2760,6 +2781,7 @@ async function renderChat() {
     }
     clearInterval(S.poll);
     const pending = msgs.filter((m) => m.status === "submitted");
+    working = pending.length > 0; if (!working) stopping = false; paintSend();
     if (!pending.length) return;
     let ticks = 0, busy = false;
     const timer = setInterval(async () => {

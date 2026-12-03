@@ -579,6 +579,10 @@ class Handler(BaseHTTPRequestHandler):
         self.json(self.app.svc.send(pid, cid, b.get("text", ""), b.get("attachment_ids", []), b.get("provider"),
                                     bool(b.get("confirm_switch"))), 202)
 
+    @route("POST", r"/api/projects/(\w+)/conversations/(\w+)/stop")
+    def conversation_stop(self, sess, pid, cid):
+        self.json(self.app.svc.stop(pid, cid))
+
     @route("GET", r"/api/projects/(\w+)/artifacts")
     def artifacts(self, sess, pid):
         self.json(self.app.svc.artifacts(pid))
