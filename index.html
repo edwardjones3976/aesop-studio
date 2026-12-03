@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Aesop Studio</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: #0e1116; color: #e6e9ef;
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 640px; width: 100%; }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .mark { width: 40px; height: 40px; }
+  h1 { font-size: 1.75rem; margin: 0; letter-spacing: -0.01em; }
+  p { margin: 0 0 16px; color: #aab2c0; }
+  .card {
+    background: #161b24; border: 1px solid #263041; border-radius: 12px;
+    padding: 20px 22px; margin: 24px 0;
+  }
+  .card h2 { font-size: 1rem; margin: 0 0 8px; color: #e6e9ef; }
+  pre {
+    margin: 0; padding: 12px 14px; overflow-x: auto; border-radius: 8px;
+    background: #0b0e13; border: 1px solid #263041; color: #d6e2ff;
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  ul { margin: 0; padding-left: 20px; color: #aab2c0; }
+  li { margin: 4px 0; }
+  a { color: #7fb0ff; }
+  a:focus-visible { outline: 2px solid #7fb0ff; outline-offset: 2px; }
+  small { color: #7d8799; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <rect x="1" y="1" width="30" height="30" rx="9" fill="#1d2a44" stroke="#3b5384"/>
+      <path d="M9.5 22.5 16 8.5l6.5 14M12.2 17h7.6" fill="none" stroke="#7fb0ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="16" cy="8.5" r="1.7" fill="#7fb0ff"/>
+    </svg>
+    <h1>Aesop Studio</h1>
+  </div>
+  <p>A personal, local-first browser workspace for AI projects on Windows: project chat, supervised agent tasks, cited research, project memory and an evidence ledger.</p>
+
+  <div class="card">
+    <h2>Studio runs on your own machine</h2>
+    <p>By design, the Studio server listens on loopback only and keeps its data and provider sign-ins on your PC, so it is not served from this page. Run it locally to use it:</p>
+<pre>git clone https://github.com/edwardjones3976/aesop-studio.git
+cd aesop-studio
+.\start.ps1</pre>
+  </div>
+
+  <div class="card">
+    <h2>What you get locally</h2>
+    <ul>
+      <li>Chat and Model Lab across the usable provider routes</li>
+      <li>Supervised agent tasks scoped to a project folder, with live redacted output</li>
+      <li>Research notebook with SSRF-safe public fetch and approved local documents</li>
+      <li>Project memory with provenance, plus budget, acceptance and latency evidence</li>
+    </ul>
+  </div>
+
+  <p><a href="https://github.com/edwardjones3976/aesop-studio">Source and documentation on GitHub</a></p>
+  <small>Python 3.11+ standard library only. No credentials are stored or shown on this page.</small>
+</main>
+</body>
+</html>
