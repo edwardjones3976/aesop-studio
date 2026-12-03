@@ -263,7 +263,22 @@ class TestLoginApp(unittest.TestCase):
         spawned: list[subprocess.Popen] = []
         real_popen = subprocess.Popen
 
+        def _cleanup_spawned():
+            for p in spawned:
+                if p.poll() is None:
+                    p.kill()
+                    try:
+                        p.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+        self.addCleanup(_cleanup_spawned)
+
         def fake_popen(*args, **kwargs):
+            cmd = args[0] if args else kwargs.get("args", ())
+            if not (isinstance(cmd, (list, tuple)) and "aesop_studio" in cmd):
+                # Do not hijack internal subprocess.run calls (e.g. taskkill on Windows).
+                return real_popen(*args, **kwargs)
             p = real_popen(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
