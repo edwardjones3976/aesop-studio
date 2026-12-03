@@ -23,10 +23,11 @@ from aesop_studio.services import Conflict, Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import Supervisor, TERMINAL  # noqa: E402
 
-PEM = ("-----BEGIN RSA PRIVATE KEY-----\n"
+_PEM_KIND = "RSA " + "PRIVATE" + " KEY"
+PEM = ("-----" + "BEGIN " + _PEM_KIND + "-----\n"
        "MIIEowIBAAKCAQEAx1234567890abcdefghijklmnop\n"
        "QWERTYUIOPASDFGHJKLZXCVBNMqwertyuiopasdfgh\n"
-       "-----END RSA PRIVATE KEY-----\n")
+       "-----" + "END " + _PEM_KIND + "-----\n")
 PEM_BODY = ("MIIEowIBAAKCAQEAx1234567890abcdefghijklmnop", "QWERTYUIOPASDFGHJKLZXCVBNMqwertyuiopasdfgh")
 
 

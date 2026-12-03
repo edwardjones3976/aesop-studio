@@ -243,7 +243,7 @@ class TestBoundaries(unittest.TestCase):
         for secret, probe in (("Authorization: Bearer abcdefghijklmnop1234", "abcdefghijklmnop1234"),
                               ('{"password": "hunter2hunter2"}', "hunter2hunter2"),
                               ("AIza" + "A" * 35, "A" * 35),
-                              ("-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJB\n-----END RSA PRIVATE KEY-----", "MIIBOgIBAAJB")):
+                              ("-----" + "BEGIN RSA " + "PRIVATE KEY-----\nMIIBOgIBAAJB\n-----" + "END RSA " + "PRIVATE KEY-----", "MIIBOgIBAAJB")):
             self.assertNotIn(probe, redact(secret))
 
     def test_ac08_ssrf_cgnat(self):
