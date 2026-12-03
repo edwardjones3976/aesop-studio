@@ -111,3 +111,12 @@
 
 .view:has(.arena) { height: 100%; flex: 1 1 auto; min-height: 0; }
 .canvas .view:has(.arena) { overflow: hidden; }
+.arena-start {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap;
+  padding: var(--s3) var(--s4); background: var(--panel); border: 1px solid var(--border-2);
+  border-left: 3px solid var(--coral); border-radius: var(--r-panel);
+}
+.arena-start-copy { flex: 1 1 360px; min-width: 0; }
+.arena-start-copy strong { font-size: 15px; }
+.arena-start-copy p { margin: 6px 0 0; font-size: 13px; color: var(--text-2); line-height: 1.5; }
+.arena-start-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

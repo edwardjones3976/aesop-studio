@@ -349,10 +349,10 @@ function globalKeys(e) {
     return;
   }
   if (isTyping(e.target)) return;
-  if (e.ctrlKey && !e.altKey && !e.shiftKey && ["1", "2", "3", "4"].includes(e.key) && S.project) {
+  if (e.ctrlKey && !e.altKey && !e.shiftKey && ["1", "2", "3", "4"].includes(e.key) && (S.project || e.key === "4")) {
     e.preventDefault();
     if (e.key === "3") { openResearch(); return; }
-    if (e.key === "4") { setTab("arena"); return; }
+    if (e.key === "4") { openArena(); return; }
     setTab(["chat", "agent"][Number(e.key) - 1]); return;
   }
   if (e.key === "?" && !e.ctrlKey && !e.altKey) { e.preventDefault(); showShortcuts(); }
@@ -360,7 +360,7 @@ function globalKeys(e) {
 
 // ---------- breadcrumb + route indicator ----------
 function crumbs() {
-  const parts = S.global ? ["Studio", GL[S.global]] : S.project ? [S.project.name, WS[S.tab] || "", S.activity] : ["Studio", "Welcome"];
+  const parts = S.global ? ["Studio", GL[S.global]] : S.project ? [S.project.name, WS[S.tab] || "", S.activity] : S.tab === "arena" ? ["Studio", "Arena", S.activity] : ["Studio", "Welcome"];
   $("crumbs").replaceChildren(...parts.filter(Boolean).map((p, i, a) => h("li", i === a.length - 1 ? { "aria-current": "page" } : {}, h("span", {}, p))));
 }
 function setActivity(a) { S.activity = a || ""; crumbs(); }
@@ -379,6 +379,7 @@ let PAL = { items: [], sel: 0, opener: null };
 function paletteItems() {
   const it = [];
   if (S.project) for (const [k, v] of Object.entries(WS)) it.push({ g: "Workspace", ico: { chat: "chat", agent: "terminal", arena: "columns", memory: "layers", artifacts: "bookmark" }[k], label: `Go to ${v}`, key: { chat: "Ctrl 1", agent: "Ctrl 2", arena: "Ctrl 4" }[k], run: () => setTab(k) });
+  if (!S.project) it.push({ g: "Workspace", ico: "columns", label: "Go to Arena", key: "Ctrl 4", run: () => openArena() });
   if (S.project) it.push({ g: "Workspace", ico: "search", label: "Open the research notebook (in Chat)", key: "Ctrl 3", run: () => openResearch() });
   for (const p of S.projects) it.push({ g: "Project", ico: "folder", label: `Switch to ${p.name}`, hint: p.root, run: () => openProject(p.id) });
   it.push({ g: "Action", ico: "plus", label: "New project", run: newProject });
@@ -1413,6 +1414,7 @@ function wireNav() {
   };
   document.querySelectorAll("[data-global]").forEach((b) => (b.onclick = () => { closeOverlay(false); openGlobal(b.dataset.global); }));
   document.querySelectorAll("#tabs [data-tab]").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
+  $("arenaBtn").onclick = () => openArena();
   $("tabs").addEventListener("keydown", (e) => {
     if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft"].includes(e.key)) return;
     e.preventDefault();
@@ -1470,19 +1472,19 @@ async function loadProjects() {
   if (!S.projects.length) $("projectList").append(h("p", { class: "muted" }, "No projects yet."));
 }
 function renderWelcome() {
-  navBump();
+  navBump(); S.tab = "chat"; markNav();
   S.lay = loadJSON(layKey(), { tab: "chat", w: {} }); layout(); crumbs(); renderInspector();
   $("view").replaceChildren(h("div", { class: "empty welcome" }, h("div", { class: "eico" }, icon("folder")), h("div", { class: "et" }, h("strong", {}, "Start with a project"),
     h("p", {}, "A project is one folder you choose. Chats, files, agent tasks, research and memory stay inside it. Studio never reads outside the folder you select."),
     h("div", { class: "row" }, btn("Create project", newProject, "primary", "plus"), btn("Check provider routes", () => openGlobal("providers"), "ghost", "providers")))));
 }
-async function newProject() {
+async function newProject(tab) {
   closeOverlay(false);
   const usable = usableRoutes();
   const disabled = Object.entries(S.routes).filter(([, r]) => r.state === "READY_METERED_DISABLED").map(([id]) => id);
   const v = await newProjectDialog(usable, disabled);
   if (!v) return;
-  await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base", v.base); } catch { /* */ } await loadProjects(); openProject(p.id); });
+  await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base", v.base); } catch { /* */ } await loadProjects(); openProject(p.id, typeof tab === "string" ? tab : undefined); });
 }
 // Folder picking without typing blind: the location box auto-completes existing folders as you type, and the
 // preview says exactly which folder will be used or created ("create a folder named after the project" by default).
@@ -1592,7 +1594,7 @@ async function projectSettings() {
   });
 }
 
-async function openProject(id) {
+async function openProject(id, tab) {
   navBump(); const nav = S.navGen;
   S.global = null; S.conv = null; S.taskSel = null; S.preview = null; stopWatch(); markNav();
   await guard(async () => {
@@ -1603,7 +1605,7 @@ async function openProject(id) {
     S.lay = loadJSON(layKey(), { tab: "chat", w: {} });
     layout(); renderHeader(); await loadProjects();
     if (nav !== S.navGen) return;
-    await setTab(WS[S.lay.tab] ? S.lay.tab : "chat");
+    await setTab(WS[tab] ? tab : WS[S.lay.tab] ? S.lay.tab : "chat");
   });
 }
 // Route labels outside the header (composer chip, Build line, research draft line) follow the live project default.
@@ -1648,6 +1650,17 @@ function renderHeader() {
 }
 function markNav() {
   document.querySelectorAll("[data-global]").forEach((b) => b.setAttribute("aria-current", S.global === b.dataset.global ? "true" : "false"));
+  const ab = $("arenaBtn"); if (ab) ab.setAttribute("aria-current", S.tab === "arena" && !S.global ? "page" : "false");
+}
+// Top-bar Arena control: with a project it switches to the Arena tab; without one it shows Arena in demo-only mode.
+function openArena() {
+  closeOverlay(false);
+  if (S.project) return setTab("arena");
+  navBump();
+  S.tab = "arena"; S.global = null; S.activity = ""; markNav();
+  document.querySelectorAll("#projectList button").forEach((b) => b.setAttribute("aria-current", "false"));
+  renderHeader(); renderInspector(); banner("");
+  return runRender("arena", RENDER.arena);
 }
 function setTab(tab) {
   if (!WS[tab]) tab = "chat";
@@ -3237,6 +3250,7 @@ function arenaBothEligible() {
   return !!(ARENA.a && ARENA.b && arenaLaneEligible(ARENA.a) && arenaLaneEligible(ARENA.b));
 }
 function arenaRefuseHint() {
+  if (!S.project) return "Run both needs an open project and two free lanes. Open or create a project first; demos and cost estimates work now.";
   if (arenaBothEligible()) return ARENA.note || "Dispatch two free-route chat turns side by side.";
   const bad = [ARENA.a, ARENA.b].filter((id) => id && !arenaLaneEligible(id));
   if (!bad.length) return "Pick two included, local, or simulated lanes to enable Run both.";
@@ -3295,7 +3309,7 @@ function arenaUpdateRunControls() {
   const title = arenaRefuseHint();
   const busy = arenaRunActive();
   if (runBtn) {
-    runBtn.disabled = busy || !ARENA.eligible;
+    runBtn.disabled = busy || !ARENA.eligible || !S.project;
     if (ARENA.cancelPending) {
       runBtn.title = "Stop requested — Run both stays off until cancels finish";
       runBtn.textContent = "Stopping…";
@@ -3576,6 +3590,19 @@ async function arenaStopBoth() {
   else arenaUpdateRunControls();
   banner("Arena stop requested; waiting for both lanes to finish cancelling.", "");
 }
+function arenaStartCard() {
+  const openIn = (p) => { closeOverlay(false); openProject(p.id, "arena"); };
+  const create = () => newProject("arena");
+  return h("section", { class: "arena-start", "aria-label": "Get started with Arena" },
+    h("div", { class: "arena-start-copy" },
+      h("strong", {}, "Compare two lanes side by side"),
+      h("p", {}, "Arena shows the same demo on Lane A and Lane B, each on a provider route you pick, with a cost estimate per lane. Run both sends one chat turn to each lane on free routes (included, local or simulated) and shows the answers next to each other."),
+      h("p", { class: "muted" }, "Browse the demos below any time. To run both lanes, open or create a project first; metered routes stay off until you set a limit.")),
+    h("div", { class: "arena-start-actions" },
+      btn("Create project", create, "primary", "plus"),
+      ...S.projects.slice(0, 4).map((p) => btn(`Open ${p.name}`, () => openIn(p), "outline", "folder")),
+      S.projects.length > 4 ? h("span", { class: "muted" }, `+${S.projects.length - 4} more in the Projects list`) : null));
+}
 function arenaLane(side, routeId) {
   const label = side === "a" ? "Lane A" : "Lane B";
   const costId = side === "a" ? "arenaCostA" : "arenaCostB";
@@ -3596,9 +3623,9 @@ function arenaLane(side, routeId) {
       h("p", { class: "muted" }, "Run both answers appear here for free lanes.")));
 }
 async function renderArena() {
-  if (!S.project || S.global || S.tab !== "arena") return;
+  if (S.global || S.tab !== "arena") return;
   const gen = ++S.viewGen;
-  const pid = S.project.id;
+  const pid = S.project ? S.project.id : null;
   // Preserve in-flight dual runs for this project; cancel + clear when the project changes.
   if (ARENA.runPid && ARENA.runPid !== pid) {
     const orphan = ARENA.lanes;
@@ -3624,7 +3651,7 @@ async function renderArena() {
     if (!catalog.some((x) => x.id === ARENA.demo) && catalog[0]) ARENA.demo = catalog[0].id;
   } catch (e) {
     if (gen !== S.viewGen || S.tab !== "arena" || S.global) return;
-    $("view").replaceChildren(errorView(`Could not load Arena demos: ${e.message}`, () => setTab("arena")));
+    $("view").replaceChildren(errorView(`Could not load Arena demos: ${e.message}`, () => openArena()));
     return;
   }
   if (gen !== S.viewGen || S.tab !== "arena" || S.global) return;
@@ -3646,6 +3673,7 @@ async function renderArena() {
     icon("stop", "sm"), "Stop");
   $("view").replaceChildren(
     h("div", { class: "arena" },
+      S.project ? null : arenaStartCard(),
       h("header", { class: "arena-bar" },
         h("div", { class: "arena-title" }, icon("columns"), h("div", {},
           h("strong", {}, "Arena"),
