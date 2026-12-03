@@ -20,6 +20,7 @@ import time
 from . import ledger, openai_api, plan, providers
 from .security import redact
 from .store import Store, new_id
+from .tasks import TERMINAL
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cost_plans(
@@ -283,11 +284,12 @@ def calibrate(store: Store) -> dict:
     failed = 0
     durations: list[float] = []
     by_provider: dict[str, list[float]] = {}
+    non_completed_terminal = TERMINAL - {"COMPLETED"}
     for r in task_rows:
         st = r["state"]
         if st == "COMPLETED":
             completed += 1
-        elif st in ("FAILED", "CANCELLED", "TIMED_OUT"):
+        elif st in non_completed_terminal:
             failed += 1
         if r["started"] and r["ended"] and r["ended"] >= r["started"]:
             d = float(r["ended"] - r["started"])
@@ -396,7 +398,7 @@ def classify_step(text: str) -> str:
 def _parse_step_lines(raw: str) -> list[str]:
     lines = []
     for ln in (raw or "").splitlines():
-        cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)]|\[[ xX]\])\s*", "", ln).strip()
+        cleaned = redact(re.sub(r"^\s*(?:[-*•]|\d+[.)]|\[[ xX]\])\s*", "", ln).strip())
         if len(cleaned) >= 3:
             lines.append(cleaned[:240])
     return lines[:_MAX_STEPS]
@@ -404,15 +406,16 @@ def _parse_step_lines(raw: str) -> list[str]:
 
 def decompose_goal(goal: str) -> tuple[list[dict], str]:
     """Turn free-form goal text or a bulleted checklist into structured plan steps."""
-    lines = _parse_step_lines(goal)
+    safe_goal = redact(goal or "")
+    lines = _parse_step_lines(safe_goal)
     if len(lines) >= 2:
         steps = []
         for idx, text in enumerate(lines, 1):
             kind = classify_step(text)
-            steps.append({"id": f"step_{idx}", "title": text, "kind": kind, "status": "todo"})
+            steps.append({"id": f"step_{idx}", "title": redact(text), "kind": kind, "status": "todo"})
         return steps, "parsed_lines"
 
-    text = (lines[0] if lines else (goal or "").strip())[:240]
+    text = redact((lines[0] if lines else safe_goal.strip())[:240])
     if not text:
         return [], "empty"
 
@@ -447,7 +450,7 @@ def decompose_goal(goal: str) -> tuple[list[dict], str]:
             ("Independent review before shipping", "review_audit"),
         ]
     steps = [
-        {"id": f"step_{i}", "title": title, "kind": kind, "status": "todo"}
+        {"id": f"step_{i}", "title": redact(title), "kind": kind, "status": "todo"}
         for i, (title, kind) in enumerate(templates, 1)
     ]
     return steps, "decomposed_goal"
@@ -457,13 +460,13 @@ def _normalize_steps(raw_steps: list | None) -> list[dict]:
     out = []
     for idx, item in enumerate((raw_steps or [])[:_MAX_STEPS], 1):
         if isinstance(item, str):
-            title = " ".join(item.split())[:240]
+            title = redact(" ".join(item.split()))[:240]
             if len(title) < 2:
                 continue
             kind = classify_step(title)
             out.append({"id": f"step_{idx}", "title": title, "kind": kind, "status": "todo"})
         elif isinstance(item, dict):
-            title = " ".join(str(item.get("title") or item.get("content") or "").split())[:240]
+            title = redact(" ".join(str(item.get("title") or item.get("content") or "").split()))[:240]
             if len(title) < 2:
                 continue
             kind = str(item.get("kind") or "")
@@ -494,7 +497,7 @@ def _model_rates(tier: str, custom_rates: dict | None = None) -> dict:
         out = _finite(custom_rates["output_per_m"], 10.0, 0.0, 1000.0)
         disc = _finite(custom_rates.get("cache_discount"), DEFAULT_CACHE_DISCOUNT, 0.0, 1.0)
         return {
-            "model_id": str(custom_rates.get("label") or "custom-model")[:48],
+            "model_id": redact(str(custom_rates.get("label") or "custom-model"))[:48],
             "tier": tier,
             "input_per_m": inp,
             "output_per_m": out,
@@ -519,17 +522,14 @@ def _resolve_step_billing(strategy: str, preferred_tier: str, tier_override: str
 
     Subscription/local steps always carry $0 incremental billed rates while keeping a
     metered API benchmark so users can see the equivalent API value they avoid paying.
+    Custom rates override metered pricing only, preserving strategy billing & tier semantics.
     """
     spec = EXECUTION_STRATEGIES.get(strategy, EXECUTION_STRATEGIES["hybrid_cascade"])
     mode = spec["mode"]
     target_tier = tier_override or preferred_tier
 
-    if custom_rates and custom_rates.get("input_per_m") is not None and mode != "included":
-        billed = _model_rates(target_tier, custom_rates)
-        return billed, billed
-
     if mode == "included":
-        bench = _model_rates(target_tier, None)
+        bench = _model_rates(target_tier, custom_rates)
         return {
             "model_id": "subscription/local",
             "tier": target_tier,
@@ -541,9 +541,9 @@ def _resolve_step_billing(strategy: str, preferred_tier: str, tier_override: str
 
     if mode == "hybrid":
         if target_tier == "frontier":
-            billed = _model_rates("frontier", None)
+            billed = _model_rates("frontier", custom_rates)
             return billed, billed
-        bench = _model_rates(target_tier, None)
+        bench = _model_rates(target_tier, custom_rates)
         return {
             "model_id": "subscription/local",
             "tier": target_tier,
@@ -554,11 +554,11 @@ def _resolve_step_billing(strategy: str, preferred_tier: str, tier_override: str
         }, bench
 
     if mode == "cascade":
-        billed = _model_rates(target_tier, None)
+        billed = _model_rates(target_tier, custom_rates)
         return billed, billed
 
     fixed_tier = tier_override or spec.get("tier", "balanced")
-    billed = _model_rates(fixed_tier, None)
+    billed = _model_rates(fixed_tier, custom_rates)
     return billed, billed
 
 
@@ -715,16 +715,19 @@ def _simulate_plan_core(
 
         retry_p = _step_retry_prob(arch["retry_risk"], base_retry_rate, arch["preferred_tier"], billed_rate["tier"])
         first_pass_success = 1.0 - retry_p
-        # Bounded geometric retry inflation: retries incur ~0.75x extra step cost on average
-        # because partial context is already gathered, capped at 3 attempts.
-        expected_attempts = 1.0 + retry_p * 0.75 + (retry_p ** 2) * 0.75
+        # 3-attempt bounded retry batch where retries incur ~0.75x extra step cost because
+        # partial context is already gathered, normalized by P(batch succeeds) = 1 - retry_p^3
+        # so true expected spend per successful completion is never understated.
+        batch_success_prob = max(1e-6, 1.0 - (retry_p ** 3))
+        expected_attempts = (1.0 + retry_p * 0.75 + (retry_p ** 2) * 0.75) / batch_success_prob
         cps_p50 = p50_usd * expected_attempts
-        cps_p90 = p90_usd * (1.0 + min(1.0, retry_p * 1.4))
+        cps_p90 = p90_usd * max(expected_attempts, (1.0 + min(1.0, retry_p * 1.4)) / batch_success_prob)
 
+        safe_title = redact(st["title"])
         if (billed_rate["billed"]
                 and _TIER_RANK[billed_rate["tier"]] < _TIER_RANK[arch["preferred_tier"]]
                 and retry_p >= 0.32):
-            cheap_trap_steps.append(st["title"])
+            cheap_trap_steps.append(safe_title)
 
         # Identify dominant cost driver for transparent step attribution
         in_cost = (u50 / 1_000_000.0) * bench_rate["input_per_m"]
@@ -746,7 +749,7 @@ def _simulate_plan_core(
 
         step_results.append({
             "id": st["id"],
-            "title": st["title"],
+            "title": safe_title,
             "kind": kind,
             "kind_label": arch["label"],
             "status": st.get("status", "todo"),
@@ -838,7 +841,7 @@ def _budget_fit(expected_usd: float, p90_usd: float, budget_cap: float | None,
             "headroom_p50_usd": round((budget_cap if budget_cap is not None else runtime_remaining), 4),
         }
 
-    if budget_cap is not None and budget_cap > 0:
+    if budget_cap is not None:
         cap = budget_cap
         cap_source = "target_budget"
     elif runtime_limit > 0:
@@ -858,7 +861,7 @@ def _budget_fit(expected_usd: float, p90_usd: float, budget_cap: float | None,
     if cap <= 0:
         return {
             "status": "exceeds_expected",
-            "label": "Over remaining budget",
+            "label": "Over target budget ($0.00 cap)" if cap_source == "target_budget" else "Over remaining budget",
             "cap_usd": 0.0,
             "cap_source": cap_source,
             "utilization_p50_pct": 100.0,
@@ -925,17 +928,13 @@ def estimate(store: Store, payload: dict | None = None) -> dict:
         steps = _normalize_steps(raw_steps)
         steps_source = "custom_steps"
     elif project_id and not goal:
-        plan.ensure_schema(store)
-        rows = store.q(
-            "SELECT id, content, status FROM plan_items WHERE project_id=? ORDER BY pos, created",
-            (project_id,),
-        )
+        rows = plan.effective_items(store, project_id)
         include_done = bool(p.get("include_done"))
         done_steps_count = sum(1 for r in rows if r["status"] == "done")
         picked = [r for r in rows if include_done or r["status"] != "done"]
         steps = [
-            {"id": r["id"], "title": r["content"], "kind": classify_step(r["content"]), "status": r["status"]}
-            for r in picked[:_MAX_STEPS]
+            {"id": r["id"], "title": redact(r["content"]), "kind": classify_step(r["content"]), "status": r["status"]}
+            for r in picked
         ]
         steps_source = "project_plan"
         if not steps:
@@ -1270,10 +1269,7 @@ def project_forecasts(store: Store) -> list[dict]:
     projs = store.q("SELECT id, name, provider_default FROM projects WHERE archived=0 ORDER BY created DESC")
     out = []
     for pr in projs:
-        items = store.q(
-            "SELECT id, content, status FROM plan_items WHERE project_id=? ORDER BY pos, created",
-            (pr["id"],),
-        )
+        items = plan.effective_items(store, pr["id"])
         open_items = [r for r in items if r["status"] != "done"]
         done_count = len(items) - len(open_items)
         actual_usd = _project_actual_spend(store, pr["id"])
@@ -1285,8 +1281,8 @@ def project_forecasts(store: Store) -> list[dict]:
             "context_strategy": "step_isolation",
         })
         api_est = _simulate_plan_core(
-            [{"id": r["id"], "title": r["content"], "kind": classify_step(r["content"]), "status": r["status"]}
-             for r in open_items[:_MAX_STEPS]],
+            [{"id": r["id"], "title": redact(r["content"]), "kind": classify_step(r["content"]), "status": r["status"]}
+             for r in open_items],
             est["config"]["base_context_tokens"],
             "api_cascade",
             "step_isolation",

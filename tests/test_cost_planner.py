@@ -208,6 +208,147 @@ class TestCostPlannerEngine(unittest.TestCase):
         all_rows = cost_planner.list_scenarios(self.store, include_archived=True)
         self.assertEqual([s["id"] for s in all_rows], [saved["id"]])
 
+    def test_credentials_redacted_in_generated_steps_and_saved_scenarios(self):
+        secret = "sk" + "-" + "AbCdEfGhIjKlMnOpQrStUvWxYz1234"
+        saved = cost_planner.save_scenario(self.store, {
+            "goal": f"Fix auth bug with key {secret}",
+            "strategy": "api_balanced",
+        })
+        blob = json.dumps(saved)
+        self.assertNotIn(secret, blob)
+        self.assertIn("[REDACTED]", blob)
+
+        checklist_est = cost_planner.estimate(self.store, {
+            "goal": f"- Audit key {secret}\n- Rotate token {secret}",
+            "strategy": "api_balanced",
+        })
+        self.assertNotIn(secret, json.dumps(checklist_est))
+
+        custom_est = cost_planner.estimate(self.store, {
+            "steps": [{"title": f"Inspect {secret}"}],
+            "custom_rates": {"label": f"model-{secret}", "input_per_m": 1.0, "output_per_m": 2.0},
+            "strategy": "api_balanced",
+        })
+        self.assertNotIn(secret, json.dumps(custom_est))
+        self.assertNotIn(secret, json.dumps(evidence.collect(self.store)))
+
+    def test_calibration_includes_effect_unknown_and_interrupted_tasks(self):
+        root = self.tmp / "calproj"
+        root.mkdir()
+        pr = self.svc.create_project("Cal", str(root), "simulated")
+        now = time.time()
+        states = ["COMPLETED"] * 5 + ["EFFECT_UNKNOWN"] * 3 + ["INTERRUPTED"] * 2
+        for i, st in enumerate(states):
+            self.store.x(
+                "INSERT INTO tasks(id,project_id,provider,prompt,state,created,started,ended) VALUES(?,?,?,?,?,?,?,?)",
+                (f"task_st_{i}", pr["id"], "simulated", "work", st, now - 100, now - 30, now - 10),
+            )
+        cal = cost_planner.calibrate(self.store)
+        self.assertEqual(cal["source"], "empirical")
+        self.assertEqual(cal["terminal_tasks"], 10)
+        self.assertEqual(cal["completed_tasks"], 5)
+        self.assertEqual(cal["failed_tasks"], 5)
+        self.assertAlmostEqual(cal["observed_failure_rate"], 0.5, places=3)
+
+    def test_custom_rates_preserve_strategy_billing_and_tier_penalties(self):
+        custom = {"label": "custom-api", "input_per_m": 3.0, "output_per_m": 12.0, "cache_discount": 0.2}
+        steps = [
+            {"title": "Design schema architecture", "kind": "plan_design"},
+            {"title": "Run unit test suite", "kind": "verify_test"},
+            {"title": "Debug flaky race condition", "kind": "debug_fix"},
+        ]
+        hyb = cost_planner.estimate(self.store, {
+            "steps": steps,
+            "strategy": "hybrid_cascade",
+            "custom_rates": custom,
+        })
+        # Frontier-preferred steps billed at custom rate; routine verify_test stays $0 subscription/local
+        by_kind = {s["kind"]: s for s in hyb["steps"]}
+        self.assertTrue(by_kind["plan_design"]["billed"])
+        self.assertEqual(by_kind["plan_design"]["model"], "custom-api")
+        self.assertFalse(by_kind["verify_test"]["billed"])
+        self.assertEqual(by_kind["verify_test"]["p50_usd"], 0.0)
+        self.assertEqual(by_kind["verify_test"]["model"], "subscription/local")
+
+        fast = cost_planner.estimate(self.store, {
+            "steps": [{"title": "Debug flaky race condition", "kind": "debug_fix"}],
+            "strategy": "api_fast",
+            "custom_rates": custom,
+        })
+        frontier = cost_planner.estimate(self.store, {
+            "steps": [{"title": "Debug flaky race condition", "kind": "debug_fix"}],
+            "strategy": "api_frontier",
+            "custom_rates": custom,
+        })
+        self.assertEqual(fast["steps"][0]["tier"], "fast")
+        self.assertEqual(frontier["steps"][0]["tier"], "frontier")
+        self.assertGreater(fast["steps"][0]["retry_risk"], frontier["steps"][0]["retry_risk"])
+
+    def test_retry_cost_per_success_normalized_by_batch_success_prob(self):
+        est = cost_planner.estimate(self.store, {
+            "steps": [{"title": "Debug flaky race condition", "kind": "debug_fix"}],
+            "strategy": "api_fast",
+            "retry_rate": 0.4,
+        })
+        s = est["steps"][0]
+        p = s["retry_risk"]
+        expected_mult = (1.0 + 0.75 * p + 0.75 * (p ** 2)) / (1.0 - (p ** 3))
+        self.assertAlmostEqual(s["expected_attempts"], round(expected_mult, 2), places=2)
+        self.assertAlmostEqual(s["cost_per_success_usd"], round(s["p50_usd"] * expected_mult, 4), places=3)
+
+    def test_zero_dollar_budget_cap_is_honored_over_runtime_headroom(self):
+        ledger.set_runtime_limit(self.store, 100.0)
+        est = cost_planner.estimate(self.store, {
+            "goal": "Implement backend billing dashboard",
+            "strategy": "api_balanced",
+            "budget_usd": 0,
+        })
+        self.assertEqual(est["budget_fit"]["cap_source"], "target_budget")
+        self.assertEqual(est["budget_fit"]["cap_usd"], 0.0)
+        self.assertEqual(est["budget_fit"]["status"], "exceeds_expected")
+
+    def test_live_plan_reconciles_completed_and_retried_tasks(self):
+        root = self.tmp / "recproj"
+        root.mkdir()
+        pr = self.svc.create_project("Rec", str(root), "simulated")
+        now = time.time()
+        self.store.x(
+            "INSERT INTO tasks(id,project_id,provider,prompt,state,created,checkpoint) VALUES(?,?,?,?,?,?,?)",
+            ("task_orig", pr["id"], "simulated", "build", "FAILED", now - 20, json.dumps({"retried_as": "task_retry"})),
+        )
+        self.store.x(
+            "INSERT INTO tasks(id,project_id,provider,prompt,state,created,checkpoint) VALUES(?,?,?,?,?,?,?)",
+            ("task_retry", pr["id"], "simulated", "build", "COMPLETED", now - 10, json.dumps({"retry_of": "task_orig"})),
+        )
+        # Linked item still stored as 'doing' until reconciled
+        plan.add(self.store, pr["id"], "Build: linked step", source="build", task_ref="task_orig", status="doing")
+        plan.add(self.store, pr["id"], "Remaining open step", status="todo")
+
+        est = cost_planner.estimate(self.store, {"project_id": pr["id"], "strategy": "api_cascade"})
+        self.assertEqual(len(est["steps"]), 1)
+        self.assertEqual(est["done_steps_count"], 1)
+        self.assertEqual(est["steps"][0]["title"], "Remaining open step")
+
+        pfs = cost_planner.project_forecasts(self.store)
+        self.assertEqual(len(pfs), 1)
+        self.assertEqual(pfs[0]["open_steps"], 1)
+        self.assertEqual(pfs[0]["done_steps"], 1)
+
+    def test_live_plan_estimates_more_than_40_items(self):
+        root = self.tmp / "bigproj"
+        root.mkdir()
+        pr = self.svc.create_project("BigPlan", str(root), "simulated")
+        for i in range(55):
+            plan.add(self.store, pr["id"], f"Implement module part {i + 1}", status="todo")
+
+        est = cost_planner.estimate(self.store, {"project_id": pr["id"], "strategy": "api_cascade"})
+        self.assertEqual(len(est["steps"]), 55)
+
+        pfs = cost_planner.project_forecasts(self.store)
+        self.assertEqual(len(pfs), 1)
+        self.assertEqual(pfs[0]["open_steps"], 55)
+        self.assertAlmostEqual(pfs[0]["api_cascade_p50_usd"], est["totals"]["cost_per_success_usd"], places=4)
+
 
 class TestCostPlannerHTTP(unittest.TestCase):
     @classmethod
