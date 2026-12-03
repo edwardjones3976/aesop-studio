@@ -450,6 +450,9 @@ dialog h2 { font-size: 17px; overflow-wrap: anywhere; }
 .pal-foot span { display: inline-flex; align-items: center; gap: 3px; }
 
 /* ---------- responsive ---------- */
+.arena-top { min-height: var(--ctl-h); padding: 0 12px; }
+.arena-top .ico { color: var(--coral); }
+.arena-top[aria-current="page"] { background: var(--raised); border-color: var(--coral); }
 @media (max-width: 1279px) { .cmdk { min-width: 0; } .cmdk .cmdk-t { display: none; } .brand-name { display: none; } }
 @media (max-width: 1023px) { .routeind { max-width: 220px; } }
 @media (max-width: 767px) {
