@@ -28,7 +28,8 @@ from .security import redact
 from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
-MAX_OUTPUT_BYTES = 512 * 1024
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # production full-reply capture ceiling (was 512 KiB; issue #8)
+_TRUNCATED_SUFFIX = "\n[output truncated at limit]\n"
 READ_CHUNK = 64 * 1024
 DEFAULT_TIMEOUT = 15 * 60
 SNAPSHOT_LIMIT = 5000
@@ -54,14 +55,33 @@ def _err_tail(out_path: str, n: int = 300) -> str:
     return redact(" | ".join(lines[-3:]))[-n:]
 
 
+def _cap_output(text: str) -> tuple[str, bool]:
+    """Cap saved reply text at the production ceiling, marking truncation explicitly.
+
+    Returns (capped_text, truncated). The persisted marker keeps a clipped reply from ever
+    presenting as complete in checkpoint results, exports, or comparison snapshots (issue #8).
+    """
+    if len(text) <= MAX_OUTPUT_BYTES:
+        return text, False
+    return text[:MAX_OUTPUT_BYTES] + _TRUNCATED_SUFFIX, True
+
+
 def _log_from(out_path: str, offset: int, limit: int = MAX_OUTPUT_BYTES) -> str:
-    """Bytes written to the append-only task log from *offset* (already redacted by _RedactingLog)."""
+    """Bytes written to the append-only task log from *offset* (already redacted by _RedactingLog).
+
+    When the read window cuts across the production ceiling, the explicit truncation marker is
+    appended so pollers never mistake a clipped stream for a complete reply.
+    """
     try:
         with open(out_path, "rb") as f:
             f.seek(max(0, int(offset)))
-            return f.read(max(0, int(limit))).decode("utf-8", errors="replace")
+            text = f.read(max(0, int(limit))).decode("utf-8", errors="replace")
+            size = os.path.getsize(out_path)
     except OSError:
         return ""
+    if size > max(0, int(offset)) + max(0, int(limit)) and text and not text.endswith("[output truncated at limit]"):
+        text += _TRUNCATED_SUFFIX
+    return text
 
 
 def _codex_err_text(text: str, n: int = 300) -> str:
@@ -540,11 +560,11 @@ class Supervisor:
                     msg = (f"{providers.display_name(route_id)} rejected the API key (invalid or inactive). "
                            f"{research_routes.key_problem(route_id) or ''} Nothing was charged.").strip()
                 return self._end(tid, "FAILED", lid, 0, error=msg)
-            text = out["text"][:MAX_OUTPUT_BYTES]
+            text, text_truncated = _cap_output(out["text"])
             Path(out_path).parent.mkdir(parents=True, exist_ok=True)
             Path(out_path).write_text(text, encoding="utf-8")
             cp = {"mode": "chat", "ledger_id": lid, "result": text, "latency_s": out.get("latency_s"),
-                  "credits_estimate": out.get("credits")}
+                  "credits_estimate": out.get("credits"), **({"output_truncated": True} if text_truncated else {})}
             self._end(tid, "COMPLETED", lid, 0.0, exit_code=0, checkpoint=json.dumps(cp))
 
         threading.Thread(target=go, daemon=True).start()
@@ -615,7 +635,10 @@ class Supervisor:
         release()
         try:
             cp = json.loads(self.get(tid)["checkpoint"] or "{}")
-            cp["result"] = redact(r["text"])[:MAX_OUTPUT_BYTES]
+            capped, capped_truncated = _cap_output(redact(r["text"]))
+            cp["result"] = capped
+            if capped_truncated:
+                cp["output_truncated"] = True
             if r["status"] == "cancelled_presend":
                 return self._end(tid, "CANCELLED", lid, 0, error="cancelled before the request was sent",
                                  checkpoint=json.dumps(cp))
@@ -798,6 +821,8 @@ class Supervisor:
                 try:
                     with open(last_file, "rb") as f:  # bounded read, then the raw (unredacted) file is removed
                         result = redact(f.read(MAX_OUTPUT_BYTES).decode("utf-8", errors="replace"))
+                        if f.seek(0, 2) > MAX_OUTPUT_BYTES:
+                            result += _TRUNCATED_SUFFIX
                 except OSError:
                     pass
                 finally:
@@ -852,7 +877,10 @@ class Supervisor:
                 complete = True
 
             cp = json.loads(self.get(tid)["checkpoint"] or "{}")
-            cp["result"] = (result or "")[:MAX_OUTPUT_BYTES]
+            capped, capped_truncated = _cap_output(result or "")
+            cp["result"] = capped
+            if capped_truncated:
+                cp["output_truncated"] = True
             if multi:
                 cp["models_tried"] = [m for m in tried if m]
                 if tried and tried[-1]:
