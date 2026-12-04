@@ -21,6 +21,7 @@ from . import (
     arena,
     backup,
     browse_agent,
+    cost_planner,
     study,
     browser as browser_mod,
     deletion,
@@ -901,6 +902,27 @@ class Handler(BaseHTTPRequestHandler):
     @route("GET", r"/api/evidence")
     def evidence_get(self, sess):
         self.json(evidence.collect(self.app.store))
+
+    @route("GET", r"/api/cost-plan/overview")
+    def cost_plan_overview(self, sess):
+        self.json(cost_planner.overview(self.app.store))
+
+    @route("POST", r"/api/cost-plan/estimate")
+    def cost_plan_estimate(self, sess):
+        self.json(cost_planner.estimate(self.app.store, self.body()))
+
+    @route("GET", r"/api/cost-plan/scenarios")
+    def cost_plan_scenarios(self, sess):
+        inc = self.query.get("include_archived", [""])[0] in ("1", "true", "yes")
+        self.json({"scenarios": cost_planner.list_scenarios(self.app.store, include_archived=inc)})
+
+    @route("POST", r"/api/cost-plan/scenarios")
+    def cost_plan_save(self, sess):
+        self.json(cost_planner.save_scenario(self.app.store, self.body()), 201)
+
+    @route("POST", r"/api/cost-plan/scenarios/(\w+)/archive")
+    def cost_plan_archive(self, sess, sid):
+        self.json(cost_planner.archive_scenario(self.app.store, sid))
 
     @route("POST", r"/api/budget")
     def budget_set(self, sess):

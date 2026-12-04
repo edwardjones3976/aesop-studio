@@ -360,6 +360,36 @@ class TestArenaHttp(unittest.TestCase):
         # run path uses runGen (not viewGen) so tab remounts do not abandon a live dispatch
         self.assertRegex(text, r"async function arenaRunBoth\(\)[\s\S]*?runGen !== ARENA\.runGen")
 
+    def test_top_bar_arena_control_works_without_a_project(self):
+        st, _, body = self.req("GET", "/")
+        self.assertEqual(st, 200)
+        html = body.decode("utf-8")
+        self.assertRegex(html, r'<button id="arenaBtn"[^>]*>\s*<span class="arena-top-t">Arena</span>')
+        self.assertLess(html.index('id="arenaBtn"'), html.index('id="tabs"'))
+        self.assertIn('data-tab="arena"', html)
+        st, _, body = self.req("GET", "/app.js")
+        text = body.decode("utf-8")
+        self.assertRegex(text, r"function openArena\(\)[\s\S]*?if \(S\.project\) return setTab\(\"arena\"\)")
+        self.assertRegex(text, r"async function renderArena\(\) \{\s*if \(S\.global \|\| S\.tab !== \"arena\"\) return;")
+        self.assertIn("arenaStartCard", text)
+        self.assertRegex(text, r"runBtn\.disabled = busy \|\| !ARENA\.eligible \|\| !S\.project")
+        self.assertIn('e.key === "4") { openArena()', text)
+
+    def test_boot_keeps_arena_opened_during_startup_and_arena_view_scrolls(self):
+        st, _, body = self.req("GET", "/app.js")
+        text = body.decode("utf-8")
+        self.assertRegex(
+            text,
+            r"async function bootData\(\)[\s\S]*?await loadProjects\(\);[\s\S]*?"
+            r'if \(!S\.global && S\.tab === "arena"\) await openArena\(\);[\s\S]*?'
+            r"else \{[\s\S]*?renderWelcome\(\)[\s\S]*?openProject\(S\.projects\[0\]\.id\)",
+        )
+        st, _, body = self.req("GET", "/arena/arena.css")
+        css = body.decode("utf-8")
+        self.assertNotRegex(css, r"\.view:has\(\.arena\)[^}]*overflow:\s*hidden")
+        self.assertNotRegex(css, r"\.canvas \.view:has\(\.arena\)[^}]*overflow:\s*hidden")
+        self.assertRegex(css, r"\.view:has\(\.arena\) \{[^}]*min-height: min-content")
+
     def test_app_js_honors_stop_while_run_pending(self):
         """Stop before /arena/run returns must cancel returned task IDs (Codex/Copilot)."""
         st, _, body = self.req("GET", "/app.js")

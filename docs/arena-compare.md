@@ -5,8 +5,8 @@ Dual-lane model comparison shell **inside Aesop Studio** — left rail tab **Are
 ## Open it
 
 1. Start Studio (`start.ps1` / launch link) on loopback.
-2. Open any project.
-3. Click **Arena** in the left rail (or **Ctrl+4**, or command palette → “Go to Arena”).
+2. Click **Arena** in the top bar (always visible, even with no project open), or press **Ctrl+4**, or use the command palette → “Go to Arena”. With a project open this switches to the **Arena** rail tab.
+3. With no project open, Arena shows an explanation, the demo picker, both demo stages and lane cost estimates, plus **Create project** / **Open <project>** buttons. **Run both** stays disabled until a project is open and both lanes are free routes.
 
 ## What ships
 

@@ -6,7 +6,7 @@ import statistics
 import time
 from pathlib import Path
 
-from . import ledger, providers, usage
+from . import cost_planner, ledger, providers, usage
 from .store import Store
 
 ACCEPTANCE_FILE = Path(__file__).resolve().parent.parent / "docs" / "acceptance.json"
@@ -37,20 +37,20 @@ def collect(store: Store) -> dict:
     routes = providers.cached(store)
     workflow = store.q("SELECT data,created FROM events WHERE kind='workflow_measure' ORDER BY created")
     period = store.one("SELECT MIN(created) a, MAX(created) b FROM tasks")
+    planner = cost_planner.overview(store)
+    allocation = cost_planner.dynamic_envelopes(
+        store,
+        forecasts=planner["project_forecasts"],
+        scenarios=planner["saved_plans"],
+    )
     return {
         "generated_at": time.time(),
         "usage": usage.collect(store),
         "budget": ledger.totals(store),
         "ledger": store.q("SELECT id,provider,route,billing_basis,purpose,reservation_usd,settled_usd,status,created "
                           "FROM ledger ORDER BY created DESC LIMIT 50"),
-        "allocation": [
-            {"envelope": "Audit, research, foundation, visual direction", "cap": 18},
-            {"envelope": "Project workspace and provider access", "cap": 46},
-            {"envelope": "Official-agent supervision and recovery", "cap": 26},
-            {"envelope": "Project memory and research notebook", "cap": 22},
-            {"envelope": "HTML evidence and dashboard", "cap": 12},
-            {"envelope": "Regression, security, backup/restore, review", "cap": 26},
-            {"envelope": "Central repair reserve", "cap": 15}],
+        "planner": planner,
+        "allocation": allocation,
         "acceptance": acceptance(),
         "tasks": {"total": len(tasks), "by_state": by_state, "reconciliations": len(recon),
                   "period": period, "repairs": store.q("SELECT * FROM repairs ORDER BY created DESC")},
