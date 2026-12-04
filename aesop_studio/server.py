@@ -671,9 +671,16 @@ class Handler(BaseHTTPRequestHandler):
     def prompt_generator_schema(self, sess):
         self.json(prompt_generator.schema())
 
+    @route("POST", r"/api/prompt-generator")
+    def prompt_generator_build_global(self, sess):
+        self._prompt_generator_build(None)
+
     @route("POST", r"/api/projects/(\w+)/prompt-generator")
     def prompt_generator_build(self, sess, pid):
         self.app.svc.project(pid)
+        self._prompt_generator_build(pid)
+
+    def _prompt_generator_build(self, pid):
         b = self.body()
         self.json(prompt_generator.generate(
             self.app.store, pid,

@@ -375,6 +375,36 @@ class TestArenaHttp(unittest.TestCase):
         self.assertRegex(text, r"runBtn\.disabled = busy \|\| !ARENA\.eligible \|\| !S\.project")
         self.assertIn('e.key === "4") { openArena()', text)
 
+    def test_prompt_shaper_top_bar_and_global_route(self):
+        cookie, csrf = self.login()
+        hdr = self.auth_headers(cookie, csrf)
+        st, _, body = self.req("POST", "/api/prompt-generator",
+                               {"idea": "Summarize a research paper for a newsletter", "mode": "research"}, hdr)
+        self.assertEqual(st, 201, body)
+        out = json.loads(body)
+        self.assertEqual(out["spend"], "none")
+        self.assertIn("newsletter", out["prompt"])
+        st, _, body = self.req("POST", "/api/prompt-generator", {"idea": "hi"}, hdr)
+        self.assertEqual(st, 400)
+        st, _, html = self.req("GET", "/")
+        html = html.decode("utf-8")
+        self.assertRegex(html, r'<button id="promptBtn"[^>]*>\s*<span class="arena-top-t">Prompt</span>')
+        self.assertLess(html.index('id="promptBtn"'), html.index('id="tabs"'))
+        st, _, body = self.req("GET", "/app.js")
+        text = body.decode("utf-8")
+        self.assertRegex(text, r"function openPromptShaper\(\)[\s\S]*?shapePromptStandalone\(\)")
+        self.assertIn('"/api/prompt-generator"', text)
+        self.assertIn("/prompt-generator/enhance", text)
+        self.assertIn("function enhancePrompt(", text)
+        self.assertIn('label: "Shape a prompt"', text)
+        self.assertIn('label: "Enhance the composer prompt"', text)
+        # Review fixes: a detached composer is never written to; dialog edits survive Enhance; Use in Chat
+        # stages the text as the draft of a picked or newly created conversation.
+        self.assertRegex(text, r"async function enhancePrompt\([\s\S]*?if \(!ta\.isConnected\)[\s\S]*?if \(ta\.value !== before\)")
+        self.assertRegex(text, r"const sent = ta\.value;[\s\S]*?if \(ta\.value !== sent\)[\s\S]*?your edit was kept")
+        self.assertRegex(text, r"async function shapePromptStandalone\(\)[\s\S]*?/conversations`, \{\}\)[\s\S]*?"
+                               r'ssSet\("aesop\.draft\.chat\." \+ cid, out\.text\);[\s\S]*?await setTab\("chat"\)')
+
     def test_boot_keeps_arena_opened_during_startup_and_arena_view_scrolls(self):
         st, _, body = self.req("GET", "/app.js")
         text = body.decode("utf-8")

@@ -210,7 +210,7 @@ def _project_for_enhance(project: dict, route: str) -> dict:
 
 def generate(
     store,
-    pid: str,
+    pid: str | None,
     *,
     idea: str,
     mode: str = "auto",
