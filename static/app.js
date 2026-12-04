@@ -76,7 +76,7 @@ const ICONS = {
   dollar: "M12 2v20M17 6H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6", note: "M4 4h16v16H4zM8 9h8M8 13h8M8 17h5",
   help: "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
   panel: "M3 4h18v16H3zM15 4v16", more: "M12 5h.01M12 12h.01M12 19h.01", users: "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8", diff: "M12 3v12M6 9h12M6 21h12", trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",   list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
-  columns: "M4 4h6v16H4zM14 4h6v16h-6z",
+  columns: "M4 4h6v16H4zM14 4h6v16h-6z", copy: "M9 9h11v11H9zM5 15V4h11", wand: "M4 20L16 8M14 4l1 2 2 1-2 1-1 2-1-2-2-1 2-1zM19 12l.7 1.3L21 14l-1.3.7L19 16l-.7-1.3L17 14l1.3-.7z",
 };
 function icon(name, cls = "") {
   const s = document.createElementNS(SVGNS, "svg");
@@ -382,6 +382,8 @@ function paletteItems() {
   if (!S.project) it.push({ g: "Workspace", ico: "columns", label: "Go to Arena", key: "Ctrl 4", run: () => openArena() });
   if (S.project) it.push({ g: "Workspace", ico: "search", label: "Open the research notebook (in Chat)", key: "Ctrl 3", run: () => openResearch() });
   for (const p of S.projects) it.push({ g: "Project", ico: "folder", label: `Switch to ${p.name}`, hint: p.root, run: () => openProject(p.id) });
+  it.push({ g: "Action", ico: "sparkle", label: "Shape a prompt", hint: "Offline prompt builder", run: () => openPromptShaper() });
+  if (S.project && S.tab === "chat" && !S.global && S.chatComposer && S.chatComposer.ta.isConnected) { const c = S.chatComposer; it.push({ g: "Action", ico: "wand", label: "Enhance the composer prompt", hint: "Included, local or simulated route only", run: () => enhancePrompt(c.ta, c.grow, c.draftKey) }); }
   it.push({ g: "Action", ico: "plus", label: "New project", run: newProject });
   if (S.project) it.push({ g: "Action", ico: "users", label: "Start a roundtable", run: () => openRoundtable(PAL.opener, { mode: "general", roster: rtStoredSel(S.project.id) }) });
   if (S.project) it.push({ g: "Action", ico: "shield", label: "Start a War Room", run: () => openRoundtable(PAL.opener, { mode: "war_room" }) });
@@ -1415,6 +1417,7 @@ function wireNav() {
   document.querySelectorAll("[data-global]").forEach((b) => (b.onclick = () => { closeOverlay(false); openGlobal(b.dataset.global); }));
   document.querySelectorAll("#tabs [data-tab]").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
   $("arenaBtn").onclick = () => openArena();
+  $("promptBtn").onclick = () => openPromptShaper();
   $("tabs").addEventListener("keydown", (e) => {
     if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft"].includes(e.key)) return;
     e.preventDefault();
@@ -2275,32 +2278,40 @@ function photoViewer(url, name) {
   document.body.append(d); d.showModal();
 }
 window.addEventListener("paste", (e) => { if (S.chatPaste && !e.defaultPrevented) S.chatPaste(e); });
+function promptShaperFields(schema, idea) {
+  const opts = (xs) => (xs || []).map((m) => ({ value: m.id, label: m.label }));
+  return [
+    { name: "idea", label: "What should the prompt accomplish?", type: "textarea", value: (idea || "").trim(), required: true,
+      help: "Aesop builds a structured scaffold locally. Nothing is sent to a provider until you Send." },
+    { name: "mode", label: "Mode", type: "select", value: "auto", options: opts(schema.modes) },
+    { name: "output_kind", label: "Output", type: "select", value: "ready", options: opts(schema.output_kinds) },
+    { name: "target", label: "Target", type: "select", value: "universal", options: opts(schema.targets) },
+    { name: "language", label: "Output language", type: "select", value: "en", options: opts(schema.languages) },
+    { name: "audience", label: "Audience (optional)", value: "" },
+    { name: "format", label: "Expected format (optional)", value: "" },
+    { name: "constraints", label: "Constraints (optional)", type: "textarea", value: "" },
+    { name: "context", label: "Extra context (optional)", type: "textarea", value: "" },
+  ];
+}
+function buildShapedPrompt(v) {
+  const body = { idea: v.idea, mode: v.mode, output_kind: v.output_kind, target: v.target, language: v.language,
+    audience: v.audience, format: v.format, constraints: v.constraints, context: v.context };
+  return api("POST", S.project ? `/api/projects/${S.project.id}/prompt-generator` : "/api/prompt-generator", body);
+}
+function shapedTips(r) {
+  const tips = [];
+  if (r.recommended_routes && r.recommended_routes.length) tips.push("Routes: " + r.recommended_routes.map((x) => x.display_name || x.id).join(", "));
+  if (r.variables && r.variables.length) tips.push("Variables: " + r.variables.map((x) => "{" + x.name + "}").join(", "));
+  return tips;
+}
 async function shapePrompt(ta, grow, draftKey) {
   if (!S.project) return;
   await guard(async () => {
     const schema = await api("GET", "/api/prompt-generator/schema");
-    const v = await dialog("Shape a prompt (offline)", [
-      { name: "idea", label: "What should the prompt accomplish?", type: "textarea", value: (ta.value || "").trim(), required: true,
-        help: "Aesop builds a structured scaffold locally. Nothing is sent to a provider until you Send." },
-      { name: "mode", label: "Mode", type: "select", value: "auto",
-        options: (schema.modes || []).map((m) => ({ value: m.id, label: m.label })) },
-      { name: "output_kind", label: "Output", type: "select", value: "ready",
-        options: (schema.output_kinds || []).map((m) => ({ value: m.id, label: m.label })) },
-      { name: "target", label: "Target", type: "select", value: "universal",
-        options: (schema.targets || []).map((m) => ({ value: m.id, label: m.label })) },
-      { name: "language", label: "Output language", type: "select", value: "en",
-        options: (schema.languages || []).map((m) => ({ value: m.id, label: m.label })) },
-      { name: "audience", label: "Audience (optional)", value: "" },
-      { name: "format", label: "Expected format (optional)", value: "" },
-      { name: "constraints", label: "Constraints (optional)", type: "textarea", value: "" },
-      { name: "context", label: "Extra context (optional)", type: "textarea", value: "" },
-    ], "Build prompt");
+    const v = await dialog("Shape a prompt (offline)", promptShaperFields(schema, ta.value), "Build prompt");
     if (!v) return;
     const before = ta.value;
-    const r = await api("POST", `/api/projects/${S.project.id}/prompt-generator`, {
-      idea: v.idea, mode: v.mode, output_kind: v.output_kind, target: v.target, language: v.language,
-      audience: v.audience, format: v.format, constraints: v.constraints, context: v.context,
-    });
+    const r = await buildShapedPrompt(v);
     // Don't clobber edits typed while the offline build was in flight (same idea as send clearing drafts).
     if (ta.value !== before) {
       banner("Prompt shaped, but the composer changed while building — left your edit in place.", "bad");
@@ -2310,14 +2321,89 @@ async function shapePrompt(ta, grow, draftKey) {
     ta.value = r.prompt || "";
     if (typeof grow === "function") grow();
     if (draftKey) ssSet(draftKey, ta.value);
-    const tips = [];
-    if (r.recommended_routes && r.recommended_routes.length) {
-      tips.push("Routes: " + r.recommended_routes.map((x) => x.display_name || x.id).join(", "));
-    }
-    if (r.variables && r.variables.length) tips.push("Variables: " + r.variables.map((x) => "{" + x.name + "}").join(", "));
+    const tips = shapedTips(r);
     banner("Prompt shaped offline" + (tips.length ? " — " + tips.join(" · ") : "") + ".", "ok");
     ta.focus();
   });
+}
+// Optional model polish: server only uses included, local or simulated chat routes (never metered).
+async function enhancePrompt(ta, grow, draftKey) {
+  if (!S.project) return;
+  const pid = S.project.id;
+  const before = ta.value;
+  if (before.trim().length < 20) { banner("Write or shape a prompt of at least 20 characters first, then Enhance.", "bad"); ta.focus(); return; }
+  banner("Enhancing on an included, local or simulated route…");
+  await guard(async () => {
+    const r = await api("POST", `/api/projects/${pid}/prompt-generator/enhance`, { prompt: before });
+    // The composer may have been re-rendered (leave and return) while this was pending: never write to, or save a draft for, a detached one.
+    if (!ta.isConnected) { banner("Prompt enhanced, but you left that composer — nothing was changed.", "bad"); return; }
+    if (ta.value !== before) { banner("Prompt enhanced, but the composer changed meanwhile — left your edit in place.", "bad"); ta.focus(); return; }
+    ta.value = r.prompt || before;
+    if (typeof grow === "function") grow();
+    if (draftKey) ssSet(draftKey, ta.value);
+    banner(`Prompt enhanced via ${r.provider || r.route} (no metered spend).`, "ok");
+    ta.focus();
+  });
+}
+// Result dialog for when no chat composer is on screen (top bar / palette). Returns { action, text }.
+function promptResultDialog(text, tips) {
+  const d = $("dlg");
+  if (d.open) { banner("Finish or cancel the open dialog first."); return Promise.resolve(null); }
+  return new Promise((resolve) => {
+    const f = $("dlgForm"); const opener = document.activeElement;
+    const ta = h("textarea", { name: "prompt", class: "tall", "aria-label": "Shaped prompt" }, text || "");
+    const status = h("p", { class: "muted", role: "status", "aria-live": "polite" }, tips.length ? tips.join(" · ") : "Built offline; nothing was sent to a provider.");
+    const copy = h("button", { type: "button", class: "btn ghost", onclick: async () => {
+      try { await navigator.clipboard.writeText(ta.value); status.textContent = "Copied to the clipboard."; } catch { ta.select(); status.textContent = "Select and copy the text (clipboard blocked)."; }
+    } }, icon("copy"), "Copy");
+    const enh = h("button", { type: "button", class: "btn ghost", disabled: !S.project,
+      title: S.project ? "Polish with an included, local or simulated route (never metered)" : "Open a project to enhance (needs a route to run on)",
+      onclick: async () => {
+        enh.disabled = true; status.textContent = "Enhancing on an included, local or simulated route…";
+        const sent = ta.value;
+        try {
+          const r = await api("POST", `/api/projects/${S.project.id}/prompt-generator/enhance`, { prompt: sent });
+          if (ta.value !== sent) status.textContent = "Enhanced, but you edited the text meanwhile — your edit was kept.";
+          else { ta.value = r.prompt || sent; status.textContent = `Enhanced via ${r.provider || r.route} (no metered spend).`; }
+        } catch (e) { status.textContent = e.message; } finally { enh.disabled = !S.project; }
+      } }, icon("sparkle"), "Enhance");
+    f.replaceChildren(h("h2", { id: "dlgTitle" }, "Shaped prompt"), h("div", { class: "field" }, h("label", {}, "Edit, copy or enhance", ta), status),
+      h("div", { class: "actions" },
+        S.project ? h("button", { class: "btn primary", value: "chat" }, "Use in Chat") : null, copy, enh,
+        h("button", { class: "btn ghost", value: "cancel", formnovalidate: true }, "Close")));
+    d.onclose = () => {
+      if (opener && opener.isConnected && opener.focus) opener.focus();
+      resolve(d.returnValue === "chat" ? { action: "chat", text: ta.value } : null);
+    };
+    d.returnValue = ""; d.showModal();
+  });
+}
+async function shapePromptStandalone() {
+  await guard(async () => {
+    const schema = await api("GET", "/api/prompt-generator/schema");
+    const v = await dialog("Shape a prompt (offline)", promptShaperFields(schema, ""), "Build prompt");
+    if (!v) return;
+    const r = await buildShapedPrompt(v);
+    const out = await promptResultDialog(r.prompt || "", shapedTips(r));
+    if (!out || !S.project) return;
+    // Chat has no composer until a conversation exists: pick or create one and stage the text as its draft first.
+    const pid = S.project.id;
+    const convs = await api("GET", `/api/projects/${pid}/conversations`);
+    let cid = S.conv && convs.some((c) => c.id === S.conv) ? S.conv : (convs[0] && convs[0].id);
+    if (!cid) cid = (await api("POST", `/api/projects/${pid}/conversations`, {})).id;
+    if (!S.project || S.project.id !== pid) return;
+    S.conv = cid; ssSet("aesop.draft.chat." + cid, out.text);
+    await setTab("chat");
+    if (S.chatComposer && S.chatComposer.ta.isConnected) S.chatComposer.ta.focus();
+    banner("Prompt placed in the Chat composer.", "ok");
+  });
+}
+// Top bar / palette entry: shape into the open Chat composer when there is one, otherwise show a result dialog.
+function openPromptShaper() {
+  closeOverlay(false);
+  const c = S.chatComposer;
+  if (S.project && S.tab === "chat" && !S.global && c && c.ta.isConnected) return shapePrompt(c.ta, c.grow, c.draftKey);
+  return shapePromptStandalone();
 }
 
 async function renderChat() {
@@ -2642,8 +2728,10 @@ async function renderChat() {
           paint(); return b; })()),
       h("div", { class: "row" },
         btn("Shape prompt", () => shapePrompt(ta, grow, draftKey), "ghost", "sparkle"),
+        h("button", { type: "button", class: "btn ghost", title: "Polish this prompt on an included, local or simulated route (never metered)", onclick: () => enhancePrompt(ta, grow, draftKey) }, icon("wand"), "Enhance"),
         btn("Preview context", preview, "ghost", "eye"),
         sendBtn)));
+  S.chatComposer = { ta, grow, draftKey };
   root.append(msgsEl, h("div", { class: "composer-dock" }, composer));
   // drop photos, files or whole folders anywhere on the chat
   let dragDepth = 0;

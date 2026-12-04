@@ -59,6 +59,13 @@ class TestPromptGenerator(unittest.TestCase):
         self.assertTrue(r["recommended_routes"])
         self.assertGreater(r["token_estimate"]["input"], 0)
 
+    def test_generate_without_a_project_is_offline_and_unscoped(self):
+        r = prompt_generator.generate(self.store, None, idea="Plan a weekend photo trip", mode="planning")
+        self.assertEqual(r["spend"], "none")
+        self.assertIn("weekend photo trip", r["prompt"])
+        ev = self.store.one("SELECT project_id FROM events WHERE kind='prompt_generator' ORDER BY id DESC LIMIT 1")
+        self.assertIsNone(ev["project_id"])
+
     def test_reusable_variables_and_auto_mode(self):
         r = prompt_generator.generate(
             self.store, self.p["id"],
