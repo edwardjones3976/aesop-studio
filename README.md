@@ -24,7 +24,7 @@ Python **stdlib-only** server (`aesop_studio/`), vanilla JS UI (`static/`), loop
 - **Developer workspace / Agent control:** supervised agent tasks scoped to the project folder. Each task shows live redacted output, the files it changed, and a cancel button that stops the owned process tree. Interrupted tasks are reconciled on restart and never replayed automatically.
 - **Research & Knowledge:** a cited notebook mixing public pages (fetched SSRF-safely) and approved local documents. Exports can include or exclude private sources.
 - **Project memory:** authoritative records, source-linked derived summaries, and explicitly promoted shared knowledge. Corrections supersede old records and keep them for provenance.
-- **Evidence:** live views of the budget ledger, acceptance matrix, task outcomes and latency samples, plus backup and a restore test.
+- **Evidence:** leads with per-route usage tracking (used, remaining when a limit exists, and a local-time reset estimate, with per-model rows and "at this pace" forecasts). Counts are local usage, not your account allowance. The budget ledger, acceptance matrix, task outcomes, latency samples, backup and restore test sit in a collapsed "More evidence" section.
 
 No dependencies beyond Python 3.11+ (stdlib only). There is no build step and nothing is installed globally.
 
