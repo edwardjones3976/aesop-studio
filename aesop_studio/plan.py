@@ -40,6 +40,29 @@ def _task_status(state: str) -> str:
     return "doing"
 
 
+def _final_task(store: Store, task_id: str) -> dict | None:
+    """Resolve a task's final state across automatic transient-error retries (up to 2 hops)."""
+    t = store.one("SELECT id, state, checkpoint FROM tasks WHERE id=?", (task_id,))
+    for _ in range(2):
+        nxt = json.loads((t or {}).get("checkpoint") or "{}").get("retried_as") if t else None
+        if not nxt:
+            break
+        t = store.one("SELECT id, state, checkpoint FROM tasks WHERE id=?", (nxt,)) or t
+    return t
+
+
+def effective_items(store: Store, pid: str) -> list[dict]:
+    """Read project plan items with task-linked statuses reconciled (read-only, retry-aware)."""
+    ensure_schema(store)
+    rows = store.q("SELECT * FROM plan_items WHERE project_id=? ORDER BY pos, created", (pid,))
+    for r in rows:
+        if r["task_ref"]:
+            t = _final_task(store, r["task_ref"])
+            if t:
+                r["status"] = _task_status(t["state"])
+    return rows
+
+
 def list_items(store: Store, sup, pid: str) -> list[dict]:
     ensure_schema(store)
     rows = store.q("SELECT * FROM plan_items WHERE project_id=? ORDER BY pos, created", (pid,))
