@@ -3968,12 +3968,215 @@ async function postBudget(body, okMsg) {
   });
 }
 function tile(k, v, sub, cls = "") { return h("div", { class: "tile " + cls }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), sub ? h("div", { class: "s" }, sub) : null); }
+function fmtTok(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+function fmtDur(s) {
+  const v = Number(s) || 0;
+  if (v >= 3600) return `${(v / 3600).toFixed(1)}h`;
+  if (v >= 60) return `${Math.round(v / 60)}m`;
+  return `${Math.round(v)}s`;
+}
+function fitTone(status) {
+  if (status === "fits_comfortably" || status === "zero_incremental") return "ok";
+  if (status === "fits_tight" || status === "exceeds_p90" || status === "no_limit_set") return "warn";
+  return "bad";
+}
+function buildCostPlanner(e, b) {
+  const pl = e.planner || { projects: [], project_forecasts: [], saved_plans: [], strategies: {}, context_strategies: {}, calibration: {} };
+  const activeProjId = (S.project && S.project.id) || (pl.project_forecasts[0] && pl.project_forecasts[0].project_id) || "";
+  const srcSel = h("select", { "aria-label": "Plan source" },
+    h("option", { value: "" }, "Custom goal / steps"),
+    ...(pl.projects || []).map((p) => {
+      const pf = (pl.project_forecasts || []).find((x) => x.project_id === p.id);
+      const lbl = pf ? `${p.name} (${pf.open_steps} open plan step${pf.open_steps === 1 ? "" : "s"})` : `${p.name} (project context)`;
+      return h("option", { value: p.id, selected: p.id === activeProjId ? "selected" : null }, lbl);
+    }));
+  const goalIn = h("textarea", {
+    class: "planner-goal",
+    "aria-label": "Goal or bullet steps",
+    placeholder: "Describe a goal (auto-decomposed into steps) or paste one step per line, e.g.\n- Audit auth endpoints\n- Add rate limiting\n- Write integration tests",
+  });
+  const stratSel = h("select", { "aria-label": "Execution strategy" },
+    ...Object.entries(pl.strategies || {}).map(([k, v]) => h("option", { value: k, selected: k === "hybrid_cascade" ? "selected" : null }, v.label)));
+  const ctxSel = h("select", { "aria-label": "Context strategy" },
+    ...Object.entries(pl.context_strategies || {}).map(([k, v]) => h("option", { value: k, selected: k === "step_isolation" ? "selected" : null }, v.label)));
+  const outSel = h("select", { "aria-label": "Output verbosity" },
+    h("option", { value: "concise" }, "Concise outputs"),
+    h("option", { value: "standard", selected: "selected" }, "Standard outputs"),
+    h("option", { value: "detailed" }, "Detailed outputs"));
+  const cacheVal = h("span", { class: "muted" }, "75%");
+  const cacheIn = h("input", { type: "range", min: "0", max: "90", step: "5", value: "75", "aria-label": "Prompt cache hit rate" });
+  cacheIn.addEventListener("input", () => { cacheVal.textContent = `${cacheIn.value}%`; });
+  const budgetIn = h("input", {
+    type: "number", min: "0", step: "0.25", "aria-label": "Target budget cap USD",
+    placeholder: b.runtime_limit ? `Remaining ${usd(b.runtime_month_remaining)}` : "Optional target ($)",
+  });
+  const resultsBox = h("div", { class: "planner-results" }, h("p", { class: "muted" }, "Computing dynamic plan forecast…"));
+  let latestReq = 0;
+
+  const currentPayload = () => {
+    const body = {
+      strategy: stratSel.value || "hybrid_cascade",
+      context_strategy: ctxSel.value || "step_isolation",
+      cache_hit_rate: Number(cacheIn.value) / 100,
+      output_budget: outSel.value || "standard",
+    };
+    if (srcSel.value) body.project_id = srcSel.value;
+    if (goalIn.value.trim()) body.goal = goalIn.value.trim();
+    if (budgetIn.value !== "" && isFinite(Number(budgetIn.value))) body.budget_usd = Number(budgetIn.value);
+    return body;
+  };
+
+  const renderResult = (est) => {
+    const t = est.totals;
+    const fit = est.budget_fit || {};
+    const cal = est.calibration || {};
+    const calTxt = cal.source === "empirical"
+      ? `Calibrated from ${cal.terminal_tasks} local task(s) (observed retry ${Math.round((cal.observed_failure_rate || 0) * 100)}%)`
+      : cal.source === "blended"
+        ? `Blended with ${cal.terminal_tasks} local task(s) (retry ${Math.round((est.config.retry_rate || 0) * 100)}%)`
+        : `Heuristic baseline (${Math.round((est.config.retry_rate || 0) * 100)}% retry prior; calibrates automatically after runs)`;
+    const maxStepCost = Math.max(0.0001, ...est.steps.map((s) => s.cost_per_success_usd || s.api_equiv_p50_usd || 0));
+    const maxWf = Math.max(0.0001, ...(est.waterfall || []).map((w) => w.cost_usd || 0));
+
+    const summaryTiles = h("div", { class: "tiles" },
+      tile("Expected (cost/success)", usd(t.cost_per_success_usd), `P10 ${usd(t.p10_usd)} – P90 ${usd(t.p90_with_retries_usd)}`, "lead"),
+      tile("API-equiv benchmark", usd(t.api_equiv_p50_usd), t.p50_usd === 0 ? "$0 incremental on included/local" : `1-pass P50 ${usd(t.p50_usd)}`),
+      tile("Token load (P50)", fmtTok(t.tokens_p50.total), `${t.turns_p50} turns · ${t.loop_context_multiplier}× loop growth`),
+      tile("Budget fit", fit.status === "zero_incremental" ? "$0 included" : (fit.utilization_p50_pct != null ? `${fit.utilization_p50_pct}% of cap` : "No cap"),
+        `${fit.label || ""} · ~${fmtDur(t.duration_p50_s)}`),
+    );
+
+    const metaStrip = h("div", { class: "planner-note" },
+      h("span", { class: `pill ${fitTone(fit.status)}` }, fit.label || fit.status || "estimate"),
+      h("span", {}, `${est.steps.length} step(s) · ${est.config.base_context_detail}`),
+      h("span", {}, calTxt));
+
+    const recsEl = (est.recommendations || []).length
+      ? h("div", { class: "planner-recs" }, ...est.recommendations.map((r) => h("p", {}, r)))
+      : null;
+
+    const compRows = (est.comparisons || []).map((c) => {
+      const tr = h("tr", {
+        class: `planner-click ${c.selected ? "planner-row-sel" : ""}`,
+        title: "Click to apply this strategy",
+        onclick: () => {
+          stratSel.value = c.strategy;
+          ctxSel.value = c.context_strategy;
+          runEstimate();
+        },
+      },
+        h("td", {}, c.label, c.selected ? h("span", { class: "pill ok" }, "active") : null),
+        h("td", { class: "num" }, usd(c.p50_usd)),
+        h("td", { class: "num" }, usd(c.p90_usd)),
+        h("td", { class: "num" }, usd(c.cost_per_success_usd)),
+        h("td", { class: "num" }, `${fmtTok(c.tokens_p50)} (${c.loop_context_multiplier}×)`),
+        h("td", {}, h("span", { class: `pill ${fitTone(c.budget_fit.status)}` }, c.budget_fit.status === "zero_incremental" ? "$0" : (c.budget_fit.utilization_p50_pct != null ? `${c.budget_fit.utilization_p50_pct}%` : "off"))));
+      return tr;
+    });
+
+    const wfEl = (est.waterfall || []).length ? h("div", { class: "card envs" },
+      h("h3", {}, "Optimization savings waterfall (vs. Naive O(N²) Frontier)"),
+      ...est.waterfall.map((w) => {
+        const barFill = h("i", { class: w.id === "selected" ? "ok" : "" });
+        barFill.style.width = `${Math.max(2, (w.cost_usd / maxWf) * 100)}%`;
+        const right = w.saved_pct > 0 ? `${usd(w.cost_usd)} (−${w.saved_pct}%)` : usd(w.cost_usd);
+        return h("div", { class: "env" }, h("span", { class: "en" }, w.label), h("span", { class: "ev" }, right),
+          h("div", { class: "bar", role: "img", "aria-label": `${w.label}: ${right}` }, barFill));
+      })) : null;
+
+    const stepBars = h("div", { class: "card envs" },
+      h("h3", {}, `Per-step cost attribution (${est.steps.length} step${est.steps.length === 1 ? "" : "s"})`),
+      ...est.steps.map((s) => {
+        const val = s.cost_per_success_usd || s.api_equiv_p50_usd || 0;
+        const barFill = h("i", { class: !s.billed ? "ok" : (s.share_pct >= 40 ? "warn" : "") });
+        barFill.style.width = `${Math.max(3, (val / maxStepCost) * 100)}%`;
+        const costTxt = s.billed
+          ? `${usd(s.cost_per_success_usd)} (P10 ${usd(s.p10_usd)}–P90 ${usd(s.p90_usd)})`
+          : `$0.00 (API eq. ${usd(s.api_equiv_p50_usd)})`;
+        return h("div", { class: "env" },
+          h("span", { class: "en" }, s.title),
+          h("span", { class: "ev" }, costTxt),
+          h("div", { class: "step-meta" },
+            h("span", { class: "tag" }, s.kind_label),
+            h("span", { class: "tag" }, s.model),
+            h("span", {}, `${s.turns.p50}t · ${fmtTok(s.tokens_p50.total)} tok · retry ${Math.round(s.retry_risk * 100)}% · ${s.dominant_driver}`)),
+          h("div", { class: "bar", role: "img", "aria-label": `${s.title}: ${costTxt}` }, barFill));
+      }));
+
+    resultsBox.replaceChildren(
+      summaryTiles,
+      metaStrip,
+      recsEl,
+      table(["Strategy (click to apply)", "P50", "P90", "Cost/success", "Tokens (loop)", "Cap fit"], compRows,
+        "Non-binding forecast. Metered routes still reserve worst-case cost before dispatch."),
+      wfEl,
+      stepBars,
+    );
+  };
+
+  const runEstimate = async () => {
+    const id = ++latestReq;
+    try {
+      const est = await api("POST", "/api/cost-plan/estimate", currentPayload());
+      if (id !== latestReq) return;
+      renderResult(est);
+    } catch (err) {
+      if (id !== latestReq) return;
+      resultsBox.replaceChildren(h("p", { class: "muted" }, err.message || "Could not compute forecast."));
+    }
+  };
+
+  [srcSel, stratSel, ctxSel, outSel].forEach((el) => el.addEventListener("change", runEstimate));
+  cacheIn.addEventListener("change", runEstimate);
+  budgetIn.addEventListener("change", runEstimate);
+
+  const saveScenario = async () => {
+    const defTitle = goalIn.value.trim().split("\n")[0].slice(0, 60)
+      || (srcSel.selectedOptions[0] ? srcSel.selectedOptions[0].textContent : "Goal cost plan");
+    const v = await dialog("Save cost scenario", [
+      { name: "title", label: "Scenario name", required: true, value: defTitle },
+    ], "Save");
+    if (!v || !v.title) return;
+    await guard(async () => {
+      await api("POST", "/api/cost-plan/scenarios", { ...currentPayload(), title: v.title });
+      banner("Cost scenario saved.", "ok");
+      await renderEvidence();
+    });
+  };
+
+  const card = h("div", { class: "card planner-card" },
+    h("div", { class: "planner-grid" },
+      h("div", { class: "planner-field" }, h("label", {}, "Plan source"), srcSel),
+      h("div", { class: "planner-field" }, h("label", {}, "Execution strategy"), stratSel),
+      h("div", { class: "planner-field" }, h("label", {}, "Context strategy"), ctxSel),
+      h("div", { class: "planner-field" }, h("label", {}, "Output budget"), outSel),
+      h("div", { class: "planner-field" }, h("label", {}, "Prompt cache hit rate: ", cacheVal), cacheIn),
+      h("div", { class: "planner-field" }, h("label", {}, "Target budget cap (USD)"), budgetIn),
+    ),
+    h("div", { class: "planner-field" }, h("label", {}, "Goal or step list (optional when using a project's live plan)"), goalIn),
+    h("div", { class: "row" },
+      btn("Recalculate", runEstimate, "primary", "refresh"),
+      btn("Save scenario", saveScenario, "", "plus")),
+    resultsBox,
+  );
+
+  // Trigger initial live estimate immediately (non-blocking)
+  runEstimate();
+  return { card, loadProject: (pid) => { srcSel.value = pid; goalIn.value = ""; runEstimate(); } };
+}
+
 async function renderEvidence(budgetOverride) {
   if (S.global !== "evidence") return;
   const gen = ++S.viewGen;
   const e = await api("GET", "/api/evidence");
   if (gen !== S.viewGen || S.global !== "evidence") return;
-  const b = budgetOverride || e.budget; const totalCap = e.allocation.reduce((s, a) => s + a.cap, 0); const maxCap = Math.max(1, ...e.allocation.map((a) => a.cap));
+  const b = budgetOverride || e.budget;
+  const pl = e.planner || { project_forecasts: [], saved_plans: [] };
   const m = { label: h("input", { "aria-label": "Workflow label", placeholder: "Label" }), workflow: h("select", { "aria-label": "Workflow" }, h("option", { value: "native" }, "Previous native workflow"), h("option", { value: "studio" }, "Aesop Studio")),
     elapsed_s: h("input", { type: "number", "aria-label": "Elapsed seconds", placeholder: "seconds" }), manual_steps: h("input", { type: "number", "aria-label": "Manual steps", placeholder: "steps" }), app_switches: h("input", { type: "number", "aria-label": "App switches", placeholder: "switches" }) };
 
@@ -3993,8 +4196,8 @@ async function renderEvidence(budgetOverride) {
       h("div", { class: "section" }, h("label", { for: "limitIn" }, "Monthly operating limit (USD)"),
         h("div", { class: "row" }, limitIn, btn("Save", saveLimit, "primary", "check")),
         h("p", { class: "muted" }, "Caps separately billed API spend for normal use this calendar month. Metered routes stay disabled until a limit is set.")),
-      h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "permitLbl" }, h("label", {}, "Mission development permit")), h("div", { class: "row" }, h("span", { class: "muted" }, permitOn ? "On" : "Off"), sw)),
-        h("p", { class: "muted", id: "permitDesc" }, "Lets Studio bill the $165 mission envelope for Codex API development tests. Turned off automatically every time Studio restarts.")),
+      h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "permitLbl" }, h("label", {}, "Legacy mission permit")), h("div", { class: "row" }, h("span", { class: "muted" }, permitOn ? "On" : "Off"), sw)),
+        h("p", { class: "muted", id: "permitDesc" }, "Optional development test envelope. Turned off automatically every time Studio restarts.")),
       h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "liveLbl" }, h("label", {}, "Live roundtables")), h("div", { class: "row" }, h("span", { class: "muted" }, liveOn ? "On" : "Off"), liveSw)),
         h("p", { class: "muted", id: "liveDesc" }, "Lets approved providers talk to each other in brokered, time-boxed sessions. Off by default. Each session still needs your roster, sharing acknowledgement and caps."))),
     // Cancelled or cut-off API calls keep their reservation as unresolved exposure until the owner enters the real charge.
@@ -4014,26 +4217,62 @@ async function renderEvidence(budgetOverride) {
           }, "sm", "check"))))];
     })());
 
+  const plannerUi = buildCostPlanner(e, b);
+
+  const projectForecastRows = (pl.project_forecasts || []).map((f) => h("tr", {},
+    h("td", {}, f.name),
+    h("td", { class: "num" }, `${f.open_steps} open / ${f.done_steps} done`),
+    h("td", { class: "num" }, `${usd(f.hybrid_p50_usd)} – ${usd(f.hybrid_p90_usd)}`),
+    h("td", { class: "num" }, `${usd(f.api_cascade_p50_usd)} – ${usd(f.api_cascade_p90_usd)}`),
+    h("td", { class: "num" }, usd(f.actual_spend_usd)),
+    h("td", {}, btn("Forecast", () => plannerUi.loadProject(f.project_id), "sm", "refresh"))));
+
+  const savedPlanRows = (pl.saved_plans || []).map((s) => h("tr", {},
+    h("td", {}, s.title),
+    h("td", { class: "num" }, String(s.step_count)),
+    h("td", {}, (s.config && s.config.strategy_label) || "—"),
+    h("td", { class: "num" }, usd(s.totals && s.totals.cost_per_success_usd)),
+    h("td", { class: "num" }, usd(s.budget_cap_usd)),
+    h("td", { class: "num" }, usd(s.actual_usd)),
+    h("td", {}, h("button", { class: "linkish", type: "button", onclick: () => guard(async () => {
+      await api("POST", `/api/cost-plan/scenarios/${s.id}/archive`);
+      banner("Scenario archived.", "ok");
+      await renderEvidence();
+    }) }, "Archive"))));
+
+  const legacyMission = h("details", { class: "card legacy-mission" },
+    h("summary", {}, `Legacy build mission envelope (settled ${usd(b.settled)} of ${usd(b.ceiling)} · permit ${b.permit ? "ON" : "off"})`),
+    h("div", { class: "tiles" },
+      tile("Mission ceiling", usd(b.ceiling), "historical dev envelope", "small"),
+      tile("Settled (billed)", usd(b.settled), "actually charged", "small"),
+      tile("Outstanding reservations", usd(b.outstanding), "held, not spent", "small"),
+      tile("Unresolved exposure", usd(b.ambiguous), null, "small"),
+      tile("Billable permit", b.permit ? "ON" : "off", null, "small"),
+      tile("Phase", String(b.phase ?? "—"), null, "small")));
+
   const accCounts = { ok: 0, warn: 0, bad: 0, n: 0 };
   e.acceptance.forEach((a) => { accCounts[tone(a.status) || "n"]++; });
   const accBar = h("div", { class: "stackbar", role: "img", "aria-label": `Acceptance: ${accCounts.ok} passing, ${accCounts.warn} pending, ${accCounts.bad} failing, ${accCounts.n} other` },
     ...Object.entries(accCounts).filter(([, n]) => n).map(([k, n]) => { const i = h("i", { class: k }); i.style.flexGrow = String(n); return i; }));
 
   $("view").replaceChildren(
-    section("Mission budget", "Mission spending (USD). Allocation is not expenditure.",
-      h("div", { class: "tiles" }, tile("Ceiling", usd(b.ceiling), null, "lead"), tile("Settled (billed)", usd(b.settled), "actually charged"),
-        tile("Outstanding reservations", usd(b.outstanding), "held, not spent"), tile("Remaining", usd(b.remaining))),
-      h("div", { class: "tiles" }, tile("Unresolved exposure", usd(b.ambiguous), null, "small"), tile("Subscription-included runs ($0)", String(b.included_uses ?? "—"), null, "small"),
-        tile("Billable permit", b.permit ? "ON" : "off", null, "small"), tile("Phase", String(b.phase ?? "—"), null, "small"))),
-    section("Runtime (this month)", "Separately billed API spend for normal use. A separate envelope from the mission budget; the two are never added together.",
-      h("div", { class: "tiles" }, tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set: metered routes disabled", "lead"),
-        tile("Settled this month", usd(b.runtime_month_settled)), tile("Outstanding this month", usd(b.runtime_month_outstanding)),
-        tile("Remaining this month", usd(b.runtime_month_remaining)), tile("Metered calls", String(b.metered_calls ?? "—")))),
+    section("Plan & goal cost planner", "Dynamic pre-flight modeling with quadratic O(N²) agent-loop growth, retry cost-per-success, P10–P90 bands, and SQLite history calibration. Estimates are non-binding.",
+      plannerUi.card),
+    (projectForecastRows.length || savedPlanRows.length) ? section("Active project plans & saved scenarios", "Live rollups from open project checklists and archived-safe saved goal budgets.",
+      projectForecastRows.length ? table(["Project", "Plan items", "Hybrid (P50–P90)", "API cascade (P50–P90)", "Actual spent", ""], projectForecastRows) : null,
+      savedPlanRows.length ? table(["Saved scenario", "Steps", "Strategy", "Expected", "Cap", "Actual", ""], savedPlanRows) : null) : null,
+    section("Actual spend & guardrails (this month)", "Live ledger figures for normal operating spend. Metered routes still reserve worst-case cost before dispatch.",
+      h("div", { class: "tiles" },
+        tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set: metered routes disabled", "lead"),
+        tile("Settled this month", usd(b.runtime_month_settled)),
+        tile("Outstanding this month", usd(b.runtime_month_outstanding)),
+        tile("Remaining this month", usd(b.runtime_month_remaining))),
+      h("div", { class: "tiles" },
+        tile("Subscription-included runs ($0)", String(b.included_uses ?? "—"), "zero incremental spend", "small"),
+        tile("Metered calls", String(b.metered_calls ?? "—"), null, "small"),
+        tile("Unresolved exposure", usd(b.ambiguous), null, "small")),
+      legacyMission),
     spend,
-    section("Planning envelopes", `Caps, total $${totalCap}. Allocation is not expenditure.`,
-      e.allocation.length ? h("div", { class: "card envs" }, ...e.allocation.map((a) => { const i = h("i"); i.style.width = `${(a.cap / maxCap) * 100}%`;
-        return h("div", { class: "env" }, h("span", { class: "en" }, a.envelope), h("span", { class: "ev" }, `$${a.cap}`), h("div", { class: "bar", role: "img", "aria-label": `$${a.cap} of $${totalCap}` }, i)); }))
-        : h("p", { class: "muted" }, "No envelopes defined.")),
     section("Acceptance matrix", e.acceptance.length ? `${e.acceptance.length} requirement(s)` : null,
       e.acceptance.length ? h("div", { class: "card" }, accBar, h("div", { class: "legend" },
         h("span", {}, h("span", { class: "dot ok" }), `${accCounts.ok} passing`), h("span", {}, h("span", { class: "dot warn" }), `${accCounts.warn} pending`),

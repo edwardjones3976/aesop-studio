@@ -59,5 +59,8 @@ if "JSON array of plan items" in prompt:  # plan-draft fixture
     reply = _json.dumps([{"step": "Wire the scoring table"}, {"step": "Add renege detection"}])
 if os.environ.get("AESOP_SIM_ASK_RESEARCH") == "1" and "Researcher on call" in prompt and "OPENING" in prompt:
     reply += "\nRESEARCH: sqlite vs lmdb durability for note storage"
+_full_n = int(os.environ.get("AESOP_SIM_FULLREPLY_BYTES", "0"))
+if _full_n > 0 and "FULLREPLY" in prompt:  # fixture: near-ceiling final reply in last_file (checkpoint persistence, issue #8)
+    reply = "x" * _full_n
 print(reply, flush=True)
 Path(out_file).write_text(reply, encoding="utf-8")

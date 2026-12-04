@@ -53,8 +53,10 @@ def build(ev: dict, notes: dict) -> str:
                                       ("Unresolved exposure", f"${b['ambiguous']:.2f}"),
                                       ("Subscription-included runs ($0 incremental)", b["included_uses"]),
                                       ("Billable permit", "ON" if b["permit"] else "off (disabled at completion)")]]))
-    parts.append(table("Planning envelopes: caps, not costs", ["Envelope", "Cap", "Spent"],
-                       [[esc(a["envelope"]), f"${a['cap']}", "$0.00"] for a in ev["allocation"]]))
+    parts.append(table("Dynamic plan cost forecasts (non-binding estimates, not charges)",
+                       ["Plan / scenario", "Expected (P50)", "P90 / Cap", "Spent"],
+                       [[esc(a["envelope"]), f"${float(a.get('expected', 0.0)):.2f}",
+                         f"${float(a['cap']):.2f}", f"${float(a.get('spent', 0.0)):.2f}"] for a in ev["allocation"]]))
     parts.append("<h2>Acceptance matrix</h2>" + table("Requirement → implementation → test → status → evidence",
                  ["ID", "Requirement", "Implementation", "Test", "Status", "Evidence"],
                  [[esc(a["id"]), esc(a["requirement"]), esc(a["implementation"]), esc(a["test"]), pill(a["status"]),
