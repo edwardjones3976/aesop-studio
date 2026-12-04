@@ -356,6 +356,7 @@ class Supervisor:
         self.jobs: dict[str, object] = {}
         self.api_cancel: dict[str, threading.Event] = {}
         self.cancel_flags: set[str] = set()
+        self.retry_successors: dict[str, str] = {}  # original task id -> its automatic retry, so Stop reaches both
         self.lock = threading.Lock()
 
     # ---- state ----
@@ -399,8 +400,16 @@ class Supervisor:
         if not proj:
             return None
         time.sleep(2)  # brief back-off before the single retry
+        if tid in self.cancel_flags or tid + ":timeout" in self.cancel_flags:
+            return None  # Stop landed during the back-off: do not start the successor at all
         new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
                           images=cp.get("images"))
+        # Publish the successor, then re-read the flag; cancel() sets the flag, then reads the successor. Whichever
+        # side runs second sees the other, so a Stop during creation can never leave the retry running.
+        with self.lock:
+            self.retry_successors[tid] = new
+        if tid in self.cancel_flags:
+            self.cancel(new)
         self.store.x("UPDATE tasks SET checkpoint=json_set(COALESCE(checkpoint,'{}'),'$.retry_of',?) WHERE id=?", (tid, new))
         self.store.event("task_retry", t["project_id"], task_id=tid, retry_task_id=new, route=route_id)
         return new
@@ -736,7 +745,7 @@ class Supervisor:
                     errf = open(out_path + ".err", "wb") if route_id in SEPARATE_STDERR_ROUTES else None
                     proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=errf if errf else subprocess.STDOUT, creationflags=NEW_GROUP,
-                                            env=env)
+                                            start_new_session=os.name != "nt", env=env)
                     if errf:
                         errf.close()  # the child holds its own handle
                 except OSError as e:
@@ -897,6 +906,8 @@ class Supervisor:
             # Transient-retry classification: current attempt only (not the combined poll log).
             tail = attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
             retry = self._maybe_retry(tid, route_id, mode, state, cp, tail + " " + (err or ""))
+            if not retry and state == "FAILED" and tid in self.cancel_flags:
+                state, err = "CANCELLED", "cancelled by owner (stopped during the automatic retry back-off)"
             if retry:  # recorded before going terminal, so readers following final() never see a dead end
                 cp["retried_as"] = retry
                 err = f"{err}; transient provider error, retried automatically as {retry}"
@@ -992,6 +1003,10 @@ class Supervisor:
             return False
         # Remember Stop even when no process is registered (multi-model quota→next-model gap).
         self.cancel_flags.add(tid)
+        with self.lock:
+            successor = self.retry_successors.get(tid)
+        if successor:
+            self.cancel(successor)
         if not proc:
             return True
         with self.lock:
