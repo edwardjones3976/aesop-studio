@@ -1,0 +1,36 @@
+name: BlackBox source checks
+on:
+  push:
+    branches: [main, ci/blackbox-runners-01a29294]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.actor == 'edwardjones3976' && github.repository == 'edwardjones3976/aesop-studio'
+    runs-on: [self-hosted, blackbox-linux-1]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Offline source checks
+        shell: bash
+        run: |
+          node --check static/app.js
+          shopt -s nullglob
+          for file in extension/**/*.js; do node --check "$file"; done
+          for file in tests/js/*.mjs; do node "$file"; done
+          AESOP_PROBE_OFFLINE=1 AESOP_SIMULATED_ROUTE=1 python3 -W ignore -m unittest discover -s tests -p 'test_*.py'
+  scan:
+    if: github.actor == 'edwardjones3976' && github.repository == 'edwardjones3976/aesop-studio'
+    runs-on: [self-hosted, blackbox-linux-2]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/ci_secret_scan.py
