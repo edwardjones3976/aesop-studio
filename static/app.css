@@ -66,9 +66,6 @@ p { margin: 0; }
 .topbar { grid-area: top; display: flex; align-items: center; gap: var(--s3); padding: 0 0 0 var(--s3); min-width: 0; padding-top: env(safe-area-inset-top); }
 .brand { display: flex; align-items: center; gap: 10px; flex: none; }
 .mark { width: 30px; height: 30px; flex: none; }
-.mark-bg { fill: var(--raised); stroke: var(--border-2); stroke-width: 1; }
-.mark-stroke { fill: none; stroke: var(--coral); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-.mark-dot { fill: var(--mint); }
 .brand-name { font-size: 15px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
 .crumbs { min-width: 0; flex: 1 1 auto; overflow: hidden; }
 .crumbs ol { list-style: none; margin: 0; padding: 0 0 0 var(--s3); display: flex; align-items: center; gap: 6px; min-width: 0; border-left: 1px solid var(--border); }
