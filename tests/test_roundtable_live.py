@@ -235,6 +235,26 @@ class TestResearcher(TestBroker):
         st = self.run_session(off, limit=20)
         self.assertNotIn("researcher", st["speakers"])
 
+    def test_research_appended_during_poll_is_labelled_on_next_poll(self):
+        rid = self.draft()["id"]
+        first = self.broker._event(rid, "system", "start")
+        second = self.broker._event(rid, "message", "question", seen_upto=first)
+        query = self.store.q
+
+        def append_after_read(sql, args):
+            rows = query(sql, args)
+            if reads.call_count == 1:
+                self.broker._event(rid, "research", "answer", seen_upto=second)
+            return rows
+
+        with mock.patch.object(self.store, "q", side_effect=append_after_read) as reads:
+            batch = self.broker.events(rid, after=first)
+        self.assertEqual([(r["label"], r["seen_label"]) for r in batch], [("E2", "E1")])
+        follow_up = self.broker.events(rid, after=second)
+        self.assertEqual([(r["label"], r["seen_label"]) for r in follow_up], [("E3", "E2")])
+
+    # The two owner requests control the gates. Simulated speakers have their own test.
+    @mock.patch.dict(os.environ, AESOP_SIM_ASK_RESEARCH="0")
     def test_research_releases_rinflight_once_when_set_speaker_errors(self):
         """Codex P2 / Copilot: each lookup releases once; sibling still inflight after first errors."""
         import sqlite3
@@ -290,6 +310,7 @@ class TestResearcher(TestBroker):
             time.sleep(0.1)
         s["thread"].join(10)
 
+    @mock.patch.dict(os.environ, AESOP_SIM_ASK_RESEARCH="0")
     def test_concurrent_research_completions_keep_turns_and_idle_atomic(self):
         """Codex P2 #24: two finishing lookups must not clobber turns or leave state=working."""
         import threading

@@ -100,8 +100,12 @@ class Broker:
     def events(self, rt_id: str, after: int = 0) -> list[dict]:
         """Events labelled E1, E2, … per session (global seq stays the causal key)."""
         allseq = [r["seq"] for r in self.store.q("SELECT seq FROM roundtable_events WHERE rt_id=? ORDER BY seq", (rt_id,))]
+        # Defer concurrent appends until the next poll, when they have labels.
+        if not allseq or allseq[-1] <= after:
+            return []
         labels = {s: f"E{i + 1}" for i, s in enumerate(allseq)}
-        rows = self.store.q("SELECT * FROM roundtable_events WHERE rt_id=? AND seq>? ORDER BY seq", (rt_id, after))
+        rows = self.store.q("SELECT * FROM roundtable_events WHERE rt_id=? AND seq>? AND seq<=? ORDER BY seq",
+                            (rt_id, after, allseq[-1]))
         for r in rows:
             r["label"] = labels[r["seq"]]
             r["seen_label"] = labels.get(r["seen_upto"]) if r["seen_upto"] else None
