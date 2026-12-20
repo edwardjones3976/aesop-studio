@@ -39,7 +39,9 @@ node --check static/app.js
 
 On branches that include the browser v2 Chrome extension, also run `node --check` on `extension/**/*.js` and `node tests/js/*.mjs` when present.
 
-CI runs the same unittest command on **Windows and Ubuntu** with Python 3.11, 3.12, and 3.14, plus the Node checks above.
+## Required pull request checks
+
+The provider handling each PR to `main` runs [Desk Code CI](docs/desk-code-ci.html) on the reviewed commit. The workflow queues six Windows and Ubuntu jobs across Python 3.11, 3.12 and 3.14 with Node 22, plus the full-history diff secret scan. Use the trusted installation on the build machine. A queued job needs a Desk Code invocation. Never run untrusted submissions on the host or substitute a manual success status.
 
 ## Hard rules
 

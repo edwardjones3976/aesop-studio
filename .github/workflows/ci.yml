@@ -1,74 +1,74 @@
 name: CI
 
 on:
-  push:
-    branches: ["**"]
   pull_request:
+    branches: [main]
 
+# No checkout, secrets, or host mounts in the disposable GitHub runner.
+# A trusted Desk Code command services the exact job. See docs/desk-code-ci.html.
+permissions: {}
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: desk-ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+  check:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.14"]
-
+        include:
+          - {slot: win311, name: "test (windows-latest, py3.11)"}
+          - {slot: win312, name: "test (windows-latest, py3.12)"}
+          - {slot: win314, name: "test (windows-latest, py3.14)"}
+          - {slot: linux311, name: "test (ubuntu-latest, py3.11)"}
+          - {slot: linux312, name: "test (ubuntu-latest, py3.12)"}
+          - {slot: linux314, name: "test (ubuntu-latest, py3.14)"}
+          - {slot: scan, name: "secret scan (diff)"}
+    runs-on: [self-hosted, "aesop-desk-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.slot }}"]
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: node --check static/app.js
-        shell: bash
-        run: node --check static/app.js
-
-      - name: node --check extension scripts
-        if: hashFiles('extension/**/*.js') != ''
-        shell: bash
-        run: |
-          shopt -s nullglob
-          for f in extension/**/*.js; do
-            node --check "$f"
-          done
-
-      - name: node tests/js
-        if: hashFiles('tests/js/*.mjs') != ''
-        shell: bash
-        run: |
-          shopt -s nullglob
-          for f in tests/js/*.mjs; do
-            node "$f"
-          done
-
-      - name: unittest (offline, simulated)
-        shell: bash
+      - name: Request and verify the Desk Code check for this merge
         env:
-          AESOP_PROBE_OFFLINE: "1"
-          AESOP_SIMULATED_ROUTE: "1"
-          GITHUB_ACTIONS: "true"
-        run: python -W ignore -m unittest discover -s tests -p "test_*.py"
+          SLOT: ${{ matrix.slot }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, time
+          from pathlib import Path
 
-  secret-scan:
-    name: secret scan (diff)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Scan changed text for credential shapes
-        run: python scripts/ci_secret_scan.py
+          e = os.environ
+          request = dict(repository=e["GITHUB_REPOSITORY"], ref=e["GITHUB_REF"],
+                         run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"],
+                         slot=e["SLOT"], head=e["HEAD"], base=e["BASE"], merge=e["GITHUB_SHA"])
+          print("Requesting", request, flush=True)
+          tmp = Path("/tmp/desk-request.tmp")
+          tmp.write_text(json.dumps(request))
+          tmp.rename("/tmp/desk-request")
+          reply = Path("/tmp/desk-result")
+          deadline = time.monotonic() + 1050
+          while not reply.is_file():
+              if time.monotonic() > deadline:
+                  raise SystemExit("Timed out waiting for Desk Code")
+              time.sleep(1)
+          result = json.loads(reply.read_bytes())
+          if result["request"] != request or result["exit"] != 0:
+              raise SystemExit("Desk Code failed or returned a different candidate")
+          info = result["evidence"]
+          if not re.fullmatch("[0-9a-f]{40}", info["tree"]) or not re.fullmatch("[0-9a-f]{64}", result["log_sha256"]):
+              raise SystemExit("Missing checkout or log digest")
+          slot = request["slot"]
+          if slot == "scan":
+              if info["range"] != request["base"] + "..." + request["merge"] or info["matches"] != 0:
+                  raise SystemExit("Diff scan failed")
+          else:
+              version = "3." + slot[-2:] + "."
+              if (info["os"] != ("Windows" if slot.startswith("win") else "Ubuntu")
+                      or not info["python"].startswith(version) or not info["node"].startswith("v22.")
+                      or info["scripts"] < 1 or info["passed"] < 1 or info["skipped"] < 0
+                      or info["passed"] + info["skipped"] != info["ran"] or info["ran"] < 300):
+                  raise SystemExit("Incomplete test evidence")
+          print(json.dumps(result, indent=2))
+          PY

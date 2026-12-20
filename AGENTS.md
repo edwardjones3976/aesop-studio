@@ -21,3 +21,7 @@ Worked case: on 2026-10-26 Antigravity's default model (`gemini-4-argon-high`) r
 Roles (owner, 2026-11-11): OpenAI Director, Claude Orchestrator, Cursor Foreman, local LLM Warden; see `CONTRIBUTING.md`.
 
 Writer on its own worktree branch → full suite (`scripts\run_tests.ps1`) plus needed live checks → PR → independent non-author review (exact-head gate verdicts from the Warden) → merge. `main` is protected: green CI and one review required. Whoever finds a defect fixes it (owner policy, 2026-11-08).
+
+## Required checks on pull requests to main
+
+After reviewing the entire change, the provider handling the PR runs all seven checks through [Desk Code](docs/desk-code-ci.html) on its exact head. Use the installed controller from the reviewed worktree. Wait for the six test jobs and diff secret scan from GitHub Actions. A queued run needs the provider to start it. Do not dispatch untrusted code to the Windows host, use hosted fallback, or replace required results with manual statuses.
