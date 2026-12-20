@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Running the seven Desk Code checks · Aesop Studio</title>
+<style>
+:root{color-scheme:light dark;--accent:light-dark(#94431e,#ffc09b);--edge:light-dark(#d2d6da,#455562)}
+body{margin:auto;max-width:48rem;padding:clamp(1rem,5vw,3rem);font:1.06rem/1.6 system-ui,sans-serif}
+header{border-bottom:2px solid var(--edge)}header p:first-child,a{color:var(--accent)}
+h1,h2{line-height:1.16;letter-spacing:-.03em;text-wrap:balance}h1{font-size:clamp(2rem,5vw,2.9rem)}
+h2{margin-top:2rem;font-size:1.45rem}li{margin:.65rem 0}code,pre{font-size:.92em;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;padding:1rem;border:1px solid var(--edge);border-radius:.6rem}
+ol,ul{padding-left:1.4rem}strong{font-weight:650}
+</style>
+</head>
+<body>
+<header>
+<p>Aesop Studio &nbsp; / &nbsp; Maintainer guide</p>
+<h1>Run the seven Desk Code checks</h1>
+<p>Opening or updating a pull request to <code>main</code> queues the checks. The provider handling the PR starts them through Desk Code after reviewing the exact revision. No hosted fallback, extra poller or branch protection change is needed.</p>
+</header>
+<main>
+<h2>Before you run</h2>
+<p><strong>Only run trusted code.</strong> Windows tests run natively under the local user. A temporary profile and limited environment do not isolate hostile code. Inspect the entire diff, including scripts and tests. The controller accepts only owner-submitted, same-repository PRs with an up-to-date base. Never give a fork access to the Windows host.</p>
+<p>Use a clean worktree at the PR head on the Windows build machine. Check that Docker is running, GitHub CLI has access to the repository and its runners, and the trusted controller is installed outside the checkout. Keep the existing default-branch scan separate.</p>
+<h2>Start one reviewed revision</h2>
+<ol>
+<li>Confirm the PR is open, ready for review and mergeable. Compare the full <code>git rev-parse HEAD</code> value with the reviewed commit and GitHub. Wait for all seven CI jobs to be queued.</li>
+<li>In Desk Code, run <code>cli.run</code> with the PR worktree as <code>cwd</code>, the pinned <code>python</code> program, network access for GitHub and verified downloads, and background execution. Supply these arguments as separate values.</li>
+</ol>
+<pre><code>["-I", "-u", "&lt;trusted installation&gt;/scripts/desk_ci/run.py",
+ "&lt;PR number&gt;", "&lt;reviewed 40-character SHA&gt;"]</code></pre>
+<p>The standard installation is under <code>%USERPROFILE%/actions-runner/project-pool/aesop-desk-code</code>. Resolve that path before calling the connector. Allow 3600 seconds. Keep the execution ID, backend and job ID. Read <code>cli.job_status</code> until it returns an exit code.</p>
+<h2>What counts as green</h2>
+<ul>
+<li>Windows and Ubuntu each run Python 3.11, 3.12 and 3.14. Every job checks <code>static/app.js</code>, all extension JavaScript and any <code>tests/js/*.mjs</code> tests with Node 22, then runs offline, simulated unittest discovery.</li>
+<li>Ubuntu scans the diff from the PR base to the proposed merge using a full Git bundle. The scanner and controller must match the trusted installation.</li>
+<li>Each job gets its own short-lived self-hosted runner. The runner requests a specific check and verifies the local response against GitHub's event, attempt, merge commit and job. It has no checkout, host mounts or Docker socket. Ubuntu test containers have no network. The test subprocesses receive no GitHub token.</li>
+</ul>
+<p>Compare the seven successful GitHub checks and the local <code>results/&lt;run&gt;-&lt;attempt&gt;/</code> receipts. Confirm the head, base, merge tree and required checks again immediately before an authorized merge. The controller has no merge or branch protection operation.</p>
+<h2>If a check stops</h2>
+<p>Read the named local log. Resolve the cause, wait for any active job to finish and use GitHub's <strong>Re-run all jobs</strong> for the same approved revision. Cancel an abandoned run before a fresh attempt. Review a changed revision again. A stale result, competing queue, partial rerun or missing environment must block the merge.</p>
+<h2>Install or recover</h2>
+<p>From an independently reviewed revision, copy <code>.github/workflows/ci.yml</code>, <code>scripts/ci_secret_scan.py</code> and <code>scripts/desk_ci/{check.py,run.py,runtimes.json}</code> into a clean trusted directory, preserving relative paths. Verify each file against the reviewed Git blob. Never update this directory automatically from a pull request. Retain the last working set and the local receipts.</p>
+<p>Use Python 3.14, Git, GitHub CLI and Docker with Linux containers. Preload the exact runner image digest in <code>run.py</code>. The controller verifies the eight runtime archives on every invocation. If a pin changes, inspect the source and use a reviewed replacement. Restore a previous version only with the matching reviewed workflow and controller. Leave the seven GitHub Actions checks and strict enforcement in place.</p>
+</main>
+</body>
+</html>
