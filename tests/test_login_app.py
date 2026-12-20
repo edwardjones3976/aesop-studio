@@ -3,6 +3,7 @@ import importlib.util
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -53,13 +54,20 @@ class TestLoginApp(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv.server_address[1]
 
-    def test_icon_is_valid_ico(self):
-        tmp = Path(tempfile.mkdtemp(prefix="aesop-ico-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
-        ico = login_app.write_icon(tmp / "aesop.ico")
-        data = ico.read_bytes()
-        self.assertTrue(data.startswith(b"\x00\x00\x01\x00\x01\x00"))
-        self.assertGreater(len(data), 64)
+    def test_launcher_icon_has_multiple_resolutions(self):
+        data = login_app.ICON_FILE.read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", data)
+        self.assertEqual((reserved, kind), (0, 1))
+        sizes = set()
+        for index in range(count):
+            w, h, depth, length, offset = struct.unpack_from("<BB4xHII", data, 6 + index * 16)
+            self.assertEqual(w, h)
+            self.assertEqual(depth, 32)
+            self.assertGreaterEqual(offset, 6 + count * 16)
+            self.assertGreater(length, 0)
+            self.assertLessEqual(offset + length, len(data))
+            sizes.add(w or 256)
+        self.assertTrue({16, 32, 48, 256} <= sizes)
 
     def test_ps_lit_escapes_quotes(self):
         self.assertEqual(login_app._ps_lit("O'Brien"), "'O''Brien'")

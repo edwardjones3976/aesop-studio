@@ -214,8 +214,11 @@ class Handler(BaseHTTPRequestHandler):
             "Set-Cookie": f"aesop_session={sess}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_DAYS * 86400}"})
 
     def _static(self, path: str):
-        if path == "/favicon.ico":  # the page declares its own icon; answer quietly instead of 404 noise
-            return self._send(204, b"", "image/x-icon")
+        if path == "/favicon.ico":
+            icon = STATIC.parent / "tools" / "aesop.ico"
+            if not icon.is_file():
+                return self.err(404, "not found")
+            return self._send(200, icon.read_bytes(), "image/x-icon")
         if path == "/":
             path = "/index.html"
         f = (STATIC / path.lstrip("/")).resolve()

@@ -1,4 +1,4 @@
-# Aesop Studio
+# <img src="static/aesop.svg" width="36" height="36" alt="" align="absmiddle"> Aesop Studio
 
 [![CI](https://github.com/edwardjones3976/aesop-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/edwardjones3976/aesop-studio/actions/workflows/ci.yml)
 

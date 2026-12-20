@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Aesop Studio</title>
+  <defs>
+    <linearGradient id="coal" x2=".36" y2="1">
+      <stop stop-color="#2c4055"/>
+      <stop offset="1" stop-color="#0b111a"/>
+    </linearGradient>
+    <linearGradient id="ember" x2=".3" y2="1">
+      <stop stop-color="#ffc09b"/>
+      <stop offset=".53" stop-color="#ff916c"/>
+      <stop offset="1" stop-color="#ff7057"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="1" y2="0">
+      <stop stop-color="#ffc69b"/>
+      <stop offset="1" stop-color="#ff916c"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="31" fill="url(#coal)" stroke="#3a4d63" stroke-width="2"/>
+  <path fill="url(#ember)" d="M20 100 48 40A18 18 0 0 0 63 50L39 100Z"/>
+  <path fill="#ff7756" d="M108 100 80 40A18 18 0 0 1 65 50L89 100Z"/>
+  <path fill="url(#fold)" d="M20 100Q35 68 68 68H87L80 83H67Q49 83 39 100Z"/>
+  <circle cx="64" cy="32" r="12" fill="#80e1cb"/>
+</svg>

@@ -347,6 +347,18 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual([t["id"] for t in json.loads(body)], ["task_agentx"])
 
+    def test_studio_icons(self):
+        _, _, page = self.req("GET", "/")
+        self.assertIn(b'href="/favicon.ico"', page)
+        self.assertIn(b'src="/aesop.svg"', page)
+        status, headers, icon = self.req("GET", "/favicon.ico")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/x-icon")
+        self.assertEqual(icon, (Path(__file__).resolve().parents[1] / "tools" / "aesop.ico").read_bytes())
+        self.assertEqual(self.req("GET", "/aesop.svg")[0], 200)
+        self.assertEqual(self.req("GET", "/favicon.ico", headers={"Host": "evil.com"})[0], 421)
+        self.assertEqual(self.req("GET", "/tools/login_app.py")[0], 404)
+
     def test_static_and_no_secrets_in_bundle(self):
         st, _, body = self.req("GET", "/app.js")
         self.assertEqual(st, 200)

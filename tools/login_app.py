@@ -5,7 +5,6 @@ import http.client
 import os
 import re
 import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -274,36 +273,9 @@ def desktop_dir() -> Path:
     return Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
 
 
-def write_icon(path: Path = ICON_FILE) -> Path:
-    """16×16 32-bit ICO of the Studio mark (no extra packages)."""
-    w = h = 16
-    pixels = bytearray()
-    for y in range(h - 1, -1, -1):
-        for x in range(w):
-            inside = 1 <= x <= 14 and 1 <= y <= 14
-            dx, dy = x - 8, y - 8
-            ring = 25 <= dx * dx + dy * dy <= 49
-            stem = 7 <= x <= 8 and 4 <= y <= 12
-            bar = 5 <= x <= 10 and 8 <= y <= 9
-            if not inside:
-                pixels += b"\x00\x00\x00\x00"
-            elif ring or stem or bar:
-                pixels += b"\x6c\x91\xff\xff"  # BGRA coral
-            else:
-                pixels += b"\x1c\x18\x16\xff"
-    and_row = b"\x00\x00\x00\x00"
-    xor_and = bytes(pixels) + and_row * h
-    dib = struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0, len(xor_and), 0, 0, 0, 0) + xor_and
-    entry = struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(dib), 22)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\x00\x00\x01\x00\x01\x00" + entry + dib)
-    return path
-
-
 def install_shortcut(desktop: Path | None = None, timeout: float = 15.0) -> Path:
     desk = desktop or desktop_dir()
     desk.mkdir(parents=True, exist_ok=True)
-    ico = write_icon()
     lnk = desk / SHORTCUT_NAME
     target = windowed_python()
     args = f'"{Path(__file__).resolve()}"'
@@ -313,7 +285,7 @@ def install_shortcut(desktop: Path | None = None, timeout: float = 15.0) -> Path
         f"$s.TargetPath = {_ps_lit(target)}; $s.Arguments = {_ps_lit(args)}; "
         f"$s.WorkingDirectory = {_ps_lit(work)}; $s.WindowStyle = 1; "
         f"$s.Description = 'Sign in to Aesop Studio on this PC'; "
-        f"$s.IconLocation = {_ps_lit(str(ico))}; $s.Save()"
+        f"$s.IconLocation = {_ps_lit(str(ICON_FILE))}; $s.Save()"
     )
     subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], check=True,
                    timeout=timeout, creationflags=CREATE_NO_WINDOW)
@@ -533,7 +505,7 @@ def run_gui() -> None:
     root.resizable(False, False)
     root.geometry("420x260")
     try:
-        root.iconbitmap(str(write_icon()))
+        root.iconbitmap(str(ICON_FILE))
     except tk.TclError:
         pass
     root.deiconify()
