@@ -63,3 +63,19 @@ class DeskCodeTest(unittest.TestCase):
                          dict(total_count=1, workflow_runs=[{"id": 99}])]:
             with patch.object(ci, "api", return_value=response), self.assertRaises(RuntimeError):
                 ci.no_other_queue("123")
+
+    def test_runner_exit_precedes_github_conclusion(self):
+        final = {"status": "completed", "conclusion": "success"}
+        with patch.object(ci, "api", side_effect=[{"status": "in_progress"}, final]), \
+                patch.object(ci.time, "sleep") as pause:
+            self.assertEqual(ci.completed_job(123), final)
+            pause.assert_called_once()
+
+    def test_failed_or_missing_conclusion_never_passes(self):
+        failure = {"status": "completed", "conclusion": "failure"}
+        with patch.object(ci, "api", return_value=failure) as api:
+            self.assertEqual(ci.completed_job(123), failure)
+            api.assert_called_once()
+        with patch.object(ci, "api", return_value={"status": "in_progress"}), \
+                patch.object(ci.time, "sleep"), self.assertRaises(RuntimeError):
+            ci.completed_job(123)

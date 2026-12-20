@@ -317,16 +317,17 @@ class TestApiDeadline(unittest.TestCase):  # stability-07
         os.environ.pop("OPENAI_API_KEY", None)
 
     def test_overall_deadline_and_prompt_cancel(self):
-        t0 = time.time()
+        # Guest wall clocks can jump during host time synchronization.
+        t0 = time.monotonic()
         r = openai_api.stream("hi", "gpt-6-luna", 10, lambda d: None, threading.Event(), timeout=2)
         self.assertEqual(r["status"], "deadline")
-        self.assertLess(time.time() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 5)
         ev = threading.Event()
         threading.Timer(0.5, ev.set).start()
-        t0 = time.time()
+        t0 = time.monotonic()
         r = openai_api.stream("hi", "gpt-6-luna", 10, lambda d: None, ev, timeout=30)
         self.assertEqual(r["status"], "cancelled")
-        self.assertLess(time.time() - t0, 4)
+        self.assertLess(time.monotonic() - t0, 4)
         ev2 = threading.Event()
         ev2.set()
         self.assertEqual(openai_api.stream("hi", "gpt-6-luna", 10, lambda d: None, ev2, timeout=30)["status"],

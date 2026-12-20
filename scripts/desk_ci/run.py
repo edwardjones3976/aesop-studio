@@ -251,6 +251,16 @@ def runner(job, request):
                 api(f"actions/runners/{runner_id}", method="DELETE")
 
 
+def completed_job(job_id):
+    # A stopped one-shot runner can precede GitHub's terminal job update.
+    for i in range(15):
+        result = api(f"actions/jobs/{job_id}")
+        if result["status"] == "completed":
+            return result
+        time.sleep(2)
+    raise RuntimeError(f"job {job_id} never reached a final state")
+
+
 def operate(number, head):
     candidate = snapshot(number, head)
     runs = api(f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}")["workflow_runs"]
@@ -284,7 +294,7 @@ def operate(number, head):
                 data = json.dumps(receipt, sort_keys=True).encode()
                 (base / (slot + ".json")).write_bytes(data)
                 call(*pipe, "cat >/tmp/desk-tmp; mv /tmp/desk-tmp /tmp/desk-result", input=data)
-            final = api(f"actions/jobs/{job['id']}")
+            final = completed_job(job["id"])
             print(slot, receipt.get("evidence"), final["conclusion"], flush=True)
             require(final["runner_name"] == "aesop-desk-" + str(job["id"])
                     and final["status"] == "completed" and final["conclusion"] == "success"
