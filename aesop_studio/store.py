@@ -120,6 +120,10 @@ class Store:
 
     def close(self) -> None:
         self.closed = True
+        self.close_thread()
+
+    def close_thread(self) -> None:
+        """Release only the current HTTP worker's handle, keeping the shared store open."""
         c = getattr(self._local, "c", None)
         if c is not None:
             c.close()

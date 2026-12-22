@@ -3735,6 +3735,106 @@ function arenaLane(side, routeId) {
       "aria-label": label + " dual-run answer" },
       h("p", { class: "muted" }, "Run both answers appear here for free lanes.")));
 }
+function reconnectPanel(pid) {
+  const box = h("details", {class:"reconnect"});
+  const content = h("div", {"aria-live":"polite"});
+  const path = "/api/projects/" + pid + "/arena/reconnect";
+  const button = (label, fn) => h("button", {type:"button", onclick:fn}, label);
+  const detail = (label, node) => h("details",{},h("summary",{},label),node);
+  box.append(h("summary", {}, "Bid Whist · reconnect comparison"), content);
+
+  async function refresh(action, version, extra = {}) {
+    content.replaceChildren(action === "run" ? "Executing the reviewed pair…" : "Loading project evidence…");
+    if (action === "run") {
+      const stop = button("Stop after current test",async()=>{
+        stop.disabled = true;
+        try {
+          const {entries} = await api("GET",path);
+          if (entries[0]?.status === "started" && entries[0]?.baseVersion === version) {
+            await api("POST",path,{action:"stop",version:entries[0].id});
+            stop.textContent = "Stopping after current test";
+          } else stop.disabled = false;
+        } catch { stop.disabled = false; }
+      });
+      content.append(stop);
+    }
+    try {
+      const {enabled,entries,catalog} = await api(action ? "POST":"GET", path,
+        action ? {action,version,...extra} : undefined);
+      const latest = entries[0];
+      const versionId = latest?.id || 0;
+      const pending = ["started","stopping","unconfirmed"].includes(latest?.status);
+      const act = (label,op,data) => button(label,()=>refresh(op,versionId,data));
+      content.replaceChildren(h("p", {}, "Restore one seat’s view after a lost connection. Both programs must match the server on all 64 cases. Synthetic data only."));
+      if (enabled && !pending) {
+        const pair = Object.keys(latest?.candidates || {});
+        const picks = ["A","B"].map((label,i)=>{
+          const sel = h("select",{"aria-label":"Candidate "+label},
+            ...Object.entries(catalog).map(([k,v])=>h("option",{value:k},v.author+" · "+v.label)));
+          sel.value = catalog[pair[i]] ? pair[i] : ["snapshot","delta"][i];
+          return sel;
+        });
+        const run = button("Run through Desk Code",()=>refresh("run",versionId,{pair:picks.map(s=>s.value)}));
+        const update = () => { run.disabled = picks[0].value === picks[1].value; };
+        picks.forEach(s=>s.onchange=update);
+        update();
+        content.append(h("div",{class:"reconnect-actions"},picks,run));
+      } else if (!enabled) content.append("Offline review · execution disabled. ");
+      content.append(button("Refresh",()=>refresh()));
+      if (!latest) return;
+      content.append(h("p",{}, fmtTime(latest.created)+" · "+latest.status+" · selected "+(latest.selected || "none")));
+      if (latest.status === "started") content.append(act("Stop after current test","stop"));
+      if (pending) {
+        content.append(h("p",{},latest.request+" · "+(latest.fault || "pending")));
+        if (latest.status === "unconfirmed" || latest.status === "stopping") {
+          content.append(h("p",{},"Closing preserves the uncertain result. It cannot stop a running job or replay it."),
+            act("Close without selecting","close"));
+        }
+      }
+      const lanes = h("div",{class:"reconnect-pair"});
+      for (const [name,r] of Object.entries(latest.receipts)) {
+        const v = latest.candidates?.[name];
+        lanes.append(h("article",{},
+          h("strong",{},v ? v.author+" · "+v.label : name),
+          h("p",{},r.samples+" passed · "+r.backend),
+          h("p",{},"Warm "+r.warmBytes+" B · cold "+r.coldBytes+" B"),
+          h("p",{},"p95 "+r.p95us+" µs · sampled heap growth "+r.heapGrowth+" B"),
+          h("code",{},r.execution),
+          latest.status === "complete" ? act("Choose "+name,name):null));
+      }
+      content.append(lanes);
+      if (latest.selected) content.append(act("Clear selection","clear"));
+      if (latest.schema === 2) {
+        const code = h("div",{class:"reconnect-pair"});
+        const src = detail("Compare saved source",code);
+        src.ontoggle = async()=>{
+          if (!src.open || code.childNodes.length) return;
+          try {
+            const saved = await api("GET",path+"/"+latest.run);
+            for (const [name,text] of Object.entries(saved.sources)) {
+              code.append(h("article",{}, h("strong",{},name),h("pre",{class:"receipt"},text)));
+            }
+          } catch { code.textContent="Saved source unavailable."; }
+        };
+        content.append(src);
+      }
+      const history = h("div",{});
+      for (const entry of entries) {
+        const row = h("p",{},fmtTime(entry.created)+" · "+entry.status+" · "+(entry.selected || "no choice"));
+        if (!pending && entry.status==="complete" && entry.id !== versionId) {
+          row.append(act("Restore #"+entry.id,"restore",{event:entry.id}));
+        }
+        history.append(row,detail("Evidence #"+entry.id,h("pre",{class:"receipt"},JSON.stringify(entry,null,2))));
+      }
+      content.append(detail("Decision history and source hashes",history));
+    } catch {
+      content.replaceChildren("Request unresolved. Refresh before trying again. ",button("Refresh",()=>refresh()));
+    }
+  }
+  box.addEventListener("toggle",()=>{ if (box.open && !content.childNodes.length) refresh(); });
+  return box;
+}
+
 async function renderArena() {
   if (S.global || S.tab !== "arena") return;
   const gen = ++S.viewGen;
@@ -3786,7 +3886,7 @@ async function renderArena() {
     icon("stop", "sm"), "Stop");
   $("view").replaceChildren(
     h("div", { class: "arena" },
-      S.project ? null : arenaStartCard(),
+      pid ? reconnectPanel(pid) : arenaStartCard(),
       h("header", { class: "arena-bar" },
         h("div", { class: "arena-title" }, icon("columns"), h("div", {},
           h("strong", {}, "Arena"),

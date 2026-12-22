@@ -119,3 +119,17 @@
 .arena-start-copy strong { font-size: 15px; }
 .arena-start-copy p { margin: 6px 0 0; font-size: 13px; color: var(--text-2); line-height: 1.5; }
 .arena-start-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.reconnect { padding:var(--s3); max-height:18rem; overflow:auto; border:1px solid var(--border); border-radius:var(--r-panel); }
+.reconnect summary { cursor:pointer; font-weight:600; }
+.reconnect button { margin:4px; padding:6px 10px; cursor:pointer; border:1px solid var(--border); border-radius:6px; }
+.reconnect .receipt { white-space:pre-wrap; overflow-wrap:anywhere; }
+.reconnect p { overflow-wrap:anywhere; line-height:1.5; }
+
+.reconnect[open] { max-height: 65vh; }
+.reconnect-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr)); gap:var(--s3); }
+.reconnect article { min-width:0; padding:12px; border:1px solid var(--border); border-radius:8px; }
+.reconnect code { display:block; overflow-wrap:anywhere; }
+.reconnect-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.reconnect select { min-width:0; max-width:100%; }
+.reconnect p { margin:6px 0; }

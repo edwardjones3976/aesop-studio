@@ -772,7 +772,7 @@ class Supervisor:
                 attempt_off = os.path.getsize(out_path) if attempt_i > 0 and os.path.exists(out_path) else 0
                 log = _RedactingLog(out_path, append=attempt_i > 0)
 
-                def reader():
+                def reader(proc=proc, log=log):
                     dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     try:
                         while True:
@@ -785,16 +785,17 @@ class Supervisor:
                             # past the cap: keep draining so the child never blocks on a full pipe
                         log.write(dec.decode(b"", final=True))
                     finally:
+                        proc.stdout.close()
                         log.close()
 
                 rt = threading.Thread(target=reader, daemon=True)
                 rt.start()
 
-                def writer():
+                def writer(proc=proc):
                     try:
-                        if route_id not in providers.ARGV_PROMPT_ROUTES:
-                            proc.stdin.write(prompt.encode("utf-8"))
-                        proc.stdin.close()
+                        with proc.stdin:
+                            if route_id not in providers.ARGV_PROMPT_ROUTES:
+                                proc.stdin.write(prompt.encode("utf-8"))
                     except (OSError, ValueError):
                         pass  # child exited or was killed; the pipe is gone
 
@@ -940,6 +941,7 @@ class Supervisor:
             except Exception:  # noqa: BLE001 - last resort; reconcile() repairs anything left behind
                 pass
         finally:
+            self.store.close_thread()
             if mode == "chat":
                 _remove_chat_dir(cwd)
 

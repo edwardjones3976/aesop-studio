@@ -1,0 +1,163 @@
+"""Opt-in live test. Only uses a disposable Studio project and fixed simulator inputs."""
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from tests import test_arena as arena
+from aesop_studio import comparison
+from aesop_studio.store import Store
+
+
+class ReconnectHTTP(unittest.TestCase):
+    setUpClass = classmethod(arena.TestArenaHttp.setUpClass.__func__)
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.app._instance_lock.close()
+        arena.TestArenaHttp.tearDownClass.__func__(cls)
+    req = arena.TestArenaHttp.req
+    login = arena.TestArenaHttp.login
+    auth_headers = arena.TestArenaHttp.auth_headers
+
+    def setUp(self):
+        root = self.tmp / self._testMethodName
+        root.mkdir()
+        self.pid = self.srv.app.svc.create_project(root.name, str(root), "simulated")["id"]
+        self.url = f"/api/projects/{self.pid}/arena/reconnect"
+        self.headers = self.auth_headers(*self.login())
+
+    def post(self, op, version):
+        st, _, raw = self.req("POST", self.url, {"action":op,"version":version}, self.headers)
+        self.assertEqual(st, 200, raw[:300])
+        return json.loads(raw)["entries"][0]
+
+    @unittest.skipUnless(os.environ.get("CHECK_DESK_LIVE") == "1", "requires authorized Desk Code")
+    def test_live(self):
+        first = self.post("run", 0)
+        print(json.dumps(first))
+        self.assertEqual(first["status"], "complete")
+        chosen = self.post("snapshot", first["id"])
+        db = Store(self.tmp / "data")
+        try:
+            self.assertEqual(comparison.history(db,self.pid)["entries"][0]["selected"], "snapshot")
+        finally:
+            db.close()
+        self.assertIsNone(self.post("clear", chosen["id"])["selected"])
+        self.assertNotEqual(self.req("POST",self.url,{"action":"run","version":0},self.headers)[0],200)
+
+    def test_reject_untrusted_and_fail_closed(self):
+        self.assertNotEqual(self.req("GET", self.url)[0],200)
+        with patch.dict(os.environ, AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"submit",return_value={"backend":"wrong"}) as submit:
+            self.assertNotEqual(self.req("POST",self.url,{"action":"run","version":0,"code":"x"},self.headers)[0],200)
+            self.assertNotEqual(self.req("POST",self.url,{"action":"delta","version":0},self.headers)[0],200)
+            submit.assert_not_called()
+            self.assertEqual(self.post("run",0)["status"],"unconfirmed")
+            submit.assert_called_once()
+
+    def test_stop_during_first_lane(self):
+        def stop(job, code):
+            row = comparison.history(self.srv.app.store, self.pid)["entries"][0]
+            self.post("stop",row["id"])
+            return {"backend":"test"}
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"measure",side_effect=stop) as measure:
+            self.assertEqual(self.post("run",0)["status"],"stopped")
+            measure.assert_called_once()
+
+    def test_unavailable_keeps_prior_evidence(self):
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"measure",side_effect=[{"backend":"test"},TimeoutError()]):
+            first = self.post("run",0)
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY=""):
+            self.assertEqual(first["status"],"unconfirmed")
+            self.assertEqual(list(first["receipts"]),["snapshot"])
+            self.assertNotEqual(self.req("POST",self.url,{"action":"run","version":first["id"]},self.headers)[0],200)
+            self.assertEqual(comparison.history(self.srv.app.store,self.pid)["entries"][0],first)
+
+    def test_only_catalog_pair(self):
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"submit") as submit:
+            for pair in [["snapshot","snapshot"],["snapshot","../delta"],["snapshot",{}],[],True,None,"snapshot"]:
+                status, _, _ = self.req("POST",self.url,{"action":"run","version":0,"pair":pair},self.headers)
+                self.assertEqual(status,400)
+            submit.assert_not_called()
+
+    def test_content_pin_before_dispatch(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            for fn in ["cases.json","bench.mjs","snapshot.mjs","delta.mjs"]:
+                (root/fn).write_bytes((comparison.ROOT/fn).read_bytes())
+            with patch.object(comparison,"ROOT",root):
+                comparison.prepare(("snapshot","delta"))
+                for fn in ["cases.json","bench.mjs","snapshot.mjs","delta.mjs"]:
+                    path=root/fn
+                    before=path.read_bytes()
+                    path.write_bytes(before+b"x")
+                    with self.assertRaises(ValueError):
+                        comparison.prepare(("snapshot","delta"))
+                    path.write_bytes(before)
+
+    def test_lost_reply_closed_with_history(self):
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"submit",side_effect=TimeoutError) as submit:
+            result = self.post("run",0)
+            for op in ("run","delta","snapshot"):
+                self.assertEqual(self.req("POST",self.url,{"action":op,"version":result["id"]},self.headers)[0],400)
+            self.assertTrue(self.post("close",result["id"])["unresolved"])
+            submit.assert_called_once()
+
+    def test_racing_versions(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        st=self.srv.app.store
+        gate=threading.Barrier(2,timeout=4)
+        def write(n):
+            gate.wait()
+            try:
+                return comparison.append(st,self.pid,0,{"run":str(n),"status":"started"},{"sources":{}})
+            except ValueError:
+                return None
+            finally:
+                st.close_thread()
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(write,[1,2])).count(None),1)
+        self.assertEqual(len(comparison.history(st,self.pid)["entries"]),1)
+        self.assertEqual(len(st.q("SELECT k FROM kv WHERE k LIKE ?",(comparison.bundle_key(self.pid,"")+chr(37),))),1)
+
+    def test_duplicate_receipts_fail(self):
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"measure",return_value={"execution":"same"}):
+            result=self.post("run",0)
+            self.assertEqual(result["status"],"unconfirmed")
+            self.assertEqual(len(result["receipts"]),1)
+
+    def test_review_and_restore_only_own_completed_run(self):
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456"), patch.object(comparison,"measure",side_effect=[{"execution":"a"},{"execution":"b"}]):
+            first=self.post("run",0)
+        pick=self.post("snapshot",first["id"])
+        cleared=self.post("clear",pick["id"])
+        body={"action":"restore","version":cleared["id"],"event":pick["id"]}
+        with patch.dict(os.environ,AESOP_DESK_IDENTITY=""), patch.object(comparison,"CATALOG",{}):
+            s,_,r=self.req("POST",self.url,body,self.headers)
+            self.assertEqual(s,200)
+            self.assertEqual(json.loads(r)["entries"][0]["selected"],"snapshot")
+            s,_,r=self.req("GET",self.url+"/"+first["run"],headers=self.headers)
+            self.assertEqual(s,200)
+            source=json.loads(r)["sources"]["snapshot"]
+            self.assertEqual(comparison.digest(source),pick["candidates"]["snapshot"]["sha"])
+        root=self.tmp/"other"
+        root.mkdir()
+        other=self.srv.app.svc.create_project("other",str(root),"simulated")["id"]
+        url=self.url.replace(self.pid,other)
+        self.assertEqual(self.req("GET",url+"/"+first["run"],headers=self.headers)[0],404)
+        self.assertEqual(self.req("POST",url,dict(body,version=0),self.headers)[0],400)
+
+    def test_chat_v1_env_validation(self):
+        for bad in ("", "th-1795375528067-d40360", "room-12345678901234567890123456789012", "short", "bad id"):
+            with patch.dict(os.environ, AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID=bad):
+                self.assertFalse(comparison.history(self.srv.app.store, self.pid)["enabled"], bad)
+                with self.assertRaises(ValueError):
+                    comparison.submit("studio.v2.test.snapshot", "return {};")
+
+    def test_antigravity_candidate_prepared(self):
+        programs, archive = comparison.prepare(("snapshot", "antigravity"))
+        self.assertEqual(set(programs), {"snapshot", "antigravity"})
+        self.assertEqual(comparison.digest(archive["sources"]["antigravity"]), comparison.CATALOG["antigravity"]["sha"])
+

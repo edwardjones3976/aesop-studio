@@ -116,6 +116,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "AesopStudio"
     sys_version = ""
 
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.app.store.close_thread()
+
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), redact(fmt % args).split("?")[0]))
 
@@ -270,6 +276,24 @@ class Handler(BaseHTTPRequestHandler):
         if not lane_a:
             raise ValueError("no Studio routes available for Arena")
         self.json(arena.compare_payload(self.app.store, lane_a, lane_b, demo_id))
+
+    @route("GET", r"/api/projects/(\w+)/arena/reconnect/([0-9a-f]{32})")
+    def reconnect_sources(self, sess, pid, run):
+        from . import comparison
+        self.app.svc.project(pid)
+        self.json(comparison.bundle(self.app.store, pid, run))
+
+    @route("GET", r"/api/projects/(\w+)/arena/reconnect")
+    def reconnect_history(self, sess, pid):
+        from . import comparison
+        self.app.svc.project(pid)
+        self.json(comparison.history(self.app.store, pid))
+
+    @route("POST", r"/api/projects/(\w+)/arena/reconnect")
+    def reconnect_action(self, sess, pid):
+        from . import comparison
+        self.app.svc.project(pid)
+        self.json(comparison.action(self.app.store, pid, self.body()))
 
     @route("POST", r"/api/projects/(\w+)/arena/run")
     def arena_run(self, sess, pid):
