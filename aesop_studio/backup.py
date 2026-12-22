@@ -201,9 +201,12 @@ def _restore_verified(src, target, final, expected):
         integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
         owner = con.execute("SELECT v FROM kv WHERE k='profile.owner'").fetchone()
         profile = con.execute("SELECT v FROM kv WHERE k='profile.id'").fetchone()
-        if ((owner and owner[0] != profile_user(target)) or (expected and not owner)
+        me = profile_user(target)
+        if ((expected and (not owner or owner[0] != me))
                 or (profile[0] if profile else None) != manifest.get("profile")):
             raise ValueError("restore profile does not match")
+        if owner and owner[0] != me:  # restored by hand on a new PC or Windows account: it becomes this account's copy
+            con.execute("UPDATE kv SET v=? WHERE k='profile.owner'", (me,))
         for pid, name, digest in con.execute("SELECT project_id,stored_path,sha256 FROM attachments WHERE stored_path IS NOT NULL AND stored_path<>''"):
             path = contained_path(target, name.replace(chr(92), "/"))
             if path.parent != target / "files" / pid or _sha(path) != digest:

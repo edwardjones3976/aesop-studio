@@ -38,6 +38,7 @@ class FakeDesk:
         if tool == "room_code":
             self.sent.append(args["idempotency_key"])
             reply = dict(status="completed", execution_id=str(uuid.uuid4()), backend="docker-js", unresolved_effects=False,
+                         settlement="isolated-exit-zero-no-tools-v1",
                          result=dict(hands=8, samples=64, warmBytes=10, coldBytes=20, p95us=3, heapGrowth=4))
             self.receipts[reply["execution_id"]] = dict(
                 reply, ok=True, lang="js", error=None, caller_identity=who[0],
@@ -246,11 +247,13 @@ class ReconnectHTTP(unittest.TestCase):
         gone = object()
         faults = {
             "room_code": [("status", "error"), ("status", "rejected"), ("backend", "host"), ("error", "x"),
-                          ("unresolved_effects", True), ("unresolved_effects", gone), ("execution_id", None), ("result", {})],
+                          ("unresolved_effects", True), ("unresolved_effects", gone), ("execution_id", None), ("result", {}),
+                          ("settlement", gone), ("settlement", "simulation-pair-closed-v1"), ("chat_id", "other-chat-123456")],
             "room_code_status": [("status", "running"), ("backend", "host"), ("error", "x"), ("unresolved_effects", True),
                                  ("unresolved_effects", gone), ("ok", False), ("ok", gone), ("receipt_conflict", True),
                                  ("idempotency_key", "0" * 64), ("caller_identity", "other@host"), ("lang", "python"),
-                                 ("execution_id", str(uuid.uuid4())), ("result", dict(hands=8))]}
+                                 ("execution_id", str(uuid.uuid4())), ("result", dict(hands=8)), ("settlement", gone),
+                                 ("settlement", "simulation-pair-closed-v1"), ("chat_id", "other-chat-123456"), ("code_sha256", "0" * 64)]}
         for tool, field, value in ((t, f, v) for t, rows in faults.items() for f, v in rows):
             def change(called, reply):
                 if called == tool:
@@ -279,10 +282,29 @@ class ReconnectHTTP(unittest.TestCase):
         with FakeDesk(change).connected() as desk:
             self.req("POST", self.url, {"action": "run", "version": 0}, self.headers)
             row = comparison.history(self.srv.app.store, self.pid)["entries"][0]
+            self.assertEqual((row["status"], row["receipts"]), ("unconfirmed", {}))
             self.assertNotEqual(self.req("GET", self.url, headers=self.headers)[0], 200)
             self.assertNotEqual(self.status("snapshot", row["id"]), 200)
             self.assertEqual(comparison.history(self.srv.app.store, self.pid)["entries"][0], row)
-            self.assertEqual(len(desk.sent), 2)
+            self.assertEqual(len(desk.sent), 1)  # the second test is never sent
+
+    def test_project_belongs_to_the_chat_that_ran_it(self):
+        with FakeDesk().connected():
+            row = self.post("run", 0)
+            with patch.dict(os.environ, AESOP_DESK_CHAT_ID="other-chat-123456"):
+                self.assertEqual(self.req("GET", self.url, headers=self.headers)[0], 403)
+                self.assertEqual(self.req("GET", self.url + "/" + row["run"], headers=self.headers)[0], 403)
+                for op in ("run", "snapshot"):
+                    self.assertEqual(self.status(op, row["id"]), 403)
+        self.assertEqual(self.req("GET", self.url, headers=self.headers)[0], 200)  # offline review stays open
+
+    def test_chat_changed_during_a_run(self):
+        def switch(tool, reply):
+            os.environ["AESOP_DESK_CHAT_ID"] = "other-chat-123456"
+        with FakeDesk(switch).connected() as desk:
+            self.assertEqual(self.status("run", 0), 403)
+        row = comparison.history(self.srv.app.store, self.pid)["entries"][0]
+        self.assertEqual((row["status"], row["receipts"], len(desk.sent)), ("unconfirmed", {}, 1))
 
     def test_restart_during_a_run_never_resends(self):
         lost = dict(status="started", run="a" * 32, receipts={}, selected=None, lane="snapshot", request="studio.v2.lost.snapshot")

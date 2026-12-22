@@ -9,10 +9,12 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from aesop_studio import comparison, security
+from aesop_studio import backup, comparison, security
+from aesop_studio.sessions import Sessions
 from aesop_studio.store import Store
 from tests import test_arena as arena
 
@@ -155,6 +157,76 @@ class Plan21StudioSecurity(unittest.TestCase):
             self.assertNotIn("supersecret", out)
             self.assertNotIn("mysecretval", out)
             self.assertIn("REDACTED", out)
+
+
+class ProfileChecks(unittest.TestCase):
+    """One desktop sign-in at a time, one desktop account per profile, and only this profile's own unchanged backups."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.data = self.tmp / "data"
+        self.data.mkdir()
+
+    def test_sign_in_needs_a_fresh_link_and_replaces_the_last_one(self):
+        sessions = Sessions(self.data)
+        link = sessions.issue_link()
+        for bad in ("", "wrong", "\u00e9"):
+            with self.assertRaises(PermissionError):
+                sessions.create(bad)
+        first, _, key = sessions.create(link)
+        for used in (link, ""):
+            with self.assertRaises(PermissionError):
+                sessions.create(used)
+        self.assertIsNone(sessions.get(first, key="wrong"))
+        self.assertIsNotNone(sessions.get(first, key=key))
+        second, _, _ = sessions.create(sessions.issue_link())
+        self.assertIsNone(sessions.get(first))
+        self.assertIsNone(Sessions(self.data).get(first))
+        self.assertIsNotNone(Sessions(self.data).get(second))
+        sessions.revoke_all()
+        self.assertIsNone(Sessions(self.data).get(second))
+
+    def test_profile_of_another_account_is_refused(self):
+        store = Store(self.data)
+        store.x("UPDATE kv SET v='someone else' WHERE k='profile.owner'")
+        store.close()
+        with self.assertRaises(PermissionError):
+            Store(self.data)
+
+    def test_only_an_unchanged_backup_of_this_profile_restores(self):
+        store = Store(self.data)
+        good = backup.create_backup(store, self.tmp / "out")
+        store.close()
+        other = Store(self.tmp / "other")
+        foreign = backup.create_backup(other, self.tmp / "out2")
+        other.close()
+        changed = self.tmp / "changed.zip"
+        with zipfile.ZipFile(good) as src, zipfile.ZipFile(changed, "w") as out:
+            for name in src.namelist():
+                out.writestr(name, src.read(name))
+            out.writestr("files/extra/note.txt", "added")
+        for n, archive in enumerate((foreign, changed)):
+            with self.assertRaises(ValueError):
+                backup.restore_backup(archive, self.tmp / f"no{n}", self.data)
+            self.assertFalse((self.tmp / f"no{n}").exists())
+        with self.assertRaises(ValueError):  # refused on its contents too, without the live profile's record
+            backup.restore_backup(changed, self.tmp / "no2")
+        self.assertTrue(backup.restore_backup(good, self.tmp / "yes", self.data)["ok"])
+
+    def test_backup_moves_to_a_new_windows_account_only_by_hand(self):
+        store = Store(self.data)
+        mine = store.owner
+        store.x("UPDATE kv SET v='old account' WHERE k='profile.owner'")
+        saved = backup.create_backup(store, self.tmp / "out")
+        store.close()
+        with self.assertRaises(ValueError):
+            backup.restore_backup(saved, self.tmp / "strict", self.data)
+        self.assertTrue(backup.restore_backup(saved, self.tmp / "moved")["ok"])
+        moved = Store(self.tmp / "moved")
+        self.assertEqual(moved.owner, mine)
+        moved.close()
 
 
 if __name__ == "__main__":
