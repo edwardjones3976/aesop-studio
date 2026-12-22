@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -74,21 +76,33 @@ def _desk_chat_id():
     return chat_id if _NATIVE_CHAT_ID.fullmatch(chat_id) else None
 
 
+def _desk_client():
+    folder = os.environ.get("AESOP_DESK_CLIENT", "")
+    return folder if os.path.isabs(folder) and Path(folder, "desk_code_app", "room_client.py").is_file() else None
+
+
+def exchange(identity, chat_id, request, code):
+    """Return Desk Code's first reply and final receipt. Its client runs in a helper, never in this process."""
+    folder = _desk_client()
+    if folder is None:
+        raise ValueError("Missing or invalid AESOP_DESK_CLIENT")
+    job = json.dumps(dict(identity=identity, chat_id=chat_id, request=request, code=code)).encode()
+    done = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("desk_code_worker.py")), folder],
+                          input=job, capture_output=True, timeout=270,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode:
+        raise RuntimeError("Desk Code client failed")
+    answer = json.loads(done.stdout)
+    return answer["response"], answer["receipt"]
+
+
 def submit(request, code):
     identity = os.environ["AESOP_DESK_IDENTITY"]
     chat_id = _desk_chat_id()
     if chat_id is None:
         raise ValueError("Missing or invalid AESOP_DESK_CHAT_ID")
-    from desk_code_app.room_client import RoomMcpClient
-    client = RoomMcpClient(identity=identity, chat_id=chat_id)
-    try:
-        client.initialize()
-        client.initialized()
-        response = client.call_tool("room_code", {"lang": "js", "code": code, "idempotency_key": request})
-        execution = str(uuid.UUID(response["execution_id"]))
-        receipt = client.call_tool("room_code_status", {"execution_id": execution})
-    finally:
-        client.close()
+    response, receipt = exchange(identity, chat_id, request, code)
+    execution = str(uuid.UUID(response["execution_id"]))
     expected_key = digest(f"{identity}/{chat_id}\0{request}")
     for item in (response, receipt):
         if (item.get("status") != "completed" or item.get("backend") != "docker-js"
@@ -120,7 +134,7 @@ def measure(job, code):
 def history(store, pid):
     rows = store.q("SELECT id,data,created FROM events WHERE kind='reconnect.v1' AND project_id=? "
                    "ORDER BY id DESC LIMIT 50", (pid,))
-    return {"enabled": bool(os.environ.get("AESOP_DESK_IDENTITY") and _desk_chat_id()), "catalog": CATALOG,
+    return {"enabled": bool(os.environ.get("AESOP_DESK_IDENTITY") and _desk_chat_id() and _desk_client()), "catalog": CATALOG,
             "entries": [dict(json.loads(r["data"]), id=r["id"], created=r["created"]) for r in rows]}
 
 def bundle_key(pid, run):

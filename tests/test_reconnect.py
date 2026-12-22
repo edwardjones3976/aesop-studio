@@ -2,15 +2,30 @@
 import json
 import os
 import sys
-import types
 import unittest
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 from tests import test_arena as arena
 from aesop_studio import comparison
 from aesop_studio.store import Store
+
+
+STANDIN = '''
+class RoomMcpClient:
+    def __init__(self, identity, chat_id):
+        self.who, self.steps = [identity, chat_id], []
+    def initialize(self): self.steps.append("initialize")
+    def initialized(self): self.steps.append("initialized")
+    def close(self): pass
+    def call_tool(self, tool, args):
+        if args.get("code") == "fail":
+            raise RuntimeError("private detail")
+        self.steps.append(tool)
+        return dict(args, execution_id="3f2b8c1e-0000-4000-8000-000000000001", who=self.who, steps=list(self.steps))
+'''
 
 
 class FakeDesk:
@@ -35,21 +50,12 @@ class FakeDesk:
 
     @contextmanager
     def connected(self):
-        desk = self
+        def exchange(identity, chat_id, request, code):
+            who = identity, chat_id
+            response = self.call(who, "room_code", {"idempotency_key": request})
+            return response, self.call(who, "room_code_status", {"execution_id": str(uuid.UUID(response["execution_id"]))})
 
-        class RoomMcpClient:
-            def __init__(self, identity, chat_id):
-                self.who = identity, chat_id
-            def initialize(self):
-                pass
-            initialized = close = initialize
-            def call_tool(self, tool, args):
-                return desk.call(self.who, tool, args)
-
-        client = types.ModuleType("desk_code_app.room_client")
-        client.RoomMcpClient = RoomMcpClient
-        with patch.dict(sys.modules, {"desk_code_app": types.ModuleType("desk_code_app"), client.__name__: client}), \
-                patch.dict(os.environ, AESOP_DESK_IDENTITY="test@host", AESOP_DESK_CHAT_ID="test-chat-123456"):
+        with patch.object(comparison, "exchange", exchange), patch.dict(os.environ, AESOP_DESK_IDENTITY="test@host", AESOP_DESK_CHAT_ID="test-chat-123456"):
             yield self
 
 
@@ -66,6 +72,13 @@ class ReconnectHTTP(unittest.TestCase):
     def setUp(self):
         root = self.tmp / self._testMethodName
         root.mkdir()
+        app = root / "client" / "desk_code_app"
+        app.mkdir(parents=True)
+        (app / "room_client.py").write_text(STANDIN, encoding="utf-8")
+        env = patch.dict(os.environ, AESOP_DESK_CLIENT=os.environ.get("AESOP_DESK_CLIENT") or str(app.parent))
+        env.start()
+        self.addCleanup(env.stop)
+        self.standin = str(app.parent)
         self.pid = self.srv.app.svc.create_project(root.name, str(root), "simulated")["id"]
         self.url = f"/api/projects/{self.pid}/arena/reconnect"
         self.headers = self.auth_headers(*self.login())
@@ -196,6 +209,20 @@ class ReconnectHTTP(unittest.TestCase):
     def test_chat_v1_env_validation(self):
         for bad in ("", "th-1795375528067-d40360", "room-12345678901234567890123456789012", "short", "bad id"):
             with patch.dict(os.environ, AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID=bad):
+                self.assertFalse(comparison.history(self.srv.app.store, self.pid)["enabled"], bad)
+                with self.assertRaises(ValueError):
+                    comparison.submit("studio.v2.test.snapshot", "return {};")
+
+    def test_client_runs_in_a_helper_process(self):
+        with patch.dict(os.environ, AESOP_DESK_CLIENT=self.standin):
+            reply, receipt = comparison.exchange("me@host", "chat-12345678", "studio.v2.x", "return '\u00e9';")
+            self.assertEqual((reply["who"], reply["code"], reply["idempotency_key"]), (["me@host", "chat-12345678"], "return '\u00e9';", "studio.v2.x"))
+            self.assertEqual(receipt["steps"], ["initialize", "initialized", "room_code", "room_code_status"])
+            self.assertNotIn("desk_code_app", sys.modules)
+            with self.assertRaisesRegex(RuntimeError, "^Desk Code client failed$"):
+                comparison.exchange("me@host", "chat-12345678", "studio.v2.x", "fail")
+        for bad in ("", "client", str(Path(self.standin) / "absent")):
+            with patch.dict(os.environ, AESOP_DESK_IDENTITY="test", AESOP_DESK_CHAT_ID="test-chat-123456", AESOP_DESK_CLIENT=bad):
                 self.assertFalse(comparison.history(self.srv.app.store, self.pid)["enabled"], bad)
                 with self.assertRaises(ValueError):
                     comparison.submit("studio.v2.test.snapshot", "return {};")
