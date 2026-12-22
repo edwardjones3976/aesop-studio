@@ -225,8 +225,11 @@ class TestBoundaries(unittest.TestCase):
             link = Path(d) / "lnk"
             try:
                 os.symlink(tempfile.gettempdir(), link, target_is_directory=True)
-            except OSError:
-                self.skipTest("symlink creation not permitted")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                import _winapi
+                _winapi.CreateJunction(str(Path(d) / "a"), str(link))
             with self.assertRaises(ScopeError):
                 contained_path(d, "lnk/x")
 
@@ -313,13 +316,18 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/projects")[0], 401)
         self.assertEqual(self.req("GET", "/api/projects", headers={"Cookie": cookie, "Host": "evil.com"})[0], 421)
         base = {"Cookie": cookie, "Content-Type": "application/json"}
-        body = {"name": "x", "root": str(self.tmp)}
+        workspace = self.tmp / "public-work"
+        workspace.mkdir(exist_ok=True)
+        body = {"name": "x", "root": str(workspace)}
         self.assertEqual(self.req("POST", "/api/projects", body, {**base, "Origin": "http://evil.com",
                                                                    "X-CSRF-Token": csrf})[0], 403)
         self.assertEqual(self.req("POST", "/api/projects", body, {**base, "Origin": f"http://127.0.0.1:{self.port}"})[0], 403)
         st, hd, _ = self.req("POST", "/api/projects", body, {**base, "Origin": f"http://127.0.0.1:{self.port}",
                                                               "X-CSRF-Token": csrf})
         self.assertEqual(st, 201)
+        # A valid login must still be refused a project containing its private profile.
+        self.assertEqual(self.req("POST", "/api/projects", {**body, "root": str(self.tmp)},
+                                  {**base, "Origin": f"http://127.0.0.1:{self.port}", "X-CSRF-Token": csrf})[0], 400)
         self.assertNotIn("Access-Control-Allow-Origin", hd)
         self.assertIn("default-src 'self'", hd["Content-Security-Policy"])
         self.assertEqual(self.req("GET", f"/login?code=reused")[0], 403)

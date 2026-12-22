@@ -89,7 +89,9 @@ python -W ignore -m unittest discover -s tests -p "test_*.py"
 
 ## Backup / restore
 
-Use **Evidence → Create backup**, or call `aesop_studio.backup.create_backup`. This takes a consistent SQLite snapshot plus the stored files, with a SHA-256 manifest. **Test restore** unpacks the latest backup into `restore-tests/<timestamp>` and verifies hashes, `PRAGMA integrity_check`, and row counts. It never restores over live data. Credentials are not included: run `codex login` / `claude auth login` again on a new machine.
+Use **Evidence → Create backup**, or call `aesop_studio.backup.create_backup`. This takes a consistent SQLite snapshot plus the stored files, with a SHA-256 manifest. **Test restore** unpacks the latest backup into `restore-tests/<timestamp>` and verifies hashes, `PRAGMA integrity_check`, and row counts. It never restores over live data. It accepts only an unchanged backup that this profile made with this version or later, so create a new backup after updating. Credentials are not included: run `codex login` / `claude auth login` again on a new machine.
+
+A Studio data folder belongs to one Windows account. To move to a new PC or account, call `restore_backup(archive, new_folder)` there; a folder copied by hand is refused. A backup file is not encrypted, so keep it somewhere private.
 
 ## Model-assisted proposals
 

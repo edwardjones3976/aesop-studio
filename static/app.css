@@ -696,7 +696,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 
 /* ---------- war room visual package ---------- */
 /* 1. compact project header */
-.canvas-head { min-height: 56px; padding-block: 8px; align-items: center; gap: 8px 16px; }
+.canvas-head { flex-shrink: 0; min-height: 56px; padding-block: 8px; align-items: center; gap: 8px 16px; }
 .top-title { gap: 2px; flex: 1 1 240px; }
 .headcrumb { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .headcrumb #headWs { color: #AFBED0; font-size: 13px; white-space: nowrap; }

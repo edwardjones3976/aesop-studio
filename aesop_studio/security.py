@@ -8,6 +8,8 @@ import ssl
 import os
 import re
 import socket
+import stat
+import tempfile
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -116,10 +118,57 @@ def _is_link(p: Path) -> bool:
     try:
         if p.is_symlink():
             return True
-        is_junction = getattr(os.path, "isjunction", None)
-        return bool(is_junction and is_junction(p))
+        # os.path.isjunction needs Python 3.12. Studio supports 3.11.
+        return getattr(p.lstat(), "st_reparse_tag", None) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
     except OSError:
         return True
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Write to a temp file in the same folder, fsync, then os.replace: readers see no file or the whole file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".upload-", suffix=".partial")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def profile_user(path: Path) -> str:
+    """Check the actual desktop account, never an HTTP header, user name or environment field."""
+    import hashlib
+    if path.is_symlink() or _is_link(path):
+        raise PermissionError("Studio requires an owned profile")
+    if os.name != "nt":
+        uid = os.geteuid()
+        if path.stat().st_uid != uid:
+            raise PermissionError("Different profile owner")
+        return hashlib.sha256(f"uid:{uid}".encode()).hexdigest()
+    import ctypes as ct
+    api = ct.WinDLL("advapi32", use_last_error=True)
+    token = ct.c_void_p(-4)  # Current process token pseudo-handle.
+    size = ct.c_uint()
+    api.GetTokenInformation(token, 1, None, 0, ct.byref(size))
+    data = ct.create_string_buffer(size.value)
+    if not size.value or not api.GetTokenInformation(token, 1, data, size, ct.byref(size)):
+        raise PermissionError("Desktop account unavailable")
+    user = ct.c_void_p.from_buffer(data)
+    owner, descriptor = ct.c_void_p(), ct.c_void_p()
+    if api.GetNamedSecurityInfoW(str(path), 1, 1, ct.byref(owner), None, None, None, ct.byref(descriptor)):
+        raise PermissionError("Profile owner unavailable")
+    try:
+        if not owner or not api.EqualSid(user, owner):
+            raise PermissionError("Different profile owner")
+        return hashlib.sha256(ct.string_at(user, api.GetLengthSid(user))).hexdigest()
+    finally:
+        ct.windll.kernel32.LocalFree(descriptor)
 
 
 def contained_path(root: str | os.PathLike, rel: str) -> Path:
@@ -142,7 +191,16 @@ def contained_path(root: str | os.PathLike, rel: str) -> Path:
     return resolved
 
 
-def validate_root(root: str) -> Path:
+def exclude_profiles(path: Path, data_dir: Path) -> None:
+    resolved = path.resolve()
+    if resolved.is_relative_to(data_dir) or data_dir.is_relative_to(resolved):
+        raise ScopeError("Select a workspace outside Studio data")
+    for folder in (resolved, *resolved.parents):
+        if (folder / "aesop.db").is_file():
+            raise ScopeError("Studio profiles cannot be project folders")
+
+
+def validate_root(root: str, data_dir: Path | None = None) -> Path:
     p = Path(root)
     if not p.is_absolute():
         raise ScopeError("project root must be an absolute path")
@@ -153,6 +211,8 @@ def validate_root(root: str) -> Path:
     resolved = p.resolve()
     if resolved.parent == resolved:
         raise ScopeError("drive roots are not allowed as project roots")
+    if data_dir is not None:
+        exclude_profiles(resolved, data_dir)
     rkey = _norm(resolved)
     home = Path.home()
     # Broad roots: refused only as exact matches, so ordinary project folders below home stay allowed.

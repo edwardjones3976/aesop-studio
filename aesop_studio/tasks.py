@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from . import ledger, openai_api, perplexity_api, providers, winjob
-from .security import redact
+from .security import redact, validate_root
 from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
@@ -260,12 +260,7 @@ def kill_tree(pid: int) -> bool:
 
 def pid_alive(pid: int) -> bool:
     if os.name == "nt":
-        try:
-            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True,
-                               text=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired):
-            return True  # cannot prove it is gone: treat as alive (conservative)
-        return f'"{pid}"' in r.stdout
+        return winjob.process_running(pid) is not False  # A failed check cannot establish absence.
     try:
         os.kill(pid, 0)
         return True
@@ -484,6 +479,11 @@ class Supervisor:
                study: dict | None = None) -> str:
         """mode: "agent" (writes in the project root), "chat" (temp sandbox), or "study" (read-only reference study in
         Studio's own studies/ folder with the R.E.A. MCP server attached; never counts as the project's writer)."""
+        if mode == "agent":
+            root = validate_root(project["root"], self.store.data_dir)
+            saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
+            if not saved or Path(saved["root"]) != root:
+                raise PermissionError("This workspace does not match the project")
         routes = providers.cached(self.store)
         route = routes.get(route_id)
         tid = new_id("task")
@@ -772,7 +772,7 @@ class Supervisor:
                 attempt_off = os.path.getsize(out_path) if attempt_i > 0 and os.path.exists(out_path) else 0
                 log = _RedactingLog(out_path, append=attempt_i > 0)
 
-                def reader():
+                def reader(proc=proc, log=log):
                     dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     try:
                         while True:
@@ -785,16 +785,17 @@ class Supervisor:
                             # past the cap: keep draining so the child never blocks on a full pipe
                         log.write(dec.decode(b"", final=True))
                     finally:
+                        proc.stdout.close()
                         log.close()
 
                 rt = threading.Thread(target=reader, daemon=True)
                 rt.start()
 
-                def writer():
+                def writer(proc=proc):
                     try:
-                        if route_id not in providers.ARGV_PROMPT_ROUTES:
-                            proc.stdin.write(prompt.encode("utf-8"))
-                        proc.stdin.close()
+                        with proc.stdin:
+                            if route_id not in providers.ARGV_PROMPT_ROUTES:
+                                proc.stdin.write(prompt.encode("utf-8"))
                     except (OSError, ValueError):
                         pass  # child exited or was killed; the pipe is gone
 
@@ -940,6 +941,7 @@ class Supervisor:
             except Exception:  # noqa: BLE001 - last resort; reconcile() repairs anything left behind
                 pass
         finally:
+            self.store.close_thread()
             if mode == "chat":
                 _remove_chat_dir(cwd)
 
@@ -1011,7 +1013,7 @@ class Supervisor:
             return True
         with self.lock:
             by_job = winjob.terminate(self.jobs.get(tid))
-        return kill_tree(proc.pid) or by_job
+        return by_job or kill_tree(proc.pid)
 
     def output(self, tid: str, offset: int = 0) -> tuple[str, int]:
         t = self.get(tid)

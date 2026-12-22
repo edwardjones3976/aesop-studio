@@ -11,7 +11,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from .security import redact
+from .security import contained_path, profile_user, redact
 from .store import Store
 
 TABLES = ("projects", "conversations", "messages", "attachments", "artifacts", "tasks",
@@ -93,7 +93,7 @@ def create_backup(store: Store, dest_dir: str | Path) -> Path:
                 con = sqlite3.connect(snap)
                 counts = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in TABLES}
                 con.close()
-                manifest = {"format": "aesop-backup/1", "created": time.time(), "entries": entries,
+                manifest = {"format": "aesop-backup/1", "profile": store.profile, "created": time.time(), "entries": entries,
                             "counts": counts, "data_dir": str(store.data_dir), "task_outputs": task_outputs,
                             "credentials": "excluded: provider sign-ins live in each official CLI; re-run "
                                            "`codex login` / `claude auth login` after restoring on a new machine",
@@ -104,7 +104,10 @@ def create_backup(store: Store, dest_dir: str | Path) -> Path:
             bad = z.testzip()
         if bad:
             raise RuntimeError(f"backup archive failed self-check at {bad}")
+        receipt = _sha(tmp)
         _publish(tmp, out)
+        # Keep the trusted digest outside the archive. An archive cannot attest to itself.
+        store.x("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", ("export." + receipt, store.profile))
     except BaseException:
         try:
             tmp.unlink()
@@ -136,25 +139,78 @@ def restore_backup(archive: str | Path, target_dir: str | Path, live_data_dir: s
     target = Path(target_dir).resolve()
     if live_data_dir and target == Path(live_data_dir).resolve():
         raise ValueError("refusing to restore over the live data directory")
-    if target.exists() and any(target.iterdir()):
-        raise ValueError("restore target must be empty")
-    target.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive) as z:
+    if target.exists() or target != Path(target_dir).absolute():
+        raise ValueError("restore requires a new, unredirected target")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(archive, "rb") as src, tempfile.TemporaryDirectory(dir=target.parent) as d:
+        stage = Path(d) / "candidate"
+        stage.mkdir()
+        expected = None
+        if live_data_dir:
+            live = Path(live_data_dir).resolve(strict=True)
+            profile_user(live)
+            db = sqlite3.connect((live / "aesop.db").as_uri() + "?mode=ro", uri=True)
+            try:
+                receipt = hashlib.file_digest(src, "sha256").hexdigest()
+                row = db.execute("SELECT v FROM kv WHERE k=?", ("export." + receipt,)).fetchone()
+                if not row or db.execute("SELECT v FROM kv WHERE k='profile.id'").fetchone() != row:
+                    raise ValueError("archive is not a verified export of this profile")
+                expected = row[0]
+            finally:
+                db.close()
+        src.seek(0)
+        result = _restore_verified(src, stage, target, expected)
+        if not result["ok"]:
+            raise ValueError("restore checks failed")
+        if target.exists():
+            raise ValueError("target appeared during restore")
+        stage.rename(target)
+        return result
+
+
+def _restore_verified(src, target, final, expected):
+    import shutil
+    with zipfile.ZipFile(src) as z:
         manifest = json.loads(z.read("manifest.json"))
-        for name in manifest["entries"]:
-            dest = (target / name).resolve()
-            if "\\" in name or ":" in name or name.startswith("/") or target not in dest.parents:
-                raise ValueError(f"unsafe entry {name}")
-        for name in manifest["entries"]:
-            dest = target / name
+        entries = manifest.get("entries")
+        names = z.namelist()
+        if (manifest.get("format") != "aesop-backup/1" or not isinstance(entries, dict)
+                or "aesop.db" not in entries or set(manifest.get("counts", {})) != set(TABLES)
+                or len(set(n.casefold() for n in names)) != len(names)
+                or set(names) != set(entries) | {"manifest.json"}
+                or (expected is not None and manifest.get("profile") != expected)):
+            raise ValueError("invalid archive inventory")
+        for name in entries:
+            parts = name.split("/")
+            if (name != "aesop.db" and not (len(parts) == 3 and parts[0] == "files"
+                    or len(parts) == 2 and parts[0] == "task-output")
+                    or "\\" in name or ":" in name or any(not p or p != p.rstrip(". ") for p in parts)):
+                raise ValueError("invalid archive member")
+            dest = contained_path(target, name)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(z.read(name))
+            with z.open(name) as item, dest.open("xb") as out:
+                shutil.copyfileobj(item, out)
     mismatches = [n for n, h in manifest["entries"].items() if _sha(target / n) != h]  # before any rewrite
+    if mismatches:
+        raise ValueError("archive content changed")
     (target / "files").mkdir(exist_ok=True)
     (target / "task-output").mkdir(exist_ok=True)
     con = sqlite3.connect(target / "aesop.db")
     try:
+        con.execute("PRAGMA trusted_schema=OFF")
         integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+        owner = con.execute("SELECT v FROM kv WHERE k='profile.owner'").fetchone()
+        profile = con.execute("SELECT v FROM kv WHERE k='profile.id'").fetchone()
+        me = profile_user(target)
+        if ((expected and (not owner or owner[0] != me))
+                or (profile[0] if profile else None) != manifest.get("profile")):
+            raise ValueError("restore profile does not match")
+        if owner and owner[0] != me:  # restored by hand on a new PC or Windows account: it becomes this account's copy
+            con.execute("UPDATE kv SET v=? WHERE k='profile.owner'", (me,))
+        for pid, name, digest in con.execute("SELECT project_id,stored_path,sha256 FROM attachments WHERE stored_path IS NOT NULL AND stored_path<>''"):
+            path = contained_path(target, name.replace(chr(92), "/"))
+            if path.parent != target / "files" / pid or _sha(path) != digest:
+                raise ValueError("attachment failed verification")
         counts = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in manifest["counts"]}
         # tasks.output_path holds absolute paths into the old data dir: point them at the restored copies.
         archived = set(manifest.get("task_outputs", []))
@@ -165,7 +221,9 @@ def restore_backup(archive: str | Path, target_dir: str | Path, live_data_dir: s
             if new is None:
                 unmapped.append(tid)
                 continue
-            con.execute("UPDATE tasks SET output_path=? WHERE id=?", (str(new), tid))
+            if new.parent != target / "task-output":
+                raise ValueError("unexpected task log location")
+            con.execute("UPDATE tasks SET output_path=? WHERE id=?", (str(final / "task-output" / new.name), tid))
             if not new.exists():
                 had_log = "task_outputs" not in manifest or f"task-output/{new.name}" in archived
                 # a task blocked before it ran never had a log; that is not a backup defect
@@ -175,7 +233,7 @@ def restore_backup(archive: str | Path, target_dir: str | Path, live_data_dir: s
         con.close()
     ok = (not mismatches and integrity == "ok" and counts == manifest["counts"] and not unmapped
           and not missing)
-    return {"ok": ok, "target": str(target), "hash_mismatches": mismatches, "integrity": integrity,
+    return {"ok": ok, "target": str(final), "hash_mismatches": mismatches, "integrity": integrity,
             "counts": counts, "expected_counts": manifest["counts"], "reauth": manifest["credentials"],
             "task_outputs_unmapped": unmapped, "task_outputs_missing": missing,
             "task_outputs_absent_at_backup": absent_at_backup,

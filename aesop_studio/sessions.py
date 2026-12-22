@@ -9,11 +9,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import threading
 import time
 from pathlib import Path
+from contextlib import contextmanager
+
+from .security import atomic_write, profile_user
 
 SESSION_DAYS = 30
 _SAVE_EVERY_S = 300  # renewals are written at most this often (each new login is written immediately)
@@ -26,38 +28,65 @@ def _h(v: str) -> str:
 class Sessions:
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / "sessions.json"
+        directory = self.path.parent.resolve(strict=True)
+        self.principal = _h(f"{profile_user(directory)}\0{directory}\0{directory.stat().st_ino}")
         self.lock = threading.Lock()
         self.items: dict[str, dict] = {}
         self._saved = 0.0
+        self._link: str | None = None
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             now = time.time()
-            self.items = {k: v for k, v in raw.items() if v.get("expires", 0) > now}
+            if isinstance(raw, dict) and len(raw) == 1:
+                self.items = {k: v for k, v in raw.items() if isinstance(v, dict)
+                              and v.get("principal") == self.principal and type(v.get("expires")) in (float, int)
+                              and now < v["expires"] <= now + SESSION_DAYS * 86400
+                              and isinstance(v.get("key"), str) and isinstance(v.get("csrf"), str)}
         except (OSError, ValueError):
             self.items = {}
 
     def _save(self, force: bool = False) -> None:
         if not force and time.time() - self._saved < _SAVE_EVERY_S:
             return
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.items), encoding="utf-8")
-        os.replace(tmp, self.path)
+        atomic_write(self.path, json.dumps(self.items).encode())
         self._saved = time.time()
 
-    def create(self) -> tuple[str, str, str]:
+    def issue_link(self) -> str:
+        with self.lock:
+            self._link = secrets.token_urlsafe(24)
+            return self._link
+
+    @contextmanager
+    def active(self, sess: str):
+        """Hold only around the local commit. Network waits must remain cancellable."""
+        with self.lock:
+            item = self.items.get(_h(sess))
+            if not item or item["principal"] != self.principal or item["expires"] <= time.time():
+                raise PermissionError("Studio sign-in changed")
+            yield
+
+    def create(self, code: str = "") -> tuple[str, str, str]:
         """New session: returns (cookie value, csrf token, origin key)."""
         sess, csrf, key = secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with self.lock:
-            self.items[_h(sess)] = {"csrf": csrf, "key": _h(key), "expires": time.time() + SESSION_DAYS * 86400}
+            if self._link is not None or self.items:
+                if not self._link or not code.isascii() or not hmac.compare_digest(code, self._link):
+                    raise PermissionError("A fresh desktop link is required")
+            self._link = ""
+            # The fresh, one-use desktop sign-in replaces the previous session.
+            self.items = {_h(sess): {"principal": self.principal, "csrf": csrf, "key": _h(key),
+                                     "expires": time.time() + SESSION_DAYS * 86400}}
             self._save(force=True)
         return sess, csrf, key
 
-    def get(self, sess: str | None) -> dict | None:
+    def get(self, sess: str | None, *, key: str | None = None) -> dict | None:
         if not sess:
             return None
         with self.lock:
             it = self.items.get(_h(sess))
-            if not it or it["expires"] <= time.time():
+            if not it or it["principal"] != self.principal or it["expires"] <= time.time():
+                return None
+            if key is not None and not self.key_ok(it, key):
                 return None
             it["expires"] = time.time() + SESSION_DAYS * 86400  # sliding renewal
             self._save()
@@ -68,5 +97,11 @@ class Sessions:
 
     def revoke_all(self) -> None:
         with self.lock:
+            self._link = ""
             self.items = {}
-            self._save(force=True)
+            try:
+                self._save(force=True)
+            except OSError:
+                # A failed replacement must not restore yesterday's login on the next launch.
+                self.path.unlink(missing_ok=True)
+                raise
