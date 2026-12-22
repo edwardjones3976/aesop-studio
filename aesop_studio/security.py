@@ -8,6 +8,7 @@ import ssl
 import os
 import re
 import socket
+import stat
 import tempfile
 import urllib.parse
 import urllib.request
@@ -117,8 +118,8 @@ def _is_link(p: Path) -> bool:
     try:
         if p.is_symlink():
             return True
-        is_junction = getattr(os.path, "isjunction", None)
-        return bool(is_junction and is_junction(p))
+        # os.path.isjunction needs Python 3.12. Studio supports 3.11.
+        return getattr(p.lstat(), "st_reparse_tag", None) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
     except OSError:
         return True
 
