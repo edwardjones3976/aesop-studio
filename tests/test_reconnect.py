@@ -1,12 +1,56 @@
 """Opt-in live test. Only uses a disposable Studio project and fixed simulator inputs."""
 import json
 import os
+import sys
+import types
 import unittest
+import uuid
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from tests import test_arena as arena
 from aesop_studio import comparison
 from aesop_studio.store import Store
+
+
+class FakeDesk:
+    """Answers like Desk Code release d1c74f60 did on 22 December 2026. The first reply has no ok, lang or key."""
+
+    def __init__(self, change=None):
+        self.sent, self.receipts, self.change = [], {}, change
+
+    def call(self, who, tool, args):
+        if tool == "room_code":
+            self.sent.append(args["idempotency_key"])
+            reply = dict(status="completed", execution_id=str(uuid.uuid4()), backend="docker-js", unresolved_effects=False,
+                         result=dict(hands=8, samples=64, warmBytes=10, coldBytes=20, p95us=3, heapGrowth=4))
+            self.receipts[reply["execution_id"]] = dict(
+                reply, ok=True, lang="js", error=None, caller_identity=who[0],
+                idempotency_key=comparison.digest(f"{who[0]}/{who[1]}\0{args['idempotency_key']}"))
+        else:
+            reply = dict(self.receipts[args["execution_id"]])
+        if self.change:
+            self.change(tool, reply)
+        return reply
+
+    @contextmanager
+    def connected(self):
+        desk = self
+
+        class RoomMcpClient:
+            def __init__(self, identity, chat_id):
+                self.who = identity, chat_id
+            def initialize(self):
+                pass
+            initialized = close = initialize
+            def call_tool(self, tool, args):
+                return desk.call(self.who, tool, args)
+
+        client = types.ModuleType("desk_code_app.room_client")
+        client.RoomMcpClient = RoomMcpClient
+        with patch.dict(sys.modules, {"desk_code_app": types.ModuleType("desk_code_app"), client.__name__: client}), \
+                patch.dict(os.environ, AESOP_DESK_IDENTITY="test@host", AESOP_DESK_CHAT_ID="test-chat-123456"):
+            yield self
 
 
 class ReconnectHTTP(unittest.TestCase):
@@ -161,3 +205,85 @@ class ReconnectHTTP(unittest.TestCase):
         self.assertEqual(set(programs), {"snapshot", "antigravity"})
         self.assertEqual(comparison.digest(archive["sources"]["antigravity"]), comparison.CATALOG["antigravity"]["sha"])
 
+    def status(self, op, version, headers=None):
+        return self.req("POST", self.url, {"action": op, "version": version}, headers or self.headers)[0]
+
+    def test_matching_receipts_complete(self):
+        with FakeDesk().connected() as desk:
+            done = self.post("run", 0)
+        self.assertEqual(done["status"], "complete", done.get("fault"))
+        self.assertEqual({r["execution"] for r in done["receipts"].values()}, set(desk.receipts))
+        self.assertEqual(len(desk.sent), 2)
+
+    def test_mismatched_or_unsettled_results_are_refused(self):
+        gone = object()
+        faults = {
+            "room_code": [("status", "error"), ("status", "rejected"), ("backend", "host"), ("error", "x"),
+                          ("unresolved_effects", True), ("unresolved_effects", gone), ("execution_id", None), ("result", {})],
+            "room_code_status": [("status", "running"), ("backend", "host"), ("error", "x"), ("unresolved_effects", True),
+                                 ("unresolved_effects", gone), ("ok", False), ("ok", gone), ("receipt_conflict", True),
+                                 ("idempotency_key", "0" * 64), ("caller_identity", "other@host"), ("lang", "python"),
+                                 ("execution_id", str(uuid.uuid4())), ("result", dict(hands=8))]}
+        for tool, field, value in ((t, f, v) for t, rows in faults.items() for f, v in rows):
+            def change(called, reply):
+                if called == tool:
+                    reply.pop(field, None) if value is gone else reply.update({field: value})
+            with self.subTest(tool=tool, field=field, value=value), FakeDesk(change).connected() as desk:
+                with self.assertRaises((ValueError, TypeError)):
+                    comparison.submit("studio.v2.test.snapshot", "return {};")
+                self.assertEqual(len(desk.sent), 1)
+
+    def test_desk_access_revoked_between_tests(self):
+        def change(tool, reply):
+            if len(desk.sent) == 2:
+                raise RuntimeError("MCP tool reported an error")
+        desk = FakeDesk(change)
+        with desk.connected():
+            row = self.post("run", 0)
+            self.assertEqual((row["status"], list(row["receipts"])), ("unconfirmed", ["snapshot"]))
+            for op in ("run", "snapshot", "delta"):
+                self.assertEqual(self.status(op, row["id"]), 400)
+            self.assertEqual(len(desk.sent), 2)
+
+    def test_studio_login_revoked_during_a_run(self):
+        self.addCleanup(setattr, self.srv.app.sessions, "items", self.srv.app.sessions.items)
+        def change(tool, reply):
+            self.srv.app.sessions.revoke_all()
+        with FakeDesk(change).connected() as desk:
+            self.req("POST", self.url, {"action": "run", "version": 0}, self.headers)
+            row = comparison.history(self.srv.app.store, self.pid)["entries"][0]
+            self.assertNotEqual(self.req("GET", self.url, headers=self.headers)[0], 200)
+            self.assertNotEqual(self.status("snapshot", row["id"]), 200)
+            self.assertEqual(comparison.history(self.srv.app.store, self.pid)["entries"][0], row)
+            self.assertEqual(len(desk.sent), 2)
+
+    def test_restart_during_a_run_never_resends(self):
+        lost = dict(status="started", run="a" * 32, receipts={}, selected=None, lane="snapshot", request="studio.v2.lost.snapshot")
+        version = comparison.append(self.srv.app.store, self.pid, 0, lost, {"sources": {}})
+        with FakeDesk().connected() as desk:
+            self.assertEqual(self.status("run", version), 400)
+            closed = self.post("close", self.post("stop", version)["id"])
+            self.assertEqual((closed["status"], closed["unresolved"], desk.sent), ("closed", True, []))
+            with self.assertRaises(ValueError):  # the old run's late answer cannot reopen a closed record
+                comparison.append(self.srv.app.store, self.pid, version, dict(lost, status="complete"))
+            self.assertEqual(self.post("run", closed["id"])["status"], "complete")
+            self.assertNotIn(lost["request"], desk.sent)
+
+    def test_duplicate_delivery_runs_once(self):
+        second = []
+        def again(tool, reply):
+            if not second:
+                second.append(None)
+                second[0] = self.status("run", 0)
+        with FakeDesk(again).connected() as desk:
+            self.assertEqual(self.post("run", 0)["status"], "complete")
+            self.assertEqual((second, len(desk.sent), len(set(desk.sent))), ([400], 2, 2))
+
+    def test_first_answer_delivered_for_second_test(self):
+        def replay(tool, reply):
+            if tool == "room_code" and len(desk.sent) == 2:
+                reply["execution_id"] = next(iter(desk.receipts))
+        desk = FakeDesk(replay)
+        with desk.connected():
+            row = self.post("run", 0)
+        self.assertEqual((row["status"], list(row["receipts"])), ("unconfirmed", ["snapshot"]))

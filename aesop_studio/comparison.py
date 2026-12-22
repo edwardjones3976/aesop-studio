@@ -90,7 +90,13 @@ def submit(request, code):
     finally:
         client.close()
     expected_key = digest(f"{identity}/{chat_id}\0{request}")
-    if (receipt.get("execution_id") != execution or receipt.get("idempotency_key") != expected_key
+    for item in (response, receipt):
+        if (item.get("status") != "completed" or item.get("backend") != "docker-js"
+                or item.get("unresolved_effects") is not False or item.get("error")
+                or item.get("ok", True) is not True or item.get("receipt_conflict")):
+            raise ValueError("Unconfirmed Desk Code result")
+    if (receipt.get("ok") is not True or receipt.get("execution_id") != execution
+            or receipt.get("idempotency_key") != expected_key
             or receipt.get("caller_identity") != identity or receipt.get("lang") != "js"
             or receipt.get("result") != response.get("result")):
         raise ValueError("Desk Code receipt mismatch")

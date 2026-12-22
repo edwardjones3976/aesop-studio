@@ -125,9 +125,14 @@ class Plan21StudioSecurity(unittest.TestCase):
             outside.mkdir()
             secret = outside / "private.txt"
             secret.write_text("do-not-read", encoding="utf-8")
-            link = root / "escape.txt"
-            link.symlink_to(secret)
-            for bad in ("../outside/private.txt", str(secret), "escape.txt", "a\x00b"):
+            link = root / "escape"
+            if os.name == "nt":  # an ordinary Windows account may make a junction but not a symlink
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(link))
+            else:
+                link.symlink_to(outside, target_is_directory=True)
+            self.assertEqual((link / "private.txt").read_text(encoding="utf-8"), "do-not-read")
+            for bad in ("../outside/private.txt", str(secret), "escape/private.txt", "a\x00b"):
                 with self.assertRaises(security.ScopeError):
                     security.contained_path(root, bad)
             self.assertEqual(security.contained_path(root, "ok/file.py"), (root / "ok/file.py").resolve())
