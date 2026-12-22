@@ -43,6 +43,19 @@ if os.name == "nt":
     _k32.OpenProcess.restype = wintypes.HANDLE
     _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+
+
+def process_running(pid: int) -> bool | None:
+    """A signaled process is finished even if its handle has not yet closed."""
+    handle = _k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False if ctypes.get_last_error() == 87 else None
+    try:
+        state = _k32.WaitForSingleObject(handle, 0)
+        return {0: False, 258: True}.get(state)  # WAIT_OBJECT_0 or WAIT_TIMEOUT
+    finally:
+        _k32.CloseHandle(handle)
 
 
 def contain(pid: int):

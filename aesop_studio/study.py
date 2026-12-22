@@ -77,7 +77,7 @@ def _layout(root: Path) -> tuple[str, str]:
 
 def add_ref(store: Store, path: str, name: str = "", note: str = "") -> dict:
     try:
-        root = validate_root(path)  # absolute, existing, no symlink, never a drive root, home, or credential tree
+        root = validate_root(path, store.data_dir)  # absolute, existing, no symlink, never a drive root, home, or credential tree
     except ScopeError as e:
         raise ValueError(f"reference folder refused: {e}") from None
     kind, target = _layout(root)

@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from . import ledger, openai_api, perplexity_api, providers, winjob
-from .security import redact
+from .security import redact, validate_root
 from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
@@ -260,12 +260,7 @@ def kill_tree(pid: int) -> bool:
 
 def pid_alive(pid: int) -> bool:
     if os.name == "nt":
-        try:
-            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True,
-                               text=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired):
-            return True  # cannot prove it is gone: treat as alive (conservative)
-        return f'"{pid}"' in r.stdout
+        return winjob.process_running(pid) is not False  # A failed check cannot establish absence.
     try:
         os.kill(pid, 0)
         return True
@@ -484,6 +479,11 @@ class Supervisor:
                study: dict | None = None) -> str:
         """mode: "agent" (writes in the project root), "chat" (temp sandbox), or "study" (read-only reference study in
         Studio's own studies/ folder with the R.E.A. MCP server attached; never counts as the project's writer)."""
+        if mode == "agent":
+            root = validate_root(project["root"], self.store.data_dir)
+            saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
+            if not saved or Path(saved["root"]) != root:
+                raise PermissionError("This workspace does not match the project")
         routes = providers.cached(self.store)
         route = routes.get(route_id)
         tid = new_id("task")
@@ -1013,7 +1013,7 @@ class Supervisor:
             return True
         with self.lock:
             by_job = winjob.terminate(self.jobs.get(tid))
-        return kill_tree(proc.pid) or by_job
+        return by_job or kill_tree(proc.pid)
 
     def output(self, tid: str, offset: int = 0) -> tuple[str, int]:
         t = self.get(tid)

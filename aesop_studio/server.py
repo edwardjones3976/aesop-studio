@@ -38,7 +38,7 @@ from . import (
     roundtable,
     roundtable_compare,
 )
-from .security import MAX_UPLOAD_BYTES, ScopeError, redact
+from .security import MAX_UPLOAD_BYTES, ScopeError, profile_user, redact
 from .services import Conflict, Services
 from .sessions import SESSION_DAYS, Sessions
 from .store import Store
@@ -60,6 +60,7 @@ def _lock_data_dir(data_dir: str):
     mislabel) the first server's live tasks. The OS releases the lock when the process exits."""
     d = Path(data_dir)
     d.mkdir(parents=True, exist_ok=True)
+    profile_user(d)
     fh = open(d / "server.lock", "a+b")
     try:
         if os.name == "nt":
@@ -79,11 +80,15 @@ class App:
     def __init__(self, data_dir: str, port: int):
         self.port = port
         self._instance_lock = _lock_data_dir(data_dir)
-        self.store = Store(data_dir)
+        try:
+            self.store = Store(data_dir)
+        except BaseException:
+            self._instance_lock.close()
+            raise
         self.sup = Supervisor(self.store)
         self.svc = Services(self.store, self.sup)
         self.sessions = Sessions(self.store.data_dir)  # persistent: survives restarts (30-day sliding)
-        self.login_code = secrets.token_urlsafe(24)
+        self.login_code = self.sessions.issue_link()
         self.reconciled = self.sup.reconcile()
         self.browser = browser_mod.Browser()
         self.drive = browse_agent.Drive(self.store, self.sup, self.browser)
@@ -149,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
     def _session(self) -> str | None:
         c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
         tok = c.get("aesop_session")
-        self._sitem = self.app.sessions.get(tok.value if tok else None)
+        self._sitem = self.app.sessions.get(tok.value if tok else None, key=self.headers.get("X-Aesop-Key", ""))
         return tok.value if self._sitem else None
 
     def _host_ok(self) -> bool:
@@ -172,9 +177,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self._dispatch("PATCH")
 
+    def _refuse(self, code: int, msg: str):
+        """Reply immediately. Unread POST data can reset a Windows socket before delivery."""
+        self.close_connection = True
+        self.err(code, msg)
+        if self.command not in ("POST", "PATCH"):
+            return
+        try:
+            left = min(int(self.headers.get("Content-Length", "0")), 65536)
+            end = time.monotonic() + 0.25
+            while left > 0 and (remaining := end - time.monotonic()) > 0:
+                self.connection.settimeout(remaining)
+                part = self.rfile.read1(left)
+                if not part:
+                    break
+                left -= len(part)
+        except (ValueError, OSError):
+            pass  # Already refused. Do not parse or dispatch the body.
+
     def _dispatch(self, method: str):
         if not self._host_ok():
-            return self.err(421, "unexpected Host header")
+            return self._refuse(421, "unexpected Host header")
         url = urllib.parse.urlsplit(self.path)
         self.query = urllib.parse.parse_qs(url.query)
         path = url.path
@@ -184,15 +207,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(path)
         sess = self._session()
         if not sess:
-            return self.err(401, "not signed in to this Studio session; use the launch link printed at startup")
-        if not self.app.sessions.key_ok(self._sitem, self.headers.get("X-Aesop-Key", "")):
-            return self.err(401, "missing or invalid Studio key; reopen Studio from its launch link")
+            return self._refuse(401, "not signed in to this Studio session; use the launch link printed at startup")
         if method != "GET":
             origin = self.headers.get("Origin")
             if origin not in {f"http://{h}" for h in self.app.allowed_hosts()}:
-                return self.err(403, "cross-origin request rejected")
+                return self._refuse(403, "cross-origin request rejected")
             if not hmac.compare_digest(self.headers.get("X-CSRF-Token", ""), self._sitem["csrf"]):
-                return self.err(403, "missing or invalid CSRF token")
+                return self._refuse(403, "missing or invalid CSRF token")
         for m, pat, name in ROUTES:
             if m == method:
                 mt = pat.match(path)
@@ -211,10 +232,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _login(self):
         code = (self.query.get("code") or [""])[0]
-        if not self.app.login_code or not hmac.compare_digest(code, self.app.login_code):
-            return self._send(403, b"Launch link expired. Restart Aesop Studio to get a new one.", "text/plain")
-        self.app.login_code = ""  # one-time
-        sess, _csrf, key = self.app.sessions.create()
+        try:
+            sess, _csrf, key = self.app.sessions.create(code)
+        except PermissionError:
+            return self._send(403, b"Launch link expired. Open Studio for a fresh one.", "text/plain")
+        if self.app.login_code == code:
+            self.app.login_code = ""
         self._send(303, b"", "text/plain", {
             "Location": f"/#k={key}",
             "Set-Cookie": f"aesop_session={sess}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_DAYS * 86400}"})
@@ -238,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- API ----------
     @route("GET", r"/api/session")
     def session(self, sess):
-        self.json({"csrf": self._sitem["csrf"], "reconciled": self.app.reconciled, "port": self.app.port})
+        self.json({"csrf": self._sitem["csrf"], "profile": self.app.store.profile, "reconciled": self.app.reconciled, "port": self.app.port})
 
     @route("GET", r"/api/routes")
     def routes(self, sess):
@@ -293,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
     def reconnect_action(self, sess, pid):
         from . import comparison
         self.app.svc.project(pid)
-        self.json(comparison.action(self.app.store, pid, self.body()))
+        self.json(comparison.action(self.app.store, pid, self.body(), lambda: self.app.sessions.active(sess)))
 
     @route("POST", r"/api/projects/(\w+)/arena/run")
     def arena_run(self, sess, pid):
@@ -1090,7 +1113,7 @@ def main(argv=None):
                     relogin_file.unlink()
                 except OSError:
                     continue
-                srv.app.login_code = secrets.token_urlsafe(24)  # previous unused code is invalidated
+                srv.app.login_code = srv.app.sessions.issue_link()
                 link_file.write_text(f"http://127.0.0.1:{a.port}/login?code={srv.app.login_code}", encoding="utf-8")
 
     def reverify_watch():

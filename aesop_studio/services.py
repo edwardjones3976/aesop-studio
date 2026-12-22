@@ -5,14 +5,13 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 import time
 import urllib.parse
 from pathlib import Path
 
 from . import providers
-from .security import (extract, html_to_text, redact, safe_fetch, sanitize_url,
-                       validate_root)
+from .security import (atomic_write as _atomic_write, extract, html_to_text, redact, safe_fetch, sanitize_url,
+                       exclude_profiles, validate_root)
 from .store import Store, new_id
 from .tasks import TERMINAL, Supervisor
 from .security import IMAGE_MIMES, image_kind
@@ -79,23 +78,6 @@ def _stored_matches(path: Path, data: bytes, sha: str) -> bool:
         return False
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    """Write to a temp file in the same folder, fsync, then os.replace: readers see no file or the whole file."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".upload-", suffix=".partial")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 class Services:
     def __init__(self, store: Store, sup: Supervisor):
         self.s = store
@@ -111,10 +93,11 @@ class Services:
         if create_missing and rp.is_absolute() and not rp.exists():
             if not rp.parent.is_dir():
                 raise ValueError(f"the folder above it does not exist: {rp.parent}")
+            exclude_profiles(rp, self.s.data_dir)
             rp.mkdir()  # one level only; validated right after, removed again if refused
             made = rp
         try:
-            resolved = validate_root(root)
+            resolved = validate_root(root, self.s.data_dir)
         except Exception:
             if made is not None:
                 try:

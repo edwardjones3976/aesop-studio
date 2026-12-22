@@ -10,6 +10,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .security import profile_user
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL, provider_default TEXT,
@@ -63,14 +65,29 @@ class Store:
     def __init__(self, data_dir: str | os.PathLike):
         self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.owner = profile_user(self.data_dir)
+        self.path = self.data_dir / "aesop.db"
+        if self.path.exists():
+            if self.path.stat().st_nlink != 1 or profile_user(self.path) != self.owner:
+                raise PermissionError("Different database owner")
+            db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+            try:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").fetchone():
+                    row = db.execute("SELECT v FROM kv WHERE k='profile.owner'").fetchone()
+                    if row and row[0] != self.owner:
+                        raise PermissionError("This profile belongs to another desktop account")
+            finally:
+                db.close()
         (self.data_dir / "files").mkdir(exist_ok=True)
         (self.data_dir / "task-output").mkdir(exist_ok=True)
-        self.path = self.data_dir / "aesop.db"
         self._local = threading.local()
         self.write_lock = threading.RLock()
         self.closed = False
         with self.conn() as c:
             c.executescript(SCHEMA)
+            c.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('profile.owner',?)", (self.owner,))
+            c.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('profile.id',?)", (uuid.uuid4().hex,))
+            self.profile = c.execute("SELECT v FROM kv WHERE k='profile.id'").fetchone()[0]
             cols = {r[1] for r in c.execute("PRAGMA table_info(ledger)")}
             if "purpose" not in cols:  # migrate stores created before the runtime envelope existed
                 c.execute("ALTER TABLE ledger ADD COLUMN purpose TEXT NOT NULL DEFAULT 'mission'")

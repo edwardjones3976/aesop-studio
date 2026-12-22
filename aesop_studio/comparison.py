@@ -96,6 +96,17 @@ def exchange(identity, chat_id, request, code):
     return answer["response"], answer["receipt"]
 
 
+def origin():
+    identity = os.environ.get("AESOP_DESK_IDENTITY")
+    chat = _desk_chat_id()
+    return digest(identity + "/" + chat) if identity and chat else None
+
+
+def request_key(job, lane):
+    parts = [job["scope"], job["origin"], job["run"], lane, job["programs"][lane]]
+    return "studio.v3." + digest(json.dumps(parts, separators=(",", ":")))
+
+
 def submit(request, code):
     identity = os.environ["AESOP_DESK_IDENTITY"]
     chat_id = _desk_chat_id()
@@ -107,17 +118,26 @@ def submit(request, code):
     for item in (response, receipt):
         if (item.get("status") != "completed" or item.get("backend") != "docker-js"
                 or item.get("unresolved_effects") is not False or item.get("error")
-                or item.get("ok", True) is not True or item.get("receipt_conflict")):
+                or item.get("ok", True) is not True or item.get("receipt_conflict")
+                or item.get("chat_id", chat_id) != chat_id or item.get("caller_identity", identity) != identity
+                or item.get("lang", "js") != "js" or item.get("code_sha256", digest(code)) != digest(code)
+                or item.get("idempotency_key", expected_key) != expected_key):
             raise ValueError("Unconfirmed Desk Code result")
     if (receipt.get("ok") is not True or receipt.get("execution_id") != execution
             or receipt.get("idempotency_key") != expected_key
             or receipt.get("caller_identity") != identity or receipt.get("lang") != "js"
-            or receipt.get("result") != response.get("result")):
+            or receipt.get("settlement") != "isolated-exit-zero-no-tools-v1"
+            or response.get("settlement") != receipt["settlement"]
+            or json.dumps(receipt.get("result"), sort_keys=True, allow_nan=False) !=
+               json.dumps(response.get("result"), sort_keys=True, allow_nan=False)):
         raise ValueError("Desk Code receipt mismatch")
     return receipt
 
 
 def measure(job, code):
+    if (job["origin"] != origin() or job["request"] != request_key(job, job["lane"])
+            or digest(code) != job["programs"][job["lane"]]):
+        raise ValueError("Comparison input or chat changed")
     raw = submit(job["request"], code)
     result = raw.get("result")
     if (raw.get("status") != "completed" or raw.get("backend") != "docker-js"
@@ -128,10 +148,21 @@ def measure(job, code):
             values["hands"], values["samples"]) != (8, 64) or not values["warmBytes"] or not values["coldBytes"]:
         raise ValueError("Invalid benchmark result")
     return dict(values, execution=str(uuid.UUID(raw["execution_id"])), backend="docker-js",
-                request=job["request"], program=digest(code))
+                request=job["request"], program=digest(code), status=raw["status"],
+                settlement=raw["settlement"], receipt=raw["idempotency_key"])
+
+
+def check_origin(store, pid):
+    # The authenticated desktop owner can still review saved work offline.
+    current = origin()
+    if current:
+        row = store.one("SELECT v FROM kv WHERE k=?", ("reconnect.origin/" + pid,))
+        if row and row["v"] != current:
+            raise PermissionError("This project comparison belongs to another chat")
 
 
 def history(store, pid):
+    check_origin(store, pid)
     rows = store.q("SELECT id,data,created FROM events WHERE kind='reconnect.v1' AND project_id=? "
                    "ORDER BY id DESC LIMIT 50", (pid,))
     return {"enabled": bool(os.environ.get("AESOP_DESK_IDENTITY") and _desk_chat_id() and _desk_client()), "catalog": CATALOG,
@@ -142,6 +173,7 @@ def bundle_key(pid, run):
 
 
 def bundle(store, pid, run):
+    check_origin(store, pid)
     row = store.one("SELECT v FROM kv WHERE k=?", (bundle_key(pid, run),))
     if row is None:
         raise KeyError("No such run in this project")
@@ -160,6 +192,11 @@ def append(store, pid, version, value, archive=None):
             if value["status"] != "unconfirmed":
                 value.update(status="stopped", lane=last["lane"], request=last["request"])
         if archive is not None:
+            if value.get("schema") == 3:
+                key = "reconnect.origin/" + pid
+                conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", (key, value["origin"]))
+                if conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()[0] != value["origin"]:
+                    raise PermissionError("Different comparison owner")
             conn.execute("INSERT INTO kv(k,v) VALUES(?,?)",
                          (bundle_key(pid, value["run"]), json.dumps(archive)))
         cur = conn.execute("INSERT INTO events(kind,project_id,data,created) VALUES(?,?,?,?)",
@@ -167,7 +204,19 @@ def append(store, pid, version, value, archive=None):
         return cur.lastrowid
 
 
-def action(store, pid, body):
+def action(store, pid, body, authorize):
+    scope = digest(store.profile + "\0" + pid)
+
+    def record_event(value, archive=None):
+        try:
+            with authorize():
+                return append(store, pid, version, value, archive)
+        except PermissionError:
+            if op == "run" and version != body["version"]:
+                # Settle an already-started job without publishing late results or replaying work.
+                append(store, pid, version, dict(value, status="unconfirmed", fault="PermissionError", receipts={}))
+            raise
+
     if not isinstance(body, dict) or type(body.get("version")) is not int or not isinstance(body.get("action"), str):
         raise ValueError("Expected a version and an action")
     version, op = body["version"], body["action"]
@@ -183,31 +232,31 @@ def action(store, pid, body):
     if version != prev.get("id", 0):
         raise ValueError("Refresh comparison")
     if op == "stop" and prev.get("status") == "started":
-        append(store, pid, version, dict(prev, status="stopping"))
+        record_event(dict(prev, status="stopping"))
     elif op == "close" and prev.get("status") in ("unconfirmed", "stopping"):
-        append(store, pid, version, dict(prev, status="closed", unresolved=True))
+        record_event(dict(prev, status="closed", unresolved=True))
     elif op == "restore" and prev.get("status") not in PENDING and type(body["event"]) is int:
         row = store.one("SELECT data FROM events WHERE project_id=? AND id=? AND kind='reconnect.v1'",
                         (pid, body["event"]))
         value = json.loads(row["data"]) if row else {}
-        if value.get("status") != "complete":
+        if value.get("status") != "complete" or value.get("scope") != scope:
             raise ValueError("Completed project comparison required")
-        append(store, pid, version, dict(value, restoredFrom=body["event"]))
+        record_event(dict(value, restoredFrom=body["event"]))
     elif op in prev.get("receipts", {}) or op == "clear":
-        if prev.get("status") != "complete" or len(prev["receipts"]) != 2:
+        if prev.get("status") != "complete" or prev.get("scope") != scope or len(prev["receipts"]) != 2:
             raise ValueError("Both receipts required")
-        append(store, pid, version, dict(prev, selected=None if op == "clear" else op))
+        record_event(dict(prev, selected=None if op == "clear" else op))
     elif op == "run" and hist["enabled"] and prev.get("status") not in PENDING:
         pair = body.get("pair", DEFAULT)
         jobs, archive = prepare(pair)
-        record = dict(schema=2, status="started", baseVersion=version, run=uuid.uuid4().hex,
+        record = dict(schema=3, scope=scope, origin=origin(), status="started", baseVersion=version, run=uuid.uuid4().hex,
                       receipts={}, selected=None, fixture=FIXTURE, harness=HARNESS, revision=REVISION,
                       candidates={name: CATALOG[name] for name in pair},
                       programs={k: digest(v) for k, v in jobs.items()})
         for name, code in jobs.items():
             record["lane"] = name
-            record["request"] = "studio.v2." + record["run"] + "." + name
-            version = append(store, pid, version, record, archive)
+            record["request"] = request_key(record, name)
+            version = record_event(record, archive)
             archive = None
             if record["status"] == "stopped":
                 return history(store, pid)
@@ -215,13 +264,16 @@ def action(store, pid, body):
                 receipt = measure(record, code)
                 if any(r["execution"] == receipt["execution"] for r in record["receipts"].values()):
                     raise ValueError("Reused receipt")
-                record["receipts"][name] = receipt
+                with authorize():
+                    if record["origin"] != origin():
+                        raise PermissionError("Chat changed during comparison")
+                    record["receipts"][name] = receipt
             except Exception as error:
                 record.update(status="unconfirmed", fault=type(error).__name__)
                 break
         else:
             record.update(status="complete")
-        append(store, pid, version, record)
+        record_event(record)
     else:
         raise ValueError("Unknown action, disabled route or pending receipt")
     return history(store, pid)

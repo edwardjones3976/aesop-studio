@@ -4,7 +4,7 @@ for (const P of [Element.prototype, DocumentFragment.prototype]) for (const m of
   const orig = P[m]; P[m] = function (...kids) { return orig.apply(this, kids.filter((k) => k !== null && k !== undefined && k !== false)); };
 }
 // All untrusted text is rendered with textContent via h(); never assign raw HTML.
-const S = { csrf: "", routes: {}, projects: [], project: null, tab: "chat", conv: null, convTitle: "", global: null, poll: null,
+const S = { csrf: "", profile: "", routes: {}, projects: [], project: null, tab: "chat", conv: null, convTitle: "", global: null, poll: null,
   streams: {}, streamUpd: {}, streamConv: null, chatGen: 0, msgSig: "", taskSel: null, preview: null,
   itab: "preview", inspPref: true, ov: null, lay: { tab: "chat", w: {} }, activity: "" };
 
@@ -109,17 +109,18 @@ function routeName(id) { const r = id && S.routes[id]; return r && r.display_nam
 function routeLabel(route) { const [rid, ...rest] = String(route || "").split("/"); return routeName(rid) + (rest.length ? " · " + rest.join("/") : ""); }
 function routeTag(r) { return r ? h("span", { class: "tag " + (isMetered(r) ? "billed" : "route") }, access(r.state)) : null; }
 
-// Origin key: delivered once in the launch redirect fragment, kept in sessionStorage, sent on every API call.
+// A previously open tab must never adopt a new sign-in behind the user's back.
+let pageKey = "";
 function takeKey() {
+  try { pageKey = localStorage.getItem("aesop.key") || ""; } catch { /* optional */ }
   const m = /(?:^#|&)k=([^&]+)/.exec(location.hash || "");
   if (m) {
-    try { localStorage.setItem("aesop.key", decodeURIComponent(m[1])); } catch { /* storage blocked */ }
+    pageKey = decodeURIComponent(m[1]);
+    try { localStorage.setItem("aesop.key", pageKey); } catch { /* current tab only */ }
     try { history.replaceState(null, "", location.pathname + location.search); } catch { /* ignore */ }
   }
 }
-// The origin key persists in this origin's localStorage (other ports/sites cannot read it), so Studio stays signed
-// in across tabs and browser restarts; the server-side session lasts 30 days and renews on use.
-function apiKey() { try { return localStorage.getItem("aesop.key") || sessionStorage.getItem("aesop.key") || ""; } catch { return ""; } }
+function apiKey() { return pageKey; }
 function signInCard() {
   navBump();
   $("view").replaceChildren(h("div", { class: "empty welcome" }, h("div", { class: "eico" }, icon("shield")), h("div", { class: "et" }, h("strong", {}, "Sign-in needed"),
@@ -130,10 +131,11 @@ async function api(method, path, body, raw, retried) {
   if (method !== "GET" && !retried) {
     try { return await api(method, path, body, raw, true); }
     catch (e) {
-      // A newer sign-in (another tab, or reopening Studio) replaced this tab's session: the cookie and key are
-      // shared, but this tab still held the old CSRF token. Fetch the current one and retry once.
+      // Retry only for the same authenticated profile.
       if (e.status !== 403 || !/CSRF/i.test(e.message)) throw e;
-      const s = await api("GET", "/api/session"); S.csrf = s.csrf;
+      const s = await api("GET", "/api/session");
+      if (S.profile !== s.profile) throw new Error("Profile changed. Reopen Studio before saving.");
+      S.csrf = s.csrf;
       return api(method, path, body, raw, true);
     }
   }
@@ -1437,6 +1439,7 @@ async function bootData() {
   try {
     const s = await api("GET", "/api/session");
     S.csrf = s.csrf;
+    S.profile = s.profile;
     if (s.reconciled && s.reconciled.length) recovered = `Recovered after restart: ${s.reconciled.length} unfinished task(s) marked ${[...new Set(s.reconciled.map((r) => r.to))].join(", ")}. Nothing was replayed automatically.`;
   } catch (e) {
     $("view").replaceChildren(h("div", { class: "empty welcome" }, h("div", { class: "eico" }, icon("shield")), h("div", { class: "et" }, h("strong", {}, "Sign-in needed"),
@@ -1490,7 +1493,7 @@ async function newProject(tab) {
   const disabled = Object.entries(S.routes).filter(([, r]) => r.state === "READY_METERED_DISABLED").map(([id]) => id);
   const v = await newProjectDialog(usable, disabled);
   if (!v) return;
-  await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base", v.base); } catch { /* */ } await loadProjects(); openProject(p.id, typeof tab === "string" ? tab : undefined); });
+  await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base" + "." + S.profile, v.base); } catch { /* */ } await loadProjects(); openProject(p.id, typeof tab === "string" ? tab : undefined); });
 }
 // Folder picking without typing blind: the location box auto-completes existing folders as you type, and the
 // preview says exactly which folder will be used or created ("create a folder named after the project" by default).
@@ -1500,7 +1503,7 @@ function newProjectDialog(usable, disabled) {
   if (d.open) { banner("Finish or cancel the open dialog first."); return Promise.resolve(null); }
   return new Promise((resolve) => {
     const f = $("dlgForm"); const opener = document.activeElement;
-    let lastBase = ""; try { lastBase = localStorage.getItem("aesop.proj.base") || ""; } catch { /* */ }
+    let lastBase = ""; try { lastBase = localStorage.getItem("aesop.proj.base" + "." + S.profile) || ""; } catch { /* */ }
     const name = h("input", { name: "name", required: true, autocomplete: "off", placeholder: "e.g. Bid Whist VR" });
     const list = h("datalist", { id: "dirlist" });
     const loc = h("input", { name: "base", list: "dirlist", autocomplete: "off", spellcheck: "false", value: lastBase, placeholder: "Start typing a folder… suggestions appear" });
@@ -2106,8 +2109,12 @@ function autosize(ta) {
   ta.addEventListener("input", grow); requestAnimationFrame(grow); return grow;
 }
 // Unsent drafts survive re-renders, conversation switches and page reloads (sessionStorage, best-effort).
-function ssGet(k) { try { return sessionStorage.getItem(k); } catch { return null; } }
-function ssSet(k, v) { try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch { /* optional */ } }
+function ssGet(k) { try { return S.profile ? sessionStorage.getItem(S.profile + "." + k) : null; } catch { return null; } }
+function ssSet(k, v) {
+  if (!S.profile) return;
+  const key = S.profile + "." + k;
+  try { if (v) sessionStorage.setItem(key, v); else sessionStorage.removeItem(key); } catch { /* optional */ }
+}
 const chatChips = {}; // cid -> Set of attachment ids chosen in the composer
 // ---------- conservative predictive text (owner request): completes only from your own past messages ----------
 const predictOn = () => { try { return localStorage.getItem("aesop.predict") !== "0"; } catch { return true; } };
@@ -3800,11 +3807,12 @@ function reconnectPanel(pid) {
           h("p",{},"Warm "+r.warmBytes+" B · cold "+r.coldBytes+" B"),
           h("p",{},"p95 "+r.p95us+" µs · sampled heap growth "+r.heapGrowth+" B"),
           h("code",{},r.execution),
-          latest.status === "complete" ? act("Choose "+name,name):null));
+          latest.status === "complete" && latest.schema === 3 ? act("Choose "+name,name):null));
       }
       content.append(lanes);
-      if (latest.selected) content.append(act("Clear selection","clear"));
-      if (latest.schema === 2) {
+      if (latest.selected && latest.schema === 3) content.append(act("Clear selection","clear"));
+      if (latest.schema === 2) content.append(h("p", {}, "Earlier comparison. Run it again to select a result with verified ownership."));
+      if (latest.schema === 2 || latest.schema === 3) {
         const code = h("div",{class:"reconnect-pair"});
         const src = detail("Compare saved source",code);
         src.ontoggle = async()=>{
@@ -3821,7 +3829,7 @@ function reconnectPanel(pid) {
       const history = h("div",{});
       for (const entry of entries) {
         const row = h("p",{},fmtTime(entry.created)+" · "+entry.status+" · "+(entry.selected || "no choice"));
-        if (!pending && entry.status==="complete" && entry.id !== versionId) {
+        if (!pending && entry.schema === 3 && entry.status==="complete" && entry.id !== versionId) {
           row.append(act("Restore #"+entry.id,"restore",{event:entry.id}));
         }
         history.append(row,detail("Evidence #"+entry.id,h("pre",{class:"receipt"},JSON.stringify(entry,null,2))));

@@ -94,12 +94,8 @@ def _pid_alive(pid: int) -> bool:
             return True
         except OSError:
             return False
-    try:
-        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-                           capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return f'"{pid}"' in r.stdout
+    from aesop_studio.winjob import process_running
+    return process_running(pid) is True  # Unknown must never identify a server to stop.
 
 
 def _try_acquire_data_lock(data_dir: Path | None = None):
