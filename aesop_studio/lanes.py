@@ -30,7 +30,7 @@ _LOCAL = Path(os.environ.get("LOCALAPPDATA", _HOME / "AppData" / "Local"))
 CATALOG = [
     # id, name, lane_class, launcher names, extra known paths, studio route ids, billing note
     ("openai", "Codex", "admin", ["codex"], [], ["codex", "openai-api"],
-     "codex: ChatGPT plan quota; openai-api: metered, mission/runtime envelopes"),
+     "codex: ChatGPT plan quota; openai-api: hidden compatibility route, metered, mission/runtime envelopes"),
     ("claude", "Claude Code", "admin", ["claude"], [_HOME / ".local" / "bin" / "claude.exe"], ["claude"],
      "claude.ai plan quota"),
     ("cursor", "Cursor", "admin", ["cursor-agent"], [_LOCAL / "cursor-agent" / "cursor-agent.ps1"], ["cursor"],

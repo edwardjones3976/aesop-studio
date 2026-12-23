@@ -1690,7 +1690,7 @@ function setTab(tab) {
   return done;
 }
 
-// ---------- task watcher (one poll shared by Build, Terminal, Changes and Logs) ----------
+// ---------- task watcher (one poll shared by Build, Terminal and Changes) ----------
 // W.gen invalidates in-flight polls when the watched task changes, so A -> B -> A never runs two loops.
 const W = { tid: null, offset: 0, text: "", task: null, timer: null, hooks: {}, gen: 0, err: null, fails: 0 };
 const PERMANENT = [401, 403, 404];

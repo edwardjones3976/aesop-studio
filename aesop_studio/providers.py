@@ -533,7 +533,7 @@ def probe(store=None) -> dict[str, dict]:
             r["evidence"] = "codex login status: Logged in using ChatGPT"
         elif code == 0 and "API key" in out:
             r.update(state="READY_METERED_DISABLED", auth_status="api_key",
-                     incremental_cost_status="metered; disabled until owner sets operating limits")
+                     incremental_cost_status="metered; disabled; a monthly operating limit or mission permit does not enable this path")
             r["evidence"] = "codex login status reports API-key auth (metered)"
         else:
             r.update(state="AUTH_REQUIRED", auth_status="not_signed_in")
