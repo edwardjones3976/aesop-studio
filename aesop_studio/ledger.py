@@ -1,4 +1,5 @@
-"""Atomic spend ledger. OpenAI is the only permitted new biller.
+"""Atomic spend ledger. OpenAI and Perplexity are the permitted metered billers.
+Perplexity remains because Orchestrator still bills as perplexity.
 
 Two separate envelopes, never mixed:
 - mission:  development/integration spend, $165 aggregate ceiling, needs the mission permit

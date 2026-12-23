@@ -222,7 +222,7 @@ def _route_reason(st: dict) -> str:
     if state == "UNVERIFIED" and step == "verify":
         return f"{n}: installed but never verified in Studio. Verify with one test message to enable."
     if state == "READY_METERED_DISABLED":
-        return f"{n}: metered route is off until you set a spend limit or turn on the mission permit."
+        return f"{n}: this route stays off. A spend limit or mission permit does not enable it."
     if state == "UNVERIFIED" and "offline test mode" in st["evidence"]:
         return f"{n}: not verified (probe skipped in offline test mode)."
     return f"{n}: route is {state}; see Providers for the evidence."

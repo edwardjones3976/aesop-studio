@@ -3375,7 +3375,7 @@ function arenaRefuseHint() {
   if (arenaBothEligible()) return ARENA.note || "Dispatch two free-route chat turns side by side.";
   const bad = [ARENA.a, ARENA.b].filter((id) => id && !arenaLaneEligible(id));
   if (!bad.length) return "Pick two included, local, or simulated lanes to enable Run both.";
-  return "Run both needs free lanes only. Metered routes stay off until a limit or permit — nothing is reserved. "
+  return "Run both stays on free lanes only. A monthly limit or mission permit does not unlock a metered route — nothing is reserved. "
     + bad.map((id) => routeName(id) || id).join(", ") + " is not eligible.";
 }
 function arenaLaneKept(id) {
@@ -3722,7 +3722,7 @@ function arenaStartCard() {
     h("div", { class: "arena-start-copy" },
       h("strong", {}, "Compare two lanes side by side"),
       h("p", {}, "Arena shows the same demo on Lane A and Lane B, each on a provider route you pick, with a cost estimate per lane. Run both sends one chat turn to each lane on free routes (included, local or simulated) and shows the answers next to each other."),
-      h("p", { class: "muted" }, "Browse the demos below any time. To run both lanes, open or create a project first; metered routes stay off until you set a limit.")),
+      h("p", { class: "muted" }, "Browse the demos below any time. To run both lanes, open or create a project first. Run both stays on free lanes. A monthly limit or mission permit does not unlock a metered route.")),
     h("div", { class: "arena-start-actions" },
       btn("Create project", create, "primary", "plus"),
       ...S.projects.slice(0, 4).map((p) => btn(`Open ${p.name}`, () => openIn(p), "outline", "folder")),
