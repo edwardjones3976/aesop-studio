@@ -2,6 +2,8 @@
 Codex API and Perplexity Orchestrator (retired indefinitely, kept as data). Z.ai and Grok stay gone (AS-24)."""
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,7 @@ os.environ.setdefault("AESOP_PROBE_OFFLINE", "1")
 os.environ.setdefault("AESOP_SIMULATED_ROUTE", "1")
 
 from aesop_studio import browse_agent, lanes, prompt_generator, providers, team
+from aesop_studio.server import arena_fallback_lane
 from aesop_studio.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -97,6 +100,86 @@ class RetiredRouteCards(unittest.TestCase):
         self.assertIn("USABLE.includes(r.state) && routeOffered(id, r)", text)
         self.assertIn("routeOffered(id, r)", text[text.index("function arenaRouteOptions"):text.index("function arenaDefaultLanes")])
         self.assertIn('p.provider_default === "perplexity-orchestrator"', text)
+        self.assertIn("newProjectChoices(S.routes)", text[text.index("async function newProject"):text.index("function newProjectDialog")])
+
+    def test_new_project_list_ignores_open_hidden_default(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        text = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        start = text.index("const USABLE")
+        end = text.index("const isMetered")
+        helpers = text[start:end]
+        script = helpers + """
+const S = {
+  project: { provider_default: "openai-api" },
+  routes: {
+    simulated: { hidden: false, state: "SIMULATED" },
+    "openai-api": { hidden: true, state: "READY_METERED" },
+    "perplexity-orchestrator": { hidden: true, state: "READY_METERED_DISABLED" },
+    claude: { hidden: false, state: "READY_METERED_DISABLED" },
+  },
+};
+const choices = newProjectChoices(S.routes);
+const offered = usableRoutes().map(([id]) => id);
+process.stdout.write(JSON.stringify({
+  usable: choices.usable.map(([id]) => id),
+  disabled: choices.disabled,
+  offered,
+}));
+"""
+        ran = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        data = json.loads(ran.stdout)
+        self.assertEqual(data["usable"], ["simulated"])
+        self.assertEqual(data["disabled"], ["claude"])
+        self.assertIn("openai-api", data["offered"])
+        self.assertNotIn("openai-api", data["usable"])
+        self.assertNotIn("perplexity-orchestrator", data["usable"] + data["disabled"])
+
+    def test_arena_defaults_drop_hidden_lanes_that_are_not_the_open_default(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        text = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        start = text.index("const USABLE")
+        end = text.index("const isMetered")
+        helpers = text[start:end]
+        arena = text[text.index("const ARENA_PICKABLE"):text.index("function arenaCostText")]
+        script = helpers + arena + """
+const S = { project: { provider_default: "claude" }, routes: {} };
+S.routes = {
+  simulated: { hidden: false, state: "SIMULATED", billing_basis: "subscription_included" },
+  claude: { hidden: false, state: "READY_INCLUDED", billing_basis: "subscription_included" },
+  "openai-api": { hidden: true, state: "READY_METERED", billing_basis: "metered" },
+};
+ARENA.a = "openai-api";
+ARENA.b = "simulated";
+const dropped = arenaDefaultLanes();
+S.project = { provider_default: "openai-api" };
+ARENA.a = "openai-api";
+ARENA.b = "simulated";
+const kept = arenaDefaultLanes();
+process.stdout.write(JSON.stringify({ dropped, kept }));
+"""
+        ran = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        data = json.loads(ran.stdout)
+        self.assertNotEqual(data["dropped"]["a"], "openai-api")
+        self.assertNotEqual(data["dropped"]["b"], "openai-api")
+        self.assertEqual(data["kept"]["a"], "openai-api")
+
+    def test_arena_compare_fallback_skips_hidden_ready_routes(self):
+        routes = {
+            "openai-api": {"hidden": True, "state": "READY_METERED_DISABLED"},
+            "perplexity-orchestrator": {"hidden": True, "state": "READY_METERED"},
+            "claude": {"hidden": False, "state": "UNAVAILABLE"},
+            "simulated": {"hidden": False, "state": "SIMULATED"},
+        }
+        self.assertEqual(arena_fallback_lane(routes), "simulated")
+        self.assertEqual(arena_fallback_lane(routes, skip="simulated"), "claude")
+        self.assertNotIn(arena_fallback_lane(routes), HIDDEN)
+        self.assertNotIn(arena_fallback_lane(routes, skip="simulated"), HIDDEN)
 
 
 if __name__ == "__main__":

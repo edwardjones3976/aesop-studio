@@ -46,6 +46,20 @@ from .tasks import Supervisor
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 HOST = "127.0.0.1"
+
+
+def arena_fallback_lane(routes: dict, skip: str = "") -> str:
+    """Pick a visible Arena lane. Hidden retired routes stay out of empty a/b defaults."""
+    visible = [(rid, route) for rid, route in routes.items() if rid != skip and not route.get("hidden")]
+    for rid, route in visible:
+        state = str(route.get("state", ""))
+        if "READY" in state or state == "SIMULATED":
+            return rid
+    if visible:
+        return visible[0][0]
+    return skip or next(iter(routes), "")
+
+
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "
        "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -290,11 +304,9 @@ class Handler(BaseHTTPRequestHandler):
         lane_b = (q.get("b") or [""])[0]
         routes = providers.cached(self.app.store)
         if not lane_a or lane_a not in routes:
-            lane_a = next((rid for rid, r in routes.items() if "READY" in str(r.get("state", "")) or r.get("state") == "SIMULATED"),
-                          next(iter(routes), ""))
+            lane_a = arena_fallback_lane(routes)
         if not lane_b or lane_b not in routes:
-            ids = list(routes)
-            lane_b = next((rid for rid in ids if rid != lane_a), lane_a)
+            lane_b = arena_fallback_lane(routes, skip=lane_a) or lane_a
         if not lane_a:
             raise ValueError("no Studio routes available for Arena")
         self.json(arena.compare_payload(self.app.store, lane_a, lane_b, demo_id))

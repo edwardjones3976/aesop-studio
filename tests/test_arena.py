@@ -291,6 +291,24 @@ class TestArenaHttp(unittest.TestCase):
                                headers={"Cookie": cookie})
         self.assertEqual(st, 400)
 
+        original = self.srv.app.store.one("SELECT v FROM kv WHERE k='routes'")["v"]
+        routes = providers.cached(self.srv.app.store)
+        for rid in ("openai-api", "perplexity-orchestrator"):
+            routes[rid] = dict(routes[rid], state="READY_METERED_DISABLED", hidden=True)
+        self.srv.app.store.x(
+            "INSERT INTO kv(k,v) VALUES('routes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (json.dumps(routes),))
+        try:
+            st, _, body = self.req("GET", "/api/arena/compare?demo=alpine", headers={"Cookie": cookie})
+            self.assertEqual(st, 200)
+            cmp_hidden = json.loads(body)
+            self.assertNotIn(cmp_hidden["lanes"]["a"]["route_id"], ("openai-api", "perplexity-orchestrator"))
+            self.assertNotIn(cmp_hidden["lanes"]["b"]["route_id"], ("openai-api", "perplexity-orchestrator"))
+        finally:
+            self.srv.app.store.x(
+                "INSERT INTO kv(k,v) VALUES('routes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (original,))
+
     def test_arena_run_simulated_and_refuse_metered(self):
         cookie, csrf = self.login()
         app = self.srv.app
