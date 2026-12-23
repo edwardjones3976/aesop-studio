@@ -399,7 +399,7 @@ function paletteItems() {
   it.push({ g: "Studio", ico: "providers", label: "Open Providers", run: () => openGlobal("providers") });
   it.push({ g: "Studio", ico: "evidence", label: "Open Evidence", run: () => openGlobal("evidence") });
   it.push({ g: "View", ico: "panel", label: "Toggle inspector", run: () => toggleInspector($("inspectorBtn")) });
-  for (const t of ["preview", "files", "changes", "terminal", "logs"]) it.push({ g: "View", ico: "panel", label: `Inspector: ${t[0].toUpperCase() + t.slice(1)}`, run: () => openInspector(t, $("inspectorBtn")) });
+  for (const t of ["preview", "files", "changes", "terminal", "plan", "browser"]) it.push({ g: "View", ico: "panel", label: `Inspector: ${t[0].toUpperCase() + t.slice(1)}`, run: () => openInspector(t, $("inspectorBtn")) });
   if (S.project) it.push({ g: "Action", ico: "users", label: "Roundtable history", run: async () => { await setTab("artifacts"); const el = $("rtHistory"); if (el) el.scrollIntoView({ block: "start" }); } });
   it.push({ g: "Help", ico: "help", label: "Keyboard shortcuts", key: "?", run: showShortcuts });
   return it;
@@ -437,7 +437,7 @@ function setupPalette() {
   d.addEventListener("close", () => { const o = PAL.opener; if (o && o.isConnected && o.focus && document.activeElement === document.body) o.focus(); });
 }
 
-// ---------- roundtable (design-ready, NON-EXECUTING: Start is always disabled) ----------
+// ---------- roundtable (Start is implemented; it stays gated on the Live switch, roster, ack, and preflight) ----------
 const RT_OUTCOMES = ["architecture review", "adversarial challenge", "code design", "research synthesis", "creative ideation", "incident diagnosis"];
 const RT_TIME = { general: [[5, 10, 15, 20, 30], 15], war_room: [[4, 6, 8, 10], 8] };
 const RT_WINDOWS = [15, 30, 45];
@@ -1737,7 +1737,7 @@ let inspGen = 0;
 async function renderInspector() {
   const body = $("inspBody"); const gen = ++inspGen; delete W.hooks.insp;
   if (!inspectorVisible()) return;
-  if (!S.project) { body.replaceChildren(empty("panel", "No project open", "Open a project to see its saved items, files, task changes, terminal output and task log here.")); return; }
+  if (!S.project) { body.replaceChildren(empty("panel", "No project open", "Open a project to see its saved items, files, task changes, terminal output, plan and browser here.")); return; }
   const pid = S.project.id;
   try {
     if (S.itab === "browser") return inspBrowser(body, pid, gen);
@@ -2627,7 +2627,7 @@ async function renderChat() {
   };
   let sending = false, working = false, stopping = false;
   const messageProvider = () => ($("chatProv") && $("chatProv").value) || provPick || S.project.provider_default;
-  const send = async (confirm) => {
+  const send = async () => {
     if (sending) return;
     const raw = ta.value; const provider = messageProvider();
     if (!provider) { banner("Choose a provider for this message.", "bad"); return; }
@@ -2644,7 +2644,7 @@ async function renderChat() {
     sending = true; paintSend();
     try {
       await api("POST", `/api/projects/${pid}/conversations/${cid}/messages`,
-        { text, attachment_ids: [...chosen(), ...fids, ...pics], provider, confirm_switch: !!confirm });
+        { text, attachment_ids: [...chosen(), ...fids, ...pics], provider });
       if (ta.value === raw) { ta.value = ""; grow(); ssSet(draftKey, ""); } // keep anything typed while the request was pending
       for (const x of photos.filter((y) => y.parts.some((id) => pics.includes(id)))) photos.splice(photos.indexOf(x), 1);
       for (const x of files.filter((y) => fids.includes(y.id) || y.state === "unreadable" || y.state === "error")) files.splice(files.indexOf(x), 1);
@@ -2654,15 +2654,10 @@ async function renderChat() {
       banner("Saved locally and submitted to provider.", "ok");
       if (gen === S.viewGen) { S.msgSig = ""; drawMsgs(); }
     } catch (e) {
-      if (e.status === 409 && !confirm) {
-        const go = await dialog("Use a different provider for this message?", [
-          { name: "why", label: "Reason", type: "textarea", value: e.message, readonly: true, tall: true },
-        ], "Send with this provider");
-        if (go) return send(true);
-      } else banner(e.message, "bad");
+      banner(e.message, "bad");
     } finally { sending = false; paintSend(); }
   };
-  const sendBtn = btn("Send", () => (sending ? null : working ? stopWork() : send(false)), "primary", "send");
+  const sendBtn = btn("Send", () => (sending ? null : working ? stopWork() : send()), "primary", "send");
   // While a provider is working the primary button becomes Stop; it cancels the local process tree / metered stream.
   function paintSend() {
     const stop = (working || stopping) && !sending;
@@ -2690,7 +2685,7 @@ async function renderChat() {
       { text: ta.value, attachment_ids: [...chosen(), ...readyFiles(), ...readyPhotos()], provider });
     await dialog(`Context that will be sent to ${routeName(r.provider)} (${r.chars} chars)`, [{ name: "ctx", label: "Exact payload", type: "textarea", value: r.context, tall: true, readonly: true }], "Close");
   });
-  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); } });
+  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
   const grow = autosize(ta);
   // Files already in the project: a compact searchable picker instead of one chip per file.
   const projPick = h("details", { class: "projpick" });
@@ -3388,7 +3383,7 @@ function arenaLaneKept(id) {
   return !!(r && routeOffered(id, r));
 }
 function arenaRouteOptions(selected) {
-  return Object.entries(S.routes).filter(([id, r]) => routeOffered(id, r) || (id === selected && arenaLaneKept(id))).map(([id, r]) => {
+  return Object.entries(S.routes).filter(([id, r]) => routeOffered(id, r)).map(([id, r]) => {
     const pickable = ARENA_PICKABLE.includes(r.state);
     return h("option", { value: id, selected: id === selected, disabled: !pickable && id !== selected },
       `${routeName(id)} · ${access(r.state)}`);
@@ -4159,7 +4154,7 @@ async function renderProviders() {
         r.model_in_use || r.models_exhausted?.length ? h("p", { class: "muted" },
           `Using ${r.model_in_use || "no verified model"}; exhausted: ${(r.models_exhausted || []).map((m) =>
             m.model + (m.reset_text ? ` (${m.reset_text})` : "")).join(", ") || "none"}`) : null,
-        r.state === "READY_METERED_DISABLED" ? h("div", { class: "note" }, icon("info"), h("span", {}, "Not selectable until a monthly operating limit is set.")) : null,
+        r.state === "READY_METERED_DISABLED" ? h("div", { class: "note" }, icon("info"), h("span", {}, "Not selectable. A monthly operating limit or mission permit does not enable this card.")) : null,
         verifyBlock(id, r),
         metered ? h("div", { class: "row" }, btn("Spend controls", goSpend, "sm", "dollar")) : null);
     })) : empty("providers", "No routes detected", "Re-verify to check each official CLI's status."));

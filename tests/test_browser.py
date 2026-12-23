@@ -47,6 +47,12 @@ class TestDrive(unittest.TestCase):
             self.d.start(self.p, "claude", "x")
         with self.assertRaises(ValueError):                       # not a vision route
             self.d.start(self.p, "firecrawl", "find the rules of bid whist")
+        with mock_vision(self.d, []):
+            with self.assertRaises(ValueError) as e:
+                self.d.start(self.p, "claude", "find the rules of bid whist")
+            msg = str(e.exception)
+            self.assertIn("a vision provider", msg)
+            self.assertFalse(msg.endswith("pick "))
         # vision route but file-sharing off for the project
         with mock_vision(self.d, ["claude"]):
             with self.assertRaises(ValueError) as e:

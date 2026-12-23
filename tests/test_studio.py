@@ -71,6 +71,16 @@ class TestWorkflow(Base):
         self.assertEqual(len(svc2.artifacts(self.p["id"])), 1)
         s2.close()
 
+    def test_chat_send_switch_needs_no_confirm_and_still_accepts_the_flag(self):
+        self.svc.update_project(self.p["id"], {"provider_default": "claude"})
+        c = self.svc.new_conversation(self.p["id"])
+        switched = self.svc.send(self.p["id"], c["id"], "hello from a non-default route", [], "simulated")
+        t = wait_state(self.sup, switched["task_id"])
+        self.assertEqual(t["provider"], "simulated")
+        again = self.svc.send(self.p["id"], c["id"], "old clients may still send confirm_switch", [], "simulated",
+                              confirm_switch=True)
+        wait_state(self.sup, again["task_id"])
+
     def test_preview_cannot_read_other_project_conversation(self):
         other_root = self.tmp / "o"
         other_root.mkdir()

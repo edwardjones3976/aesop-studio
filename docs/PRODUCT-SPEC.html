@@ -19,7 +19,7 @@
 <li>Discover and verify the intended provider lane. Show route type, actual access, quota/billing status (including per-model overlay where applicable), tool capabilities, permissions and last verified time. Mark UNKNOWN when untested.</li>
 <li>Attach files and content only with per-project, per-provider authorization. Show the exact context before sending; never switch provider silently.</li>
 <li>Chat, run one bounded agent task, or (when both lanes are free) dual-run in Arena. The actual writer, allowed paths, authorized tools, progress evidence, actual output and cancellation must be visible.</li>
-<li>Inspect files/diffs, preview, logs, research citations and operational expenses. Never show fabricated "running", simulated live messages or invented acceptance.</li>
+<li>Inspect files/diffs, preview, plan, browser, research citations and operational expenses. Never show fabricated "running", simulated live messages or invented acceptance.</li>
 <li>Save result and source links. Restart and resume with the project in the same supported state; unresolved external effects remain explicitly unknown.</li></ol>
 <p><strong>Success:</strong> The user completes a recurring real project workflow with less context re-entry, fewer unnecessary app switches, reliable evidence and recoverable errors—not simply a prettier dashboard.</p>
 
@@ -29,7 +29,7 @@
 <tr><td>Top bar and navigation rail</td><td>Shipped</td><td>Project, provider and active operational state; left rail includes Chat / Build / <strong>Arena</strong> / Memory / Saved (Ctrl+1/2/4…).</td></tr>
 <tr><td>Project explorer</td><td>Shipped</td><td>Authorized project folders, saved conversations and files with stable navigation.</td></tr>
 <tr><td>Conversation canvas</td><td>Shipped</td><td>Readable conversation, per-message route selection, composer, user-approved context and explicit request feedback.</td></tr>
-<tr><td>Inspector tabs</td><td>Shipped</td><td>Preview / Files / Changes / Terminal / Logs / Plan use real data or honest unavailable states.</td></tr>
+<tr><td>Inspector tabs</td><td>Shipped</td><td>Preview / Files / Changes / Terminal / Plan / Browser use real data or honest unavailable states.</td></tr>
 <tr><td><strong>Plan tab</strong></td><td>Shipped core; Desired exclusivity polish</td><td>Live checklist lives in the inspector Plan tab (<code>plan.py</code>). <strong>Desired:</strong> full plan content must not be duplicated throughout other panels—other views may link or show short state only.</td></tr>
 <tr><td>Arena workspace</td><td>Shipped</td><td>Dual-lane compare shell; cost estimates; free-route <strong>Run both</strong>; demos. See <a href="arena-compare.md">arena-compare.md</a>.</td></tr>
 <tr><td>Responsive / keyboard</td><td>Shipped baseline; Desired ongoing QA</td><td>Breakpoints 1600 / 1280 / 1024 / 768; bottom nav ≤767; Ctrl+K, Ctrl+Enter, Escape/focus restore; reduced motion.</td></tr></table>
@@ -55,7 +55,7 @@
 <h2>5. Provider access, privacy and spending</h2>
 <aside class="ship"><strong>Shipped lanes (illustrative; probe/Verify governs readiness):</strong> <code>codex</code>, <code>claude</code>, <code>cursor</code>, <code>antigravity</code>, <code>firecrawl</code> (in-app research chat), local/director adapters, offline <code>simulated</code>. Hidden data routes kept for ledger/history and a stored project default: <code>openai-api</code> (Codex API) and <code>perplexity-orchestrator</code>. Settings and the composer do not offer those hidden routes for new projects. Perplexity Search is the Researcher backend, not a chat picker. <strong>Retired:</strong> Copilot (AS-7); Z.ai and Grok (AS-24, owner 2026-11-19); Perplexity Sonar chat (owner 2026-12-02).</aside>
 <ul><li><strong>Shipped:</strong> Differentiate subscription CLI routes, API billing and offline/local models. Paid consumer login never implies free API entitlement.</li>
-<li><strong>Shipped:</strong> Explicit confirmation when changing a project-default provider; no silent fallback to a different <em>provider</em> or metered API. (Per-model fallback within one multi-model CLI route is intentional and documented—not a silent provider switch.)</li>
+<li><strong>Shipped:</strong> Chat composer picks and the header default-provider selector apply without an extra confirmation dialog; no silent fallback to a different <em>provider</em> or metered API. Derive jobs still require <code>confirm_switch</code> when switching away from the project default. (Per-model fallback within one multi-model CLI route is intentional and documented—not a silent provider switch.)</li>
 <li><strong>Shipped:</strong> Per-project/per-provider file transfer authorization; show proposed context before transfer.</li>
 <li><strong>Shipped hard rules:</strong> Do not inspect credential stores, automate sign-in/passwords, solve CAPTCHAs, make purchases or hide actual charges. Strip billing keys from child environments; keep <code>redact()</code> current.</li>
 <li><strong>Shipped:</strong> Metered OpenAI admitted only through budget gates. Historical $165 mission envelope is not evergreen; cancelled/unknown cost remains exposure until reconciled.</li>
@@ -77,7 +77,7 @@
 <h2>9. Testing and evidence matrix</h2>
 <table><tr><th>Acceptance area</th><th>Required evidence</th></tr>
 <tr><td>Owner workflow</td><td>Start, select project, provider, approved file, chat/task, inspect diff, save, restart, resume on real local browser with persistence and no missing messages.</td></tr>
-<tr><td>Routes / quota</td><td>Live probes or explicitly unavailable; confirmation; per-model fallback and Providers overlay; no simulator confusion.</td></tr>
+<tr><td>Routes / quota</td><td>Live probes or explicitly unavailable; derive <code>confirm_switch</code> when switching; per-model fallback and Providers overlay; no simulator confusion.</td></tr>
 <tr><td>Arena</td><td>Free dual-run eligibility, metered refuse without reserve, Stop cancels both, stale-response guards.</td></tr>
 <tr><td>Task boundaries</td><td>One writer, isolated path, owned process-tree cancellation, interrupted reconciliation, no auto-replay.</td></tr>
 <tr><td>Spend</td><td>Concurrent reservation, usage settlement, cancellation exposure, unauthorized biller denied before call.</td></tr>

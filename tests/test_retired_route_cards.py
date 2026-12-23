@@ -98,7 +98,10 @@ class RetiredRouteCards(unittest.TestCase):
         text = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("const routeOffered = (id, r) => !r.hidden || (S.project && id === S.project.provider_default);", text)
         self.assertIn("USABLE.includes(r.state) && routeOffered(id, r)", text)
-        self.assertIn("routeOffered(id, r)", text[text.index("function arenaRouteOptions"):text.index("function arenaDefaultLanes")])
+        opts = text[text.index("function arenaRouteOptions"):text.index("function arenaDefaultLanes")]
+        self.assertIn("routeOffered(id, r)", opts)
+        self.assertNotIn("arenaLaneKept", opts)
+        self.assertIn("arenaLaneKept", text[text.index("function arenaDefaultLanes"):text.index("function arenaCostText")])
         self.assertIn('p.provider_default === "perplexity-orchestrator"', text)
         self.assertIn("newProjectChoices(S.routes)", text[text.index("async function newProject"):text.index("function newProjectDialog")])
 
@@ -199,6 +202,19 @@ process.stdout.write(JSON.stringify({ dropped, kept }));
         self.assertNotIn('id === "openai-api"', app)
         journey = (ROOT / "tools" / "ui_journey.py").read_text(encoding="utf-8")
         self.assertIn('stored_default == "openai-api"', journey)
+
+    def test_palette_send_dialog_and_provider_note_leftovers(self):
+        app = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        pal = app[app.index("function paletteItems"):app.index("function openPalette")]
+        self.assertNotIn('"logs"', pal)
+        self.assertIn('"preview", "files", "changes", "terminal", "plan", "browser"', pal)
+        self.assertNotIn("Use a different provider for this message?", app)
+        self.assertNotIn("confirm_switch: !!confirm", app)
+        self.assertNotIn("and task log here", app)
+        self.assertNotIn("Not selectable until a monthly operating limit is set.", app)
+        self.assertIn("A monthly operating limit or mission permit does not enable this card.", app)
+        send = (ROOT / "aesop_studio" / "server.py").read_text(encoding="utf-8")
+        self.assertIn('bool(b.get("confirm_switch"))', send)
 
 
 if __name__ == "__main__":

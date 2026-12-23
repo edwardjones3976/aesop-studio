@@ -3,9 +3,11 @@
 - draft_findings: the project's own route reads selected notebook sources and proposes cited findings.
 - summarize_conversation: the project's own route proposes a derived memory summary citing message IDs.
 
-One provider per job (the project's saved route; switching needs the usual explicit confirmation), never a
-fan-out. Private local sources need the project's file-transfer permission for that route. Model output is
-parsed as data: only well-formed items whose citations point at the job's own inputs are kept.
+One provider per job (the project's saved route; switching needs confirm_switch), never a
+fan-out. Chat composer picks and the header default-provider selector do not ask for that
+confirmation. Private local sources need the project's file-transfer permission for that route.
+Model output is parsed as data: only well-formed items whose citations point at the job's own
+inputs are kept.
 """
 from __future__ import annotations
 

@@ -27,7 +27,7 @@ Facts about the current UI (from the design contract, 49 QA screenshots at 7 vie
 - Layout: 60px topbar (logo, breadcrumb Project / Workspace / Activity, Ctrl+K search, provider+route chip, help,
   inspector toggle), 64-68px icon+label rail (Chat, Build, Arena, Memory, Saved; Providers/Evidence at bottom),
   220-248px project explorer with initials avatars and a coral 'New project' button, flexible canvas, 320-400px
-  inspector with tabs Preview/Files/Changes/Terminal. Mobile: bottom nav, one column.
+  inspector with tabs Preview/Files/Changes/Terminal/Plan/Browser. Mobile: bottom nav, one column.
 - Chat: message cards with avatar initials, provider name + access-route chip + status pill, cost line for metered
   calls; composer card with attachment chips, Ctrl+Enter hint, 'Preview context' and a coral Send.
   Ctrl+3 opens the research notebook panel inside Chat (the separate Research rail tab was retired).

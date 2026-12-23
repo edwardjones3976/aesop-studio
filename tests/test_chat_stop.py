@@ -184,11 +184,11 @@ class StopDuringRetry(unittest.TestCase):
 class ChatStopUi(unittest.TestCase):
     def test_send_button_becomes_stop_while_a_provider_works(self):
         js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertRegex(js, r'const sendBtn = btn\("Send", \(\) => \(sending \? null : working \? stopWork\(\) : send\(false\)\)')
+        self.assertRegex(js, r'const sendBtn = btn\("Send", \(\) => \(sending \? null : working \? stopWork\(\) : send\(\)\)')
         self.assertRegex(js, r"function paintSend\(\)[\s\S]*?\(working \|\| stopping\) && !sending[\s\S]*?\"Stop\"")
         self.assertRegex(js, r'api\("POST", `/api/projects/\$\{pid\}/conversations/\$\{cid\}/stop`\)')
         self.assertIn("sendBtn.disabled = stopping || sending;", js)  # disabled through dispatch even while working
-        self.assertRegex(js, r"\(sending \? null : working \? stopWork\(\) : send\(false\)\)")
+        self.assertRegex(js, r"\(sending \? null : working \? stopWork\(\) : send\(\)\)")
         self.assertRegex(js, r"working = pending\.length > 0;[^\n]*paintSend\(\)")
         self.assertRegex(js, r'case "stop"|\bstop:\s*[`"\']')
 

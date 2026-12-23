@@ -20,7 +20,7 @@ Python **stdlib-only** server (`aesop_studio/`), vanilla JS UI (`static/`), loop
 
 **Browser:** `main` ships browser **v1** (Playwright over a separate Chrome profile). **Browser v2** (MV3 extension in your normal Chrome profile, DOM-first agent) lives on branch `codex/browser-v2-antigravity` until repair 4 lands.
 
-- **Chat & Model Lab:** project conversations through every **usable** in-app route (Codex, Claude Code, Cursor and Antigravity after **Verify**, Firecrawl research chat, and the offline test adapter). Each message can pick a provider in the composer; switching away from the project default asks for confirmation. You can preview the exact context before it is sent. Codex API and Perplexity Orchestrator stay hidden data routes for ledger history and a stored project default; they are not offered for new projects.
+- **Chat & Model Lab:** project conversations through every **usable** in-app route (Codex, Claude Code, Cursor and Antigravity after **Verify**, Firecrawl research chat, and the offline test adapter). Each message can pick a provider in the composer; switching away from the project default does not ask for an extra confirmation. You can preview the exact context before it is sent. Codex API and Perplexity Orchestrator stay hidden data routes for ledger history and a stored project default; they are not offered for new projects.
 - **Developer workspace / Agent control:** supervised agent tasks scoped to the project folder. Each task shows live redacted output, the files it changed, and a cancel button that stops the owned process tree. Interrupted tasks are reconciled on restart and never replayed automatically.
 - **Research & Knowledge:** a cited notebook mixing public pages (fetched SSRF-safely) and approved local documents. Exports can include or exclude private sources.
 - **Project memory:** authoritative records, source-linked derived summaries, and explicitly promoted shared knowledge. Corrections supersede old records and keep them for provenance.
@@ -74,7 +74,7 @@ Each request is capped at 2,000 output tokens. Its worst-case cost (input estima
 
 - Each project has one selected root folder. Agent tasks run there and nowhere else. Drive roots, your home folder, and credential folders are refused.
 - Sending attached files to a provider needs a per-project, per-provider transfer permission (Settings). The chat text itself goes to the project's provider.
-- Switching away from a project's default provider requires an explicit confirmation. There is no automatic fallback.
+- Chat composer picks and the header default-provider selector apply without an extra confirmation. Derive jobs (draft findings and conversation summaries) still require `confirm_switch` when the requested route is not the project default. There is no automatic fallback.
 - Only one agent writer runs per project at a time. Archiving a project hides it and never deletes files.
 
 ## Tests
