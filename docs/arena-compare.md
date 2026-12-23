@@ -31,4 +31,4 @@ Dual-lane model comparison shell **inside Aesop Studio** — left rail tab **Are
 
 ## Hard rules
 
-Loopback only; redact; archive don’t delete; metered off until permitted. Arena estimates never invent credentials. Run both never reserves ledger for a refused lane.
+Loopback only; redact; archive don’t delete; Run both stays on free lanes; a monthly limit or mission permit does not unlock a metered route. Arena estimates never invent credentials. Run both never reserves ledger for a refused lane.

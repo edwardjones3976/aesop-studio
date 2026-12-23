@@ -46,6 +46,19 @@ def wait_generated(page, count: int, timeout_s: int) -> float:
     raise TimeoutError(f"{count} generated messages")
 
 
+def attach_project_file(page, name: str) -> None:
+    """Open the live composer project-file picker and check `name` for this message."""
+    pick = page.locator("details.projpick")
+    pick.wait_for()
+    if pick.get_attribute("open") is None:
+        pick.locator("summary").click()
+    row = pick.locator("label.projrow", has_text=name)
+    row.wait_for()
+    box = row.locator("input[type=checkbox]")
+    if not box.is_checked():
+        box.check()
+
+
 def wait_text(page, pattern: str, timeout_s: int) -> float:
     t0 = time.time()
     rx = re.compile(pattern, re.I)
@@ -102,7 +115,7 @@ def main():
         if start.count():
             start.first.click()
             page.wait_for_timeout(800)
-        page.locator(".achip", has_text="journey-brief.md").first.click()
+        attach_project_file(page, "journey-brief.md")
         page.fill("textarea[aria-label=Message]", "What is the CLI called and when is the deadline? One sentence.")
         t0 = time.time()
         page.keyboard.press("Control+Enter")
@@ -131,7 +144,7 @@ def main():
             page.select_option("#dlgForm [name='tp_openai-api']", "yes")
             page.click("#dlgForm button[value=ok]")
             page.wait_for_timeout(800)
-            page.locator(".achip", has_text="journey-brief.md").first.click()
+            attach_project_file(page, "journey-brief.md")
             page.fill("textarea[aria-label=Message]", "Same question. Answer in under 12 words.")
             t0 = time.time()
             page.keyboard.press("Control+Enter")

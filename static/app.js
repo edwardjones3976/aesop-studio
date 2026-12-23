@@ -4501,7 +4501,7 @@ async function renderEvidence(budgetOverride) {
       savedPlanRows.length ? table(["Saved scenario", "Steps", "Strategy", "Expected", "Cap", "Actual", ""], savedPlanRows) : null) : null,
     section("Actual spend & guardrails (this month)", "Live ledger figures for normal operating spend. Metered routes still reserve worst-case cost before dispatch.",
       h("div", { class: "tiles" },
-        tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set: metered routes disabled", "lead"),
+        tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set", "lead"),
         tile("Settled this month", usd(b.runtime_month_settled)),
         tile("Outstanding this month", usd(b.runtime_month_outstanding)),
         tile("Remaining this month", usd(b.runtime_month_remaining))),

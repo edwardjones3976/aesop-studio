@@ -181,7 +181,7 @@ def recommend_routes(store, mode: str) -> list[dict]:
 
 
 def _enhance_ok(route: dict) -> bool:
-    """Metered chat stays off until the owner enables limits/permit elsewhere; enhance never bills."""
+    """Enhance stays on included, local, or simulated chat; a spend limit or mission permit does not add a metered enhance route."""
     return bool(route) and providers.usable(route, "chat") and route.get("state") in (
         "READY_INCLUDED", "READY_LOCAL", "SIMULATED",
     )
@@ -326,7 +326,7 @@ def enhance(store, sup, svc, pid: str, prompt: str, provider: str | None = None)
     if not route:
         raise ValueError(
             "enhance needs an included, local, or simulated chat route; "
-            "metered routes stay off until the owner sets a limit or permit"
+            "enhance never uses a metered route."
         )
     instruction = (
         "Improve the following prompt for clarity, constraints, and expected output. "
