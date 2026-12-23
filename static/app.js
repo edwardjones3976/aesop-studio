@@ -1558,7 +1558,7 @@ function newProjectDialog(usable, disabled) {
         h("label", { class: "np-mode" }, modeUse, h("span", {}, "Use the location itself as the project folder (existing code)"))),
       preview,
       h("div", { class: "field" }, h("label", {}, "Default provider", prov),
-        disabled.length ? h("p", { class: "muted" }, `${disabled.map(routeName).join(", ")} (separately billed API) needs a monthly operating limit in Evidence → Spend controls before it can be chosen.`) : null),
+        disabled.length ? h("p", { class: "muted" }, `${disabled.map(routeName).join(", ")} (separately billed API) stays unavailable for a new project. A monthly operating limit or mission permit does not make it choosable.`) : null),
       h("div", { class: "actions" }, okBtn, h("button", { class: "btn ghost", value: "cancel", formnovalidate: true }, "Cancel")));
     d.onclose = () => {
       if (opener && opener.isConnected && opener.focus) opener.focus();
@@ -4433,7 +4433,7 @@ async function renderEvidence(budgetOverride) {
     h("div", { class: "grid2" },
       h("div", { class: "section" }, h("label", { for: "limitIn" }, "Monthly operating limit (USD)"),
         h("div", { class: "row" }, limitIn, btn("Save", saveLimit, "primary", "check")),
-        h("p", { class: "muted" }, "Caps separately billed API spend for normal use this calendar month. Metered routes stay disabled until a limit is set.")),
+        h("p", { class: "muted" }, "Caps separately billed API spend for normal use this calendar month. Hidden metered API routes stay off until a monthly limit is set or the mission permit is on. Codex signed in with an API key stays disabled either way.")),
       h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "permitLbl" }, h("label", {}, "Legacy mission permit")), h("div", { class: "row" }, h("span", { class: "muted" }, permitOn ? "On" : "Off"), sw)),
         h("p", { class: "muted", id: "permitDesc" }, "Optional development test envelope. Turned off automatically every time Studio restarts.")),
       h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "liveLbl" }, h("label", {}, "Live roundtables")), h("div", { class: "row" }, h("span", { class: "muted" }, liveOn ? "On" : "Off"), liveSw)),

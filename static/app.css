@@ -564,7 +564,7 @@ dialog.rt[open] { display: flex; flex-direction: column; }
 .lmeta { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; font-size: 12px; color: var(--text-2); }
 .lwhy { margin: 0; padding-left: 16px; font-size: 12px; color: var(--text-2); }
 .tag.lc-admin { background: var(--coral-soft); color: var(--coral); } .tag.lc-speaker { background: var(--sky-bg); color: var(--sky); }
-.tag.lc-research, .tag.lc-review { background: var(--raised); color: var(--text-2); }
+.tag.lc-research { background: var(--raised); color: var(--text-2); }
 .rt-row2, .rt-row3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: var(--s3); }
 .rt-caps { border: 1px solid var(--border); border-radius: var(--r-ctl); padding: var(--s2) var(--s3) var(--s3); margin: 0; min-width: 0; }
 .rt-caps legend { padding: 0 6px; font-size: 13px; color: var(--text-2); font-weight: 600; }

@@ -56,7 +56,7 @@ def main():
                               "closed_on_escape": not still_open, "focus_restored": before == after,
                               "focus_before": before, "focus_after": after}
 
-            # Ctrl+1/2/3
+            # Ctrl+1 Chat and Ctrl+2 Build
             ws = {}
             for key, name in (("1", "chat"), ("2", "agent")):  # Ctrl+3 opens the research notebook inside Chat
                 page.locator("body").click(position={"x": 5, "y": 5})
