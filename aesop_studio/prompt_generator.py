@@ -68,13 +68,13 @@ ENHANCE_PREFERRED = (
 
 # Studio routes preferred when target is universal / by mode family.
 _ROUTE_HINTS = {
-    "research": ("perplexity-orchestrator", "claude", "codex", "cursor", "antigravity"),
+    "research": ("claude", "codex", "cursor", "antigravity"),
     "code": ("codex", "claude", "cursor", "antigravity", "simulated"),
     "agent": ("codex", "claude", "cursor", "antigravity", "simulated"),
     "writing": ("claude", "codex", "cursor", "antigravity"),
     "planning": ("claude", "codex", "cursor", "antigravity"),
-    "image": ("openai-api", "claude", "codex"),
-    "video": ("openai-api", "claude", "codex"),
+    "image": ("claude", "codex"),
+    "video": ("claude", "codex"),
     "automation": ("codex", "claude", "cursor", "antigravity"),
     "general": ("claude", "codex", "cursor", "antigravity", "simulated"),
     "auto": ("claude", "codex", "cursor", "antigravity", "simulated"),
@@ -154,7 +154,7 @@ def recommend_routes(store, mode: str) -> list[dict]:
     out = []
     for rid in prefer:
         r = routes.get(rid)
-        if not r:
+        if not r or r.get("hidden"):
             continue
         if not providers.usable(r, "chat"):
             continue
@@ -168,7 +168,7 @@ def recommend_routes(store, mode: str) -> list[dict]:
             break
     if not out:
         for rid, r in routes.items():
-            if providers.usable(r, "chat"):
+            if not r.get("hidden") and providers.usable(r, "chat"):
                 out.append({
                     "id": rid,
                     "display_name": providers.display_name(rid),
@@ -189,13 +189,13 @@ def _enhance_ok(route: dict) -> bool:
 
 def _pick_enhance_route(routes: dict, preferred: str | None = None) -> str | None:
     """Prefer an explicit/project route, then ENHANCE_PREFERRED, then any other eligible cached route."""
-    if preferred and preferred in routes and _enhance_ok(routes[preferred]):
+    if preferred and preferred in routes and not routes[preferred].get("hidden") and _enhance_ok(routes[preferred]):
         return preferred
     for rid in ENHANCE_PREFERRED:
-        if rid in routes and _enhance_ok(routes[rid]):
+        if rid in routes and not routes[rid].get("hidden") and _enhance_ok(routes[rid]):
             return rid
     for rid, route in routes.items():
-        if rid not in ENHANCE_PREFERRED and _enhance_ok(route):
+        if rid not in ENHANCE_PREFERRED and not route.get("hidden") and _enhance_ok(route):
             return rid
     return None
 

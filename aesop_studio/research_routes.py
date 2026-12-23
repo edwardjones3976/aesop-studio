@@ -11,6 +11,7 @@ logged. Only the user's question leaves the machine.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 
@@ -32,7 +33,6 @@ def key(route_id: str) -> str:
 
 
 def _fp(v: str) -> str:
-    import hashlib
     return hashlib.sha256(v.encode("utf-8")).hexdigest()[:16]
 
 

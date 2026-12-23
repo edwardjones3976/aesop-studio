@@ -44,7 +44,6 @@ def _claude_cmd() -> list[str] | None:
 
 def _cursor_cmd() -> list[str] | None:
     """cursor-agent's own launcher is a .ps1; call its bundled node + index.js directly (no shell)."""
-    import re
     base = Path(os.environ.get("LOCALAPPDATA", "")) / "cursor-agent" / "versions"
     try:
         dirs = [d for d in base.iterdir() if d.is_dir() and re.match(r"^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$", d.name)]
@@ -295,7 +294,6 @@ DIRECTOR_PROFILE_PATH = Path(__file__).with_name("director_profile.json")
 
 def director_profile() -> dict:
     profile = json.loads(DIRECTOR_PROFILE_PATH.read_text(encoding="utf-8"))
-    import hashlib
     if hashlib.sha256(profile["system"].encode()).hexdigest() != profile["role_sha256"]:
         raise RuntimeError("Director role profile digest mismatch")
     return profile
@@ -782,7 +780,7 @@ def cached(store: Store) -> dict[str, dict]:
 
 def overlay_spend(store: Store, routes: dict[str, dict]) -> dict[str, dict]:
     routes = {rid: dict(route) for rid, route in routes.items()}
-    for rid in ("openai-api", "perplexity-orchestrator"):
+    for rid in HIDDEN_ROUTES:
         api = routes.get(rid)
         if api and api["state"] == "READY_METERED_DISABLED":
             from . import ledger
