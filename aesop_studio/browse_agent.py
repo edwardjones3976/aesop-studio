@@ -33,7 +33,8 @@ class Drive:
 
     def vision_routes(self) -> list[str]:
         routes = providers.cached(self.store)
-        return [r for r in VISION_ROUTES if r in routes and providers.usable(routes[r], "chat")]
+        return [r for r in VISION_ROUTES if r in routes and not routes[r].get("hidden")
+                and providers.usable(routes[r], "chat")]
 
     def status(self) -> dict:
         r = self.run

@@ -94,8 +94,11 @@ def discover(store: Store) -> dict:
     lanes, claimed_routes = [], set()
     for lid, name, cls, launchers, extra, route_ids, billing in CATALOG:
         path = _find(launchers, extra)
-        own = [r for r in route_ids if r in routes]
-        claimed_routes.update(own)
+        claimed = [r for r in route_ids if r in routes]
+        claimed_routes.update(claimed)
+        # Hidden retired routes stay claimed so they do not reappear as extras, but they never
+        # make a documented lane verified or ready (Codex API / Orchestrator, 2026-12-02).
+        own = [r for r in claimed if not routes[r].get("hidden")]
         verified = [r for r in own if routes[r]["state"] in providers.READY_STATES]
         status = [] if verified else [_route_status(r, routes[r]) for r in own]
         installed = bool(path or lid in secrets or any(st["installed"] for st in status))
@@ -115,8 +118,6 @@ def discover(store: Store) -> dict:
             reasons.append("No official launcher found on this PC.")
         if cls == "research":
             reasons.append("Research-only lane: may supply labelled source cards later; never counts as a speaker.")
-        if cls == "review":
-            reasons.append("Review-only lane: displayed but does not count as a conversational speaker.")
         metered_only = verified and all(routes[r]["billing_basis"] == "metered" for r in verified)
         if metered_only and not funded:
             reasons.append("Only a metered route is ready and no spend envelope is active.")
@@ -139,7 +140,7 @@ def discover(store: Store) -> dict:
     # anything registered in Studio or the secret store that the catalog doesn't know about
     known = {lid for lid, *_ in CATALOG}
     for rid, r in routes.items():
-        if rid in claimed_routes:
+        if rid in claimed_routes or r.get("hidden"):
             continue
         ready = r["state"] in providers.READY_STATES
         lanes.append({"id": f"route:{rid}", "name": r.get("display_name") or rid, "lane_class": "speaker",
@@ -246,7 +247,7 @@ def _route_type(cls, verified, routes, status=None) -> str:
             else:
                 need = _NEEDS.get(st["next_step"], "not ready")
             return f"{kind} · {need}"
-        return {"research": "research tool", "review": "review tool"}.get(cls, "official CLI (not integrated)")
+        return {"research": "research tool"}.get(cls, "official CLI (not integrated)")
     kinds = sorted({"local model" if routes[r]["billing_basis"] == "local"
                     else "separately billed API" if routes[r]["billing_basis"] == "metered"
                     else "official CLI · plan quota"

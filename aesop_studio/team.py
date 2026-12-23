@@ -24,7 +24,7 @@ from .tasks import TERMINAL
 DIFF_CHARS = 40_000
 MAX_ROUNDS = 3
 REVIEW_TIMEOUT = 300
-NOT_REVIEWERS = {"firecrawl", "perplexity"}
+NOT_REVIEWERS = {"firecrawl"}
 
 
 def _key(tid: str) -> str:
@@ -41,9 +41,10 @@ def _put(store, tid: str, rec: dict) -> None:
 
 
 def reviewers(store, builder: str | None) -> list[str]:
-    """Chat-capable routes other than the builder; plan-included ones first, metered (Codex API) last."""
+    """Chat-capable routes other than the builder; plan-included ones first, remaining metered routes last."""
     routes = providers.cached(store)
-    ok = [rid for rid, r in routes.items() if providers.usable(r, "chat") and rid not in NOT_REVIEWERS and rid != builder]
+    ok = [rid for rid, r in routes.items()
+          if not r.get("hidden") and providers.usable(r, "chat") and rid not in NOT_REVIEWERS and rid != builder]
     return sorted(ok, key=lambda rid: routes[rid].get("billing_basis") == "metered")
 
 

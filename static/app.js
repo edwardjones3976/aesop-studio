@@ -42,7 +42,8 @@ const tone = (s) => {
 const statePill = (s) => h("span", { class: "pill " + tone(s) }, s);
 const DONE = ["COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"];
 const USABLE = ["READY_INCLUDED", "READY_LOCAL", "SIMULATED", "READY_METERED"];
-const usableRoutes = () => Object.entries(S.routes).filter(([, r]) => USABLE.includes(r.state));
+const routeOffered = (id, r) => !r.hidden || (S.project && id === S.project.provider_default);
+const usableRoutes = () => Object.entries(S.routes).filter(([id, r]) => USABLE.includes(r.state) && routeOffered(id, r));
 const isMetered = (r) => !!r && /METERED/.test(r.state || "");
 // The access route is always shown next to the provider so billing is never ambiguous.
 const access = (state) => state === "READY_INCLUDED" ? "official CLI · plan quota"
@@ -1490,7 +1491,7 @@ function renderWelcome() {
 async function newProject(tab) {
   closeOverlay(false);
   const usable = usableRoutes();
-  const disabled = Object.entries(S.routes).filter(([, r]) => r.state === "READY_METERED_DISABLED").map(([id]) => id);
+  const disabled = Object.entries(S.routes).filter(([id, r]) => r.state === "READY_METERED_DISABLED" && routeOffered(id, r)).map(([id]) => id);
   const v = await newProjectDialog(usable, disabled);
   if (!v) return;
   await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base" + "." + S.profile, v.base); } catch { /* */ } await loadProjects(); openProject(p.id, typeof tab === "string" ? tab : undefined); });
@@ -1571,28 +1572,30 @@ async function projectSettings() {
   const pol = p.transfer_policy || {};
   const pending = dialog("Project settings", [
     { name: "name", label: "Name", value: p.name },
-    { name: "model", label: "Model", value: p.model || "", help: "Perplexity Orchestrator requires a model from its catalog. For CLI routes, leave blank to use their default." },
+    { name: "model", label: "Model", value: p.model || "", help: p.provider_default === "perplexity-orchestrator" ? "Perplexity Orchestrator requires a model from its catalog. For CLI routes, leave blank to use their default." : "Leave blank to use the provider's default model." },
     { name: "retention_days", label: "Conversation retention (days)", type: "number", value: String(p.retention_days) },
-    ...Object.keys(S.routes).filter((k) => USABLE.includes(S.routes[k].state)).map((k) => ({ name: "tp_" + k, label: `Allow sending attached project files to ${routeName(k)}?`, type: "select", value: pol[k] ? "yes" : "no", options: [{ value: "no", label: "No" }, { value: "yes", label: "Yes" }] })),
+    ...Object.keys(S.routes).filter((k) => USABLE.includes(S.routes[k].state) && routeOffered(k, S.routes[k])).map((k) => ({ name: "tp_" + k, label: `Allow sending attached project files to ${routeName(k)}?`, type: "select", value: pol[k] ? "yes" : "no", options: [{ value: "no", label: "No" }, { value: "yes", label: "Yes" }] })),
   ]);
   const form = $("dlgForm");
   const model = form.elements.namedItem("model");
-  const catalog = h("datalist", { id: "orchestratorModels" });
-  model.setAttribute("list", catalog.id);
-  const status = h("p", { class: "muted", role: "status" });
-  const refresh = h("button", { type: "button", class: "btn ghost" }, "Refresh Perplexity models");
-  model.closest(".field").append(catalog, refresh, status);
-  const loadModels = async (force = false) => {
-    refresh.disabled = true; status.textContent = "Loading Perplexity models…";
-    try {
-      const data = await api("GET", `/api/perplexity-orchestrator/models${force ? "?refresh=1" : ""}`);
-      catalog.replaceChildren(...data.models.map((m) => h("option", { value: m.id }, m.id)));
-      status.textContent = `${data.models.length} priced models available. Choose a catalog entry for Orchestrator.`;
-    } catch (e) { status.textContent = e.message; }
-    finally { refresh.disabled = false; }
-  };
-  refresh.onclick = () => loadModels(true);
-  if (S.routes["perplexity-orchestrator"]?.auth_status === "api_key_present") loadModels();
+  if (p.provider_default === "perplexity-orchestrator") {
+    const catalog = h("datalist", { id: "orchestratorModels" });
+    model.setAttribute("list", catalog.id);
+    const status = h("p", { class: "muted", role: "status" });
+    const refresh = h("button", { type: "button", class: "btn ghost" }, "Refresh Perplexity models");
+    model.closest(".field").append(catalog, refresh, status);
+    const loadModels = async (force = false) => {
+      refresh.disabled = true; status.textContent = "Loading Perplexity models…";
+      try {
+        const data = await api("GET", `/api/perplexity-orchestrator/models${force ? "?refresh=1" : ""}`);
+        catalog.replaceChildren(...data.models.map((m) => h("option", { value: m.id }, m.id)));
+        status.textContent = `${data.models.length} priced models available. Choose a catalog entry for Orchestrator.`;
+      } catch (e) { status.textContent = e.message; }
+      finally { refresh.disabled = false; }
+    };
+    refresh.onclick = () => loadModels(true);
+    if (S.routes["perplexity-orchestrator"]?.auth_status === "api_key_present") loadModels();
+  }
   const v = await pending;
   if (!v) return;
   const tp = {}; for (const [k, val] of Object.entries(v)) if (k.startsWith("tp_")) tp[k.slice(3)] = val === "yes";
@@ -1652,7 +1655,7 @@ function renderHeader() {
   const sel = $("providerSel");
   sel.replaceChildren(h("option", { value: "" }, "— choose —"), ...Object.entries(S.routes).map(([id, r]) => {
     // Only routes that can actually take a request right now are listed (owner request); others live on Providers.
-    if (!USABLE.includes(r.state) || !(r.supported_modes || []).includes("chat")) return null;
+    if (!USABLE.includes(r.state) || !(r.supported_modes || []).includes("chat") || !routeOffered(id, r)) return null;
     return h("option", { value: id, selected: id === p.provider_default }, `${routeName(id)} · ${access(r.state)}`);
   }).filter(Boolean));
   refreshRouteLabels();
@@ -3378,14 +3381,14 @@ function arenaRefuseHint() {
     + bad.map((id) => routeName(id) || id).join(", ") + " is not eligible.";
 }
 function arenaRouteOptions(selected) {
-  return Object.entries(S.routes).map(([id, r]) => {
+  return Object.entries(S.routes).filter(([id, r]) => routeOffered(id, r) || id === selected).map(([id, r]) => {
     const pickable = ARENA_PICKABLE.includes(r.state);
     return h("option", { value: id, selected: id === selected, disabled: !pickable && id !== selected },
       `${routeName(id)} · ${access(r.state)}`);
   });
 }
 function arenaDefaultLanes() {
-  const ids = Object.keys(S.routes);
+  const ids = Object.keys(S.routes).filter((id) => routeOffered(id, S.routes[id]));
   const usable = ids.filter((id) => ARENA_PICKABLE.includes(S.routes[id].state));
   const free = usable.filter((id) => arenaLaneEligible(id));
   const pick = free.length ? free : (usable.length ? usable : ids);
