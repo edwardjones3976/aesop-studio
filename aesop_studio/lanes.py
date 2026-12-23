@@ -4,7 +4,7 @@ Lanes are discovered live, not taken from a fixed list:
   1. every route in Studio's own capability registry (providers.cached),
   2. every documented lane whose official launcher is found on this machine (PATH or known install dirs),
   3. every provider credential registered in the owner's DPAPI provider store (file *names* only).
-The nine documented lanes are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
+The seven documented lanes in DOCUMENTED_EXAMPLE are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
 and anything discovered beyond them is listed too.
 """
 from __future__ import annotations
@@ -48,7 +48,9 @@ CATALOG = [
 _EXTS = ("", ".exe", ".cmd", ".bat", ".ps1")
 
 # Live multi-provider sessions were approved by the owner (2026-10-23) but stay behind an explicit owner switch,
-# off by default, changed only through the authenticated UI/API. The broker never changes it.
+# off by default. The authenticated UI/API can change it; opening Roundtable / War Room turns it on.
+# Broker.reconcile forces it off at startup; Broker._auto_off turns it off 30 s after a session ends;
+# followup._start_round turns it on when the owner completes a follow-up round.
 AUTH_KEY = "roundtable_live_authorized"
 LIVE_GATE = {"code": "LIVE_ROUNDTABLES_OFF",
              "reason": "Live sessions are off. Use the Live switch at the top of this window (it turns on by itself "

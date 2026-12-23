@@ -20,7 +20,7 @@ Python **stdlib-only** server (`aesop_studio/`), vanilla JS UI (`static/`), loop
 
 **Browser:** `main` ships browser **v1** (Playwright over a separate Chrome profile). **Browser v2** (MV3 extension in your normal Chrome profile, DOM-first agent) lives on branch `codex/browser-v2-antigravity` until repair 4 lands.
 
-- **Chat & Model Lab:** project conversations through every **usable** in-app route (Codex, Claude Code, Cursor and Antigravity after **Verify**, optional Codex API, and the offline test adapter). Each message can pick a provider in the composer; switching away from the project default asks for confirmation. You can preview the exact context before it is sent.
+- **Chat & Model Lab:** project conversations through every **usable** in-app route (Codex, Claude Code, Cursor and Antigravity after **Verify**, Firecrawl research chat, and the offline test adapter). Each message can pick a provider in the composer; switching away from the project default asks for confirmation. You can preview the exact context before it is sent. Codex API and Perplexity Orchestrator stay hidden data routes for ledger history and a stored project default; they are not offered for new projects.
 - **Developer workspace / Agent control:** supervised agent tasks scoped to the project folder. Each task shows live redacted output, the files it changed, and a cancel button that stops the owned process tree. Interrupted tasks are reconciled on restart and never replayed automatically.
 - **Research & Knowledge:** a cited notebook mixing public pages (fetched SSRF-safely) and approved local documents. Exports can include or exclude private sources.
 - **Project memory:** authoritative records, source-linked derived summaries, and explicitly promoted shared knowledge. Corrections supersede old records and keep them for provenance.
@@ -52,20 +52,21 @@ Antigravity **Verify** and **chat send** share the same model catalog and prefer
 |---|---|---|
 | `codex` (Codex) | `codex login status` → "Logged in using ChatGPT" | ChatGPT plan quota, $0 incremental |
 | `claude` (Claude Code) | `claude auth status` → `authMethod: claude.ai` | Claude plan quota, $0 incremental |
-| `openai-api` (Codex API) | `OPENAI_API_KEY` present (value never read into logs/UI) | Metered per token, streamed. Off until you set a monthly limit or turn on the mission permit |
+| `openai-api` (Codex API) | `OPENAI_API_KEY` present (value never read into logs/UI) | Hidden data route. Metered per token, streamed. Off until you set a monthly limit or turn on the mission permit. Dispatch still works for a stored project default |
 | `cursor` (Cursor) / `antigravity` (Antigravity) | Providers → **Verify** (one tiny live call) | Their own plan quota; read-only ask/plan mode, chat only |
-| perplexity / firecrawl | research adapters | Research handoff / cited answers as documented |
+| `firecrawl` | `FIRECRAWL_API_KEY` present (value never read into logs/UI) | In-app research chat: web search or URL reads, cited answers |
+| Perplexity Search | `PERPLEXITY_API_KEY` present | Researcher Search backend, not a chat picker route. Perplexity Orchestrator stays a hidden compatibility path |
 
 Studio never reads credential files. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are removed from child-process environments so the CLIs use subscription sign-in. To sign in: `codex login`, `claude auth login`. After that, choose **Providers → Re-verify** in the app.
 
-## Paid OpenAI API route (optional)
+## Paid OpenAI API route (hidden compatibility)
 
-This is the only route that costs money. It calls the OpenAI Responses API directly, streams the answer into the chat, and records the exact cost of each request.
+Codex API (`openai-api`) is retired from new Settings, composer, and Arena offers. The route remains as hidden data so ledger rows, snapshots, and a project whose saved default is still `openai-api` can keep working. It calls the OpenAI Responses API directly, streams the answer into the chat, and records the exact cost of each request.
 
 1. Create a key at platform.openai.com. **Do not paste it into chat.** Store it yourself:
    `setx OPENAI_API_KEY "sk-..."` in a new terminal, then `.\stop.ps1; .\start.ps1`.
 2. In **Evidence → Spend controls**, set a **monthly operating limit**. Or turn on the **mission development permit** to bill the one-time $165 development envelope; it switches off at every restart.
-3. In project **Settings**, choose `openai-api` as the provider and, optionally, a model: `gpt-6-luna` (default, $0.10/$0.50 per 1M tokens), `gpt-6.1-sol` ($2/$10) or `gpt-6-astra` ($10/$50). Prices were verified 2026-10-23 from developers.openai.com/api/docs/pricing.
+3. New projects cannot pick `openai-api` in Settings. A project that already has that saved default can still send on it and, optionally, keep a model: `gpt-6-luna` (default, $0.10/$0.50 per 1M tokens), `gpt-6.1-sol` ($2/$10) or `gpt-6-astra` ($10/$50). Prices were verified 2026-10-23 from developers.openai.com/api/docs/pricing.
 
 Each request is capped at 2,000 output tokens. Its worst-case cost (input estimate + full output allowance + 10%) is reserved **before** sending, and the request is refused if that would exceed the limit. The actual cost from the API's usage report then replaces the reservation. A request that is cancelled or cut off keeps its reservation as unresolved exposure, because generated tokens may still be billed. Requests use `store: false`. The key is removed from every CLI child process.
 

@@ -1,8 +1,9 @@
 """Real end-to-end UI journey against the owner's running Studio (live providers, not simulated).
 
 project -> approved provider (codex, official CLI) -> attached synthetic file -> response -> saved
-artifact; then the metered OpenAI route under the mission permit (streamed, costed); then a server
-restart and resume check. Screenshots go to docs/qa/journey/. Uses only synthetic content.
+artifact; then the hidden Codex API route only when that is already the open project's default
+(metered, under the mission permit); then a server restart and resume check. Screenshots go to
+docs/qa/journey/. Uses only synthetic content.
 """
 from __future__ import annotations
 
@@ -114,37 +115,41 @@ def main():
         page.wait_for_timeout(800)
         step("artifact_saved")
 
-        # 5. Paid OpenAI route under the mission permit (enabled from the UI, disabled after)
-        page.evaluate("() => document.querySelector('[data-global=evidence]').click()")
-        page.wait_for_timeout(1200)
-        page.click("button[role=switch]")
-        page.wait_for_timeout(1200)
-        step("permit_on", aria=page.get_attribute("button[role=switch]", "aria-checked"))
-        page.evaluate("() => document.querySelector('[data-tab=chat]').click()")
-        page.wait_for_timeout(800)
-        page.select_option("#providerSel", "openai-api")
-        page.wait_for_timeout(1000)
-        page.click("#settingsBtn")
-        page.select_option("#dlgForm [name='tp_openai-api']", "yes")
-        page.click("#dlgForm button[value=ok]")
-        page.wait_for_timeout(800)
-        page.locator(".achip", has_text="journey-brief.md").first.click()
-        page.fill("textarea[aria-label=Message]", "Same question. Answer in under 12 words.")
-        t0 = time.time()
-        page.keyboard.press("Control+Enter")
-        page.wait_for_timeout(1500)
-        page.screenshot(path=str(OUT / "3-api-streaming.png"))
-        wait_generated(page, 2, 120)
-        page.wait_for_timeout(1500)
-        step("api_answer_with_cost", end_to_end_s=round(time.time() - t0, 2))
-        page.screenshot(path=str(OUT / "4-api-answer-cost.png"))
-        page.evaluate("() => document.querySelector('[data-global=evidence]').click()")
-        page.wait_for_timeout(1200)
-        if page.get_attribute("button[role=switch]", "aria-checked") == "true":
+        # 5. Hidden Codex API only when it is already the open project's saved default.
+        stored_default = page.evaluate("() => (S.project && S.project.provider_default) || ''")
+        if stored_default == "openai-api":
+            page.evaluate("() => document.querySelector('[data-global=evidence]').click()")
+            page.wait_for_timeout(1200)
             page.click("button[role=switch]")
+            page.wait_for_timeout(1200)
+            step("permit_on", aria=page.get_attribute("button[role=switch]", "aria-checked"))
+            page.evaluate("() => document.querySelector('[data-tab=chat]').click()")
+            page.wait_for_timeout(800)
+            page.select_option("#providerSel", "openai-api")
             page.wait_for_timeout(1000)
-        page.screenshot(path=str(OUT / "5-evidence-after.png"), full_page=True)
-        step("permit_off", aria=page.get_attribute("button[role=switch]", "aria-checked"))
+            page.click("#settingsBtn")
+            page.select_option("#dlgForm [name='tp_openai-api']", "yes")
+            page.click("#dlgForm button[value=ok]")
+            page.wait_for_timeout(800)
+            page.locator(".achip", has_text="journey-brief.md").first.click()
+            page.fill("textarea[aria-label=Message]", "Same question. Answer in under 12 words.")
+            t0 = time.time()
+            page.keyboard.press("Control+Enter")
+            page.wait_for_timeout(1500)
+            page.screenshot(path=str(OUT / "3-api-streaming.png"))
+            wait_generated(page, 2, 120)
+            page.wait_for_timeout(1500)
+            step("api_answer_with_cost", end_to_end_s=round(time.time() - t0, 2))
+            page.screenshot(path=str(OUT / "4-api-answer-cost.png"))
+            page.evaluate("() => document.querySelector('[data-global=evidence]').click()")
+            page.wait_for_timeout(1200)
+            if page.get_attribute("button[role=switch]", "aria-checked") == "true":
+                page.click("button[role=switch]")
+                page.wait_for_timeout(1000)
+            page.screenshot(path=str(OUT / "5-evidence-after.png"), full_page=True)
+            step("permit_off", aria=page.get_attribute("button[role=switch]", "aria-checked"))
+        else:
+            step("hidden_openai_api_skipped", provider_default=stored_default)
         b.close()
 
     # 6. Restart and resume

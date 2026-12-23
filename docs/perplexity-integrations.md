@@ -1,8 +1,11 @@
 # Perplexity integrations
 
 The `perplexity-orchestrator` route sends text chat to Perplexity's Orchestrator
-API using Python's standard library. It is distinct from Studio's existing
-Perplexity Sonar research-chat route. No SDK or database migration is required.
+API using Python's standard library. It is a hidden compatibility path kept for
+ledger rows, snapshots, and a stored project default. Settings and the composer
+do not offer it for new projects. The Sonar research-chat route was removed from
+the program (owner, 2026-12-02). Researcher Search and Firecrawl in-app research
+chat remain. No SDK or database migration is required.
 
 ## Orchestrator
 
@@ -19,9 +22,10 @@ envelopes used by the OpenAI API route apply.
 
 Initial load, **Re-verify**, and individual route verification responses apply the same live spend-control overlay: with the mission permit on and monthly limit zero, Perplexity, Perplexity Orchestrator, and Codex API remain `READY_METERED`; turning the permit off with no monthly limit leaves them `READY_METERED_DISABLED`. Probing and metered send gates are unchanged.
 
-Example: create a project with **Perplexity Orchestrator** as its provider, open
-**Settings**, press **Refresh Perplexity models**, choose an entry from the Model
-field's dropdown, save, and send `Reply with one sentence about rain.` Model IDs
+Stored-default example: a project whose saved provider is already **Perplexity
+Orchestrator** can open **Settings**, press **Refresh Perplexity models**, choose
+an entry from the Model field's dropdown, save, and send `Reply with one sentence
+about rain.` New projects cannot pick Orchestrator in Settings. Model IDs
 come exclusively from authenticated `GET /orchestrator/v1/models`; there is no
 invented default. A stale/unlisted selection blocks before chat dispatch. The
 catalog is cached in memory for five minutes and isolated by key fingerprint;
@@ -88,8 +92,8 @@ Dates use MM/DD/YYYY; domain inclusion and exclusion cannot be mixed.
 does not contain `search_context_size`. Studio explicitly refuses that option
 and directs callers to the documented content token budgets instead of sending
 an undocumented field. The Search API supports raw results; the Agent API fits a
-synthesized answer with citations. This change does not add Agent API or alter
-the existing Sonar chat route.
+synthesized answer with citations. This change does not add Agent API. The
+removed Sonar chat route stays out; Researcher Search is the Perplexity backend.
 
 Firecrawl remains first and Perplexity second. Firecrawl runs each query
 separately and merges the URLs; Perplexity submits one multi-query request.

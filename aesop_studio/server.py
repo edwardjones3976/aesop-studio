@@ -49,15 +49,21 @@ HOST = "127.0.0.1"
 
 
 def arena_fallback_lane(routes: dict, skip: str = "") -> str:
-    """Pick a visible Arena lane. Hidden retired routes stay out of empty a/b defaults."""
+    """Pick a visible Arena lane for empty a/b. Hidden routes stay out unless the caller names them.
+
+    Prefer providers.READY_STATES. READY_METERED_DISABLED is an explicit estimate pick, never a silent
+    default over a later free or ready route. A substring match on "READY" would also accept DISABLED.
+    """
     visible = [(rid, route) for rid, route in routes.items() if rid != skip and not route.get("hidden")]
     for rid, route in visible:
-        state = str(route.get("state", ""))
-        if "READY" in state or state == "SIMULATED":
+        if route.get("state") in providers.READY_STATES:
+            return rid
+    for rid, route in visible:
+        if route.get("state") == "READY_METERED_DISABLED":
             return rid
     if visible:
         return visible[0][0]
-    return skip or next(iter(routes), "")
+    return skip
 
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "

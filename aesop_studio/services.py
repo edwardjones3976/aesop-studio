@@ -418,8 +418,10 @@ class Services:
             return ("Firecrawl will read: " + ", ".join(urls[:3]) if urls else f"Firecrawl web search: {text}")
         if images:
             if provider not in IMAGE_ROUTES:
+                advertised = [r for r in IMAGE_ROUTES if r != "simulated"
+                              and (r not in providers.HIDDEN_ROUTES or r == provider)]
                 raise ValueError(f"{providers.display_name(provider)} can't see photos. Send this message with "
-                                 + " or ".join(providers.display_name(r) for r in IMAGE_ROUTES if r != "simulated")
+                                 + " or ".join(providers.display_name(r) for r in advertised)
                                  + ", or remove the photos")
             if not p["transfer_policy"].get(provider):
                 raise PermissionError(f"project transfer policy does not allow sending files to {provider}")

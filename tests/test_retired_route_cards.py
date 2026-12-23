@@ -180,6 +180,25 @@ process.stdout.write(JSON.stringify({ dropped, kept }));
         self.assertEqual(arena_fallback_lane(routes, skip="simulated"), "claude")
         self.assertNotIn(arena_fallback_lane(routes), HIDDEN)
         self.assertNotIn(arena_fallback_lane(routes, skip="simulated"), HIDDEN)
+        disabled_first = {
+            "codex": {"hidden": False, "state": "READY_METERED_DISABLED"},
+            "simulated": {"hidden": False, "state": "SIMULATED"},
+            "openai-api": {"hidden": True, "state": "READY_METERED"},
+        }
+        self.assertEqual(arena_fallback_lane(disabled_first), "simulated")
+        self.assertEqual(arena_fallback_lane({"openai-api": {"hidden": True, "state": "READY_METERED"}}), "")
+
+    def test_followup_copy_and_dead_ui_filters_are_gone(self):
+        html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Research notebook (in Chat)", html)
+        self.assertNotIn("Chat / Build / Research", html)
+        app = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn('review: "review-only"', app)
+        self.assertNotIn('["review", "Review"]', app)
+        self.assertNotIn('lane_class !== "review"', app)
+        self.assertNotIn('id === "openai-api"', app)
+        journey = (ROOT / "tools" / "ui_journey.py").read_text(encoding="utf-8")
+        self.assertIn('stored_default == "openai-api"', journey)
 
 
 if __name__ == "__main__":

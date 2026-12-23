@@ -441,9 +441,9 @@ function setupPalette() {
 const RT_OUTCOMES = ["architecture review", "adversarial challenge", "code design", "research synthesis", "creative ideation", "incident diagnosis"];
 const RT_TIME = { general: [[5, 10, 15, 20, 30], 15], war_room: [[4, 6, 8, 10], 8] };
 const RT_WINDOWS = [15, 30, 45];
-const RT_CLASS = { admin: "admin", speaker: "speaker", research: "research-only", review: "review-only" };
+const RT_CLASS = { admin: "admin", speaker: "speaker", research: "research-only" };
 const RT_MODES = { general: "General Roundtable", war_room: "Admin War Room" };
-const RT_FILTERS = [["all", "All"], ["speakers", "Speakers"], ["research", "Research"], ["review", "Review"], ["ready", "Ready only"]];
+const RT_FILTERS = [["all", "All"], ["speakers", "Speakers"], ["research", "Research"], ["ready", "Ready only"]];
 const RT_NOT_LIVE = "Live sessions are off. Use the Live switch at the top of this window.";
 const LIVE_END = ["COMPLETED", "STOPPED", "FAILED", "INTERRUPTED"];
 let RT = null;
@@ -463,7 +463,7 @@ function rtFromRecord(r) {
 }
 const rtLane = (id) => RT.lanes.find((l) => l.id === id);
 const rtSelected = () => [...RT.f.roster].map(rtLane).filter(Boolean);
-const rtQualified = () => rtSelected().filter((l) => l.counts_as_speaker && l.lane_class !== "research" && l.lane_class !== "review");
+const rtQualified = () => rtSelected().filter((l) => l.counts_as_speaker && l.lane_class !== "research");
 function rtBlockedReason(l) {
   if (RT.f.mode === "war_room" && l.lane_class !== "admin") return "Admin War Room accepts admin lanes only.";
   if (l.readiness === "NOT_DETECTED") return "Not detected on this machine.";
@@ -841,7 +841,6 @@ function rtLanesRender() {
   const shown = RT.lanes.filter((l) => {
     if (RT.filter === "speakers" && !(l.lane_class === "speaker" || l.lane_class === "admin")) return false;
     if (RT.filter === "research" && l.lane_class !== "research") return false;
-    if (RT.filter === "review" && l.lane_class !== "review") return false;
     if (RT.filter === "ready" && l.readiness !== "VERIFIED_READY") return false;
     return !q || [l.name, l.id, l.route_type, l.lane_class, l.readiness].join(" ").toLowerCase().includes(q);
   });
@@ -4149,7 +4148,7 @@ async function renderProviders() {
     btn("Re-verify", () => guard(async () => { banner("Re-verifying via each official CLI…"); S.routes = await api("POST", "/api/routes/refresh"); renderProviders(); if (S.project) renderHeader(); banner("Routes re-verified.", "ok"); }), "primary", "refresh")),
     h("div", { class: "note info" }, icon("shield"), h("span", {}, "States come from each official CLI's own status command. Studio never reads credential files. Handoff routes are not counted as in-app integrations.")),
     entries.length ? h("div", { class: "grid3" }, ...entries.map(([id, r]) => {
-      const metered = isMetered(r) || id === "openai-api"; const name = routeName(id);
+      const metered = isMetered(r); const name = routeName(id);
       return h("article", { class: "card route", "aria-label": name },
         h("div", { class: "rhead" }, h("span", { class: "rico av" + hashIdx(id, 8), "aria-hidden": "true" }, initials(name)),
           h("div", { class: "rname" }, h("h3", {}, name), r.family && r.family !== name ? h("p", {}, r.family) : null), statePill(r.state)),
