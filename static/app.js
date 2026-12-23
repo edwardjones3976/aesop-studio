@@ -44,6 +44,11 @@ const DONE = ["COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER"
 const USABLE = ["READY_INCLUDED", "READY_LOCAL", "SIMULATED", "READY_METERED"];
 const routeOffered = (id, r) => !r.hidden || (S.project && id === S.project.provider_default);
 const usableRoutes = () => Object.entries(S.routes).filter(([id, r]) => USABLE.includes(r.state) && routeOffered(id, r));
+// New projects never inherit another project's hidden default (openai-api / perplexity-orchestrator).
+const newProjectChoices = (routes) => ({
+  usable: Object.entries(routes).filter(([, r]) => USABLE.includes(r.state) && !r.hidden),
+  disabled: Object.entries(routes).filter(([, r]) => r.state === "READY_METERED_DISABLED" && !r.hidden).map(([id]) => id),
+});
 const isMetered = (r) => !!r && /METERED/.test(r.state || "");
 // The access route is always shown next to the provider so billing is never ambiguous.
 const access = (state) => state === "READY_INCLUDED" ? "official CLI · plan quota"
@@ -1494,8 +1499,7 @@ function renderWelcome() {
 }
 async function newProject(tab) {
   closeOverlay(false);
-  const usable = usableRoutes();
-  const disabled = Object.entries(S.routes).filter(([id, r]) => r.state === "READY_METERED_DISABLED" && routeOffered(id, r)).map(([id]) => id);
+  const { usable, disabled } = newProjectChoices(S.routes);
   const v = await newProjectDialog(usable, disabled);
   if (!v) return;
   await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base" + "." + S.profile, v.base); } catch { /* */ } await loadProjects(); openProject(p.id, typeof tab === "string" ? tab : undefined); });
@@ -3426,8 +3430,12 @@ function arenaRefuseHint() {
   return "Run both needs free lanes only. Metered routes stay off until a limit or permit — nothing is reserved. "
     + bad.map((id) => routeName(id) || id).join(", ") + " is not eligible.";
 }
+function arenaLaneKept(id) {
+  const r = id && S.routes[id];
+  return !!(r && routeOffered(id, r));
+}
 function arenaRouteOptions(selected) {
-  return Object.entries(S.routes).filter(([id, r]) => routeOffered(id, r) || id === selected).map(([id, r]) => {
+  return Object.entries(S.routes).filter(([id, r]) => routeOffered(id, r) || (id === selected && arenaLaneKept(id))).map(([id, r]) => {
     const pickable = ARENA_PICKABLE.includes(r.state);
     return h("option", { value: id, selected: id === selected, disabled: !pickable && id !== selected },
       `${routeName(id)} · ${access(r.state)}`);
@@ -3438,8 +3446,8 @@ function arenaDefaultLanes() {
   const usable = ids.filter((id) => ARENA_PICKABLE.includes(S.routes[id].state));
   const free = usable.filter((id) => arenaLaneEligible(id));
   const pick = free.length ? free : (usable.length ? usable : ids);
-  const a = ARENA.a && S.routes[ARENA.a] ? ARENA.a : (pick[0] || "");
-  const b = ARENA.b && S.routes[ARENA.b] ? ARENA.b : (pick.find((id) => id !== a) || pick[0] || a);
+  const a = arenaLaneKept(ARENA.a) ? ARENA.a : (pick[0] || "");
+  const b = arenaLaneKept(ARENA.b) ? ARENA.b : (pick.find((id) => id !== a) || pick[0] || a);
   ARENA.a = a; ARENA.b = b;
   return { a, b };
 }
