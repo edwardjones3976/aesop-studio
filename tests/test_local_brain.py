@@ -182,6 +182,15 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(log, ["write", "write"])
         self.assertTrue(answer.endswith("so double-check it.]"), answer)
 
+    def test_the_line_that_asks_is_not_counted(self):
+        rows = ["1. crate ready", "2. crate lost", "3. crate ready", "4. is it ready?"]
+        count = "print('ready', sum('ready' in line for line in DATA.splitlines()))"
+        ask = "Today's crates. How many are ready, and how many are lost?"
+        for listed in ([ask, *rows], [*rows, ask], ["Count the ready ones.", *rows], ["These are ready or lost:", "", *rows, "", "How many are ready?"]):
+            with self.subTest(listed=listed):
+                self.assertIn("It printed:\nready 3\n", self.ask("[user]\n" + "\n".join(listed), FAKE_CODE=count)[0])
+        self.assertIn("ready 1\n", self.ask("[user]\nHow many are ready: ready, lost", FAKE_CODE=count)[0])  # all on one line
+
     def test_the_program_gets_the_message_exactly_and_its_files(self):
         prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'
         more = "\nprint(ascii([TEXT, QUESTION, FILES, open(next(iter(FILES)), encoding='utf-8').read()]))"

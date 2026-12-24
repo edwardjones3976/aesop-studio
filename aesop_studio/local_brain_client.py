@@ -42,19 +42,25 @@ SORT = (
 WRITE = (
     "Write a short Python 3.12 program that settles the latest user message. Reply with JSON: code. Use the standard "
     "library only; there is no internet and nothing from the owner's PC. The data is already loaded, so never copy it "
-    "into the program. QUESTION is the latest message as text, FILES is a dict of attached file name to text, and TEXT "
-    "is everything. For example: for line in QUESTION.splitlines(): ...\n"
-    "QUESTION also holds the request's own wording, so match the shape of whole data lines and do not count words in "
-    "the request. Print each result with a label. Print only what the program worked out, and never assert a number "
-    "you worked out yourself. Use assert only to test code: include that code, check cases that follow from the "
-    "request, then print what passed.")
+    "into the program. QUESTION is the latest message as text, DATA is QUESTION without the line that asks, FILES is a "
+    "dict of attached file name to text, and TEXT is everything. For example: for line in DATA.splitlines(): ...\n"
+    "Count in DATA or FILES, never in QUESTION, because the request's own wording is not data. DATA can still hold an "
+    "introduction, so match the shape of whole data lines. Print each result with a label. Print only what the "
+    "program worked out, and never assert a number you worked out yourself. Use assert only to test code: include that "
+    "code, check cases that follow from the request, then print what passed.")
 NEXT = {  # comes last, or "reply with only the function" in the message wins and nothing gets tested
-    "compute": "\n\n[Write the program that works this out from QUESTION or FILES.]",
+    "compute": "\n\n[Write the program that works this out from DATA or FILES.]",
     "code": "\n\n[Write the program that tests your code: the code itself, then at least three assert lines, then a print "
             "that says they passed. The owner gets the code alone later.]"}
 CODE_SETUP = r'''
 import os, re
 QUESTION = TEXT.rsplit("[user]\n", 1)[-1]
+DATA = QUESTION.strip().split("\n")
+for _end in (0, -1):  # "How many are ready?" above a list was itself counted as ready
+    asks = re.search(r"[?:]\s*$|^\s*(how|count|tally)\s", DATA[_end], re.I)
+    if len(DATA) > 3 and asks and not re.match(r"\s*[-*#\"'\d]", DATA[_end]):  # a numbered or bulleted line is data
+        DATA.pop(_end)
+DATA = "\n".join(DATA).strip()
 FILES = dict(re.findall(r'<file name="([^"]*)"[^>]*>\n(.*?)\n</file>', TEXT, re.S))
 for _name, _text in FILES.items():  # programs often open the attached file by its name
     try:
@@ -155,7 +161,7 @@ def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str
     if not code:
         return False, "", "It was too long. Write a much shorter one."
     if shown != prompt and sum(len(line) > 8 and line in code for line in set(shown.split("\n"))) > 4:
-        return False, code, "It copied the part of the data you were shown. Read all of it from QUESTION or FILES instead."
+        return False, code, "It copied the part of the data you were shown. Read all of it from DATA or FILES instead."
     if kind == "code" and not re.search(r"^\s*assert ", code, re.M):
         return False, code, "It tested nothing. Add assert lines after the code."
     finished, output = _run_code(code, prompt)
