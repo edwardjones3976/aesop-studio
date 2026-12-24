@@ -50,6 +50,40 @@ class Base(unittest.TestCase):
 
 
 class TestWorkflow(Base):
+    def test_chat_answer_single_save_after_lost_reply(self):
+        from concurrent.futures import ThreadPoolExecutor
+        pid = self.p["id"]
+        def create():
+            try:
+                return self.svc.save_artifact(pid, "chat_answer", "Title", "Body", "m123")
+            finally:
+                self.store.close_thread()
+        with ThreadPoolExecutor(max_workers=4) as group:
+            answers = list(group.map(lambda _: create(), range(8)))
+        self.assertEqual(len({a["id"] for a in answers}), 1)
+        self.assertEqual(self.svc.artifacts(pid), [answers[0]])
+        self.assertEqual(len(self.store.q("SELECT * FROM events WHERE kind='artifact_saved' AND project_id=?", (pid,))), 1)
+        other = self.tmp / "another"
+        other.mkdir()
+        pid2 = self.svc.create_project("Second", str(other), "simulated")["id"]
+        a = self.svc.save_artifact(pid2, "chat_answer", "Title", "Body", "m123")
+        self.assertNotEqual(a["id"], answers[0]["id"])
+        self.assertEqual(self.svc.artifacts(pid2), [a])
+        for body, source in (("Changed", "m123"), ("Body", "m124")):
+            self.svc.save_artifact(pid, "chat_answer", "Title", body, source)
+        for _ in range(2):
+            self.svc.save_artifact(pid, "note", "Title", "Body", None)
+        self.assertEqual(len(self.svc.artifacts(pid)), 5)
+        self.assertEqual(*(self.svc.save_artifact(pid, "task_result", "Task", "Done", "tsk1") for _ in range(2)))
+
+    def test_chat_answer_and_receipt_commit_together(self):
+        import sqlite3
+        self.store.x("CREATE TEMP TRIGGER fail_event BEFORE INSERT ON events "
+                     "WHEN new.kind='artifact_saved' BEGIN SELECT RAISE(ABORT,'test'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.svc.save_artifact(self.p["id"], "chat_answer", "T", "B", "m123")
+        self.assertEqual(self.svc.artifacts(self.p["id"]), [])
+
     def test_ac01_chat_save_restart_resume(self):
         a = self.svc.attach(self.p["id"], "notes.md", b"# Synthetic\nThe launch code is AURORA.")
         self.assertEqual(a["extract_status"], "extracted")
@@ -340,6 +374,51 @@ class TestHttp(unittest.TestCase):
         r = subprocess.run([node, "--check", str(Path(__file__).resolve().parent.parent / "static" / "app.js")],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_save_button_after_a_lost_reply(self):
+        """Runs the real Save handler against a server that loses replies, before or after it stored the answer."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        import subprocess
+        src = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+        start = src.index('save = h("button", { type: "button", class: "linkish msave", "aria-label": "Save this answer')
+        handler = src[start:src.index('return h("article", { class: "msg " + m.role }', start)].rstrip().removesuffix("}")
+        script = """
+const assert = require("node:assert/strict");
+const tab = new Map(), sessionStorage = { getItem: k => tab.get(k) ?? null, setItem: (k, v) => tab.set(k, v), removeItem: k => tab.delete(k) };
+const S = { profile: "p", project: { id: "prj" } }, pid = "prj", m = { id: "m1", content: "Answer" };
+const h = () => ({ isConnected: true, disabled: false, lastChild: { textContent: "Save" }, setAttribute() {} });
+const icon = () => null, renderInspector = () => {};
+let said, stored, posts, fault;
+const banner = (msg, kind) => { said = [msg, kind]; };
+async function api(method, path, body) {
+  const f = fault; fault = "";
+  if (f === "down") throw new TypeError("Failed to fetch");
+  if (method === "GET") return stored;
+  posts++;
+  if (!stored.length) stored.push({ id: "art1", project_id: pid, ...body });
+  if (f === "lost") throw new TypeError("Failed to fetch");
+  return stored[0];
+}
+function button() { let save = null; HANDLER; return save; }
+const label = b => b.lastChild.textContent;
+(async () => {
+  for (const kind of ["lost", "down"]) {
+    tab.clear(); stored = []; posts = 0; fault = kind;
+    let b = button(); await b.onclick();
+    assert.equal(label(b), "Check save"); assert.equal(said[1], "bad");
+    b = button(); assert.equal(label(b), "Check save");  // a reload remembers the open question
+    fault = "down"; await b.onclick(); assert.equal(label(b), "Check save");
+    await b.onclick();
+    if (kind === "down") { assert.equal(label(b), "Save"); assert.equal(b.disabled, false); await b.onclick(); }
+    assert.equal(label(b), "Saved"); assert.equal(said[1], "ok");
+    assert.equal(posts, 1); assert.equal(stored.length, 1); assert.equal(tab.size, 0);
+  }
+  console.log("ok");
+})();""".replace("HANDLER", handler)
+        r = subprocess.run([node, "-"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"), r.stderr[-1500:])
 
     def test_build_list_excludes_chat_tasks(self):
         cookie, csrf = self.login()

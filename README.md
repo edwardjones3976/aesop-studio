@@ -54,9 +54,14 @@ Antigravity **Verify** and **chat send** share the same model catalog and prefer
 | `claude` (Claude Code) | `claude auth status` → `authMethod: claude.ai` | Claude plan quota, $0 incremental |
 | `openai-api` (Codex API) | `OPENAI_API_KEY` present (value never read into logs/UI) | Metered per token, streamed. Off until you set a monthly limit or turn on the mission permit |
 | `cursor` (Cursor) / `antigravity` (Antigravity) | Providers → **Verify** (one tiny live call) | Their own plan quota; read-only ask/plan mode, chat only |
+| `local-brain` (Local Brain) | Local Brain and its model file found on this PC | $0; this PC's graphics cards. Chat with the front door only |
 | perplexity / firecrawl | research adapters | Research handoff / cited answers as documented |
 
 Studio never reads credential files. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are removed from child-process environments so the CLIs use subscription sign-in. To sign in: `codex login`, `claude auth login`. After that, choose **Providers → Re-verify** in the app.
+
+### Local Brain
+
+The **Local Brain** page shows the seven local agents, their certificates, waiting approvals and T7's conduct record. Studio asks for these through a separate process that runs Local Brain's own client, so its tokens never enter Studio. Local Brain is looked for in `F:\Apps\LocalBrain`; set `AESOP_LOCAL_BRAIN_ROOT` for another folder. Set `AESOP_LOCAL_BRAIN_APPROVALS_PAGE` to an `https://` address to get a link to your Approvals page.
 
 ## Paid OpenAI API route (optional)
 

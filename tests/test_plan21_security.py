@@ -119,6 +119,64 @@ class Plan21StudioSecurity(unittest.TestCase):
         self.assertEqual(entries_a[0]["run"], "run_alpha_001")
         self.assertEqual(comparison.bundle(self.srv.app.store, self.pid_a, "run_alpha_001")["secret_marker"], "alpha-only")
 
+    def save(self, pid, headers, content="Answer", source="m1"):
+        st, _, raw = self.req("POST", f"/api/projects/{pid}/artifacts",
+                              {"kind": "chat_answer", "title": "T", "content": content, "source_ref": source}, headers)
+        return st, json.loads(raw)
+
+    def test_saved_answer_stays_in_its_project(self):
+        first = self.save(self.pid_a, self.headers_a, "alpha only")
+        self.assertEqual(first[0], 201)
+        self.assertEqual(self.save(self.pid_a, self.headers_a, "alpha only"), first)  # repeated request, one copy
+        self.assertEqual(self.save("prj_missing", self.headers_a)[0], 404)
+        for view in ("artifacts", "export"):
+            st, _, raw = self.req("GET", f"/api/projects/{self.pid_b}/{view}", headers=self.headers_a)
+            self.assertEqual(st, 200)
+            self.assertNotIn(b"alpha only", raw)
+            self.assertIn(b"alpha only", self.req("GET", f"/api/projects/{self.pid_a}/{view}", headers=self.headers_a)[2])
+
+    def test_signed_out_browser_can_neither_save_nor_export(self):
+        sessions = self.srv.app.sessions
+        saved = self.save(self.pid_a, self.headers_a)[1]
+        # Opening a fresh desktop link signs the previous browser out.
+        self.srv.app.login_code = sessions.issue_link()
+        cookie, csrf = self.login()
+        fresh = self.auth_headers(cookie, csrf)
+        old = self.headers_a
+        for method, path in (("GET", f"/api/projects/{self.pid_a}/artifacts"), ("GET", f"/api/projects/{self.pid_a}/export"),
+                             ("GET", "/api/session"), ("POST", "/api/backup"), ("POST", "/api/backup/verify")):
+            self.assertEqual(self.req(method, path, {} if method == "POST" else None, old)[0], 401, path)
+        self.assertEqual(self.save(self.pid_a, old, "late")[0], 401)
+        self.assertEqual(self.srv.app.svc.artifacts(self.pid_a), [saved])
+        self.assertEqual(self.save(self.pid_a, fresh), (201, saved))  # the new sign-in finds the same copy
+
+    def test_sign_out_ends_the_session_until_a_fresh_link(self):
+        app, before = self.srv.app, self.headers_a
+        for bad in ({k: v for k, v in before.items() if k != "X-CSRF-Token"}, {**before, "Origin": "https://evil.example"}):
+            self.assertEqual(self.req("POST", "/api/signout", {}, bad)[0], 403)
+        self.assertEqual(self.req("GET", "/api/session", headers=before)[0], 200)
+        status, headers, _ = self.req("POST", "/api/signout", {}, before)
+        self.assertEqual(status, 200)
+        self.assertIn("Max-Age=0", dict(headers)["Set-Cookie"])
+        self.assertEqual(self.req("GET", "/api/session", headers=before)[0], 401)
+        self.assertEqual(self.req("GET", "/login?code=")[0], 403)  # no way back in without a fresh link
+        self.assertEqual(Sessions(app.store.data_dir).items, {})  # and a restart does not bring it back
+        app.login_code = app.sessions.issue_link()
+        self.assertEqual(self.req("GET", "/api/session", headers=self.auth_headers(*self.login()))[0], 200)
+
+    def test_choice_on_an_old_revision_is_refused(self):
+        store, url = self.srv.app.store, f"/api/projects/{self.pid_a}/arena/reconnect"
+        record = dict(status="complete", scope=comparison.digest(store.profile + "\0" + self.pid_a), run="run1", selected=None,
+                      receipts={"snapshot": {"execution": "a"}, "delta": {"execution": "b"}})
+        old = comparison.append(store, self.pid_a, 0, record, {})
+        pick = lambda op, version: self.req("POST", url, {"action": op, "version": version}, self.headers_a)
+        self.assertEqual(pick("snapshot", old)[0], 200)
+        before = comparison.history(store, self.pid_a)["entries"]
+        for op in ("delta", "clear"):
+            self.assertEqual(pick(op, old)[0], 400)
+        self.assertEqual(comparison.history(store, self.pid_a)["entries"], before)
+        self.assertEqual(before[0]["selected"], "snapshot")
+
     def test_project_path_traversal_and_symlink_escape_refused(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "proj"
@@ -187,6 +245,53 @@ class ProfileChecks(unittest.TestCase):
         self.assertIsNotNone(Sessions(self.data).get(second))
         sessions.revoke_all()
         self.assertIsNone(Sessions(self.data).get(second))
+
+    def test_saved_answer_survives_restart_and_restore_once(self):
+        from aesop_studio.services import Services
+        from aesop_studio.tasks import Supervisor
+        def reopen(folder):
+            store = Store(folder)
+            self.addCleanup(store.close)
+            return store, Services(store, Supervisor(store))
+        sessions = Sessions(self.data)
+        cookie, _, _ = sessions.create(sessions.issue_link())
+        store, svc = reopen(self.data)
+        (self.tmp / "proj").mkdir()
+        pid = svc.create_project("P", str(self.tmp / "proj"), "simulated")["id"]
+        answer = (pid, "chat_answer", "T", "Answer", "m1")
+        saved = svc.save_artifact(*answer)
+        with self.assertRaises(InterruptedError), store.tx() as c:  # stopped partway through a write
+            c.execute("UPDATE artifacts SET content='half'")
+            raise InterruptedError
+        archive = backup.create_backup(store, self.tmp / "out")
+        store.close()
+        self.assertTrue(backup.restore_backup(archive, self.tmp / "copy", self.data)["ok"])
+        for folder in (self.data, self.tmp / "copy"):
+            _, again = reopen(folder)
+            self.assertEqual(again.save_artifact(*answer), saved)
+            self.assertEqual(again.artifacts(pid), [saved])
+        self.assertIsNotNone(Sessions(self.data).get(cookie))
+        self.assertIsNone(Sessions(self.tmp / "copy").get(cookie))  # a restored copy never carries the sign-in
+
+    def test_two_connections_save_one_answer_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from aesop_studio.services import Services
+        first = Store(self.data)
+        self.addCleanup(first.close)
+        (self.tmp / "proj").mkdir()
+        pid = Services(first, None).create_project("P", str(self.tmp / "proj"), "simulated")["id"]
+        gate = Barrier(4, timeout=10)
+        def save(_):
+            store = Store(self.data)  # its own lock and connection, as a second process would have
+            try:
+                gate.wait()
+                return Services(store, None).save_artifact(pid, "chat_answer", "T", "Answer", "m1")["id"]
+            finally:
+                store.close()
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(len(set(pool.map(save, range(4)))), 1)
+        self.assertEqual(len(first.q("SELECT id FROM artifacts")), 1)
 
     def test_profile_of_another_account_is_refused(self):
         store = Store(self.data)

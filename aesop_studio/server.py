@@ -32,6 +32,7 @@ from . import (
     lanes,
     team,
     ledger,
+    local_brain_client,
     providers,
     prompt_generator,
     researcher,
@@ -263,9 +264,24 @@ class Handler(BaseHTTPRequestHandler):
     def session(self, sess):
         self.json({"csrf": self._sitem["csrf"], "profile": self.app.store.profile, "reconciled": self.app.reconciled, "port": self.app.port})
 
+    @route("POST", r"/api/signout")
+    def signout(self, sess):
+        """Ends the sign-in everywhere. Running tasks go on. Studio's shortcut issues the next one-time link."""
+        self.app.sessions.revoke_all()
+        self._send(200, b'{"ok": true}', "application/json",
+                   {"Set-Cookie": "aesop_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
+
     @route("GET", r"/api/routes")
     def routes(self, sess):
         self.json(providers.cached(self.app.store))
+
+    @route("GET", r"/api/local-brain")
+    def local_brain(self, sess):
+        code, out = providers._run(local_brain_client.argv("overview"), timeout=20)
+        last = (out.strip().splitlines() or ["no answer"])[-1]
+        if code:
+            raise ValueError(redact(last)[:300])
+        self.json(json.loads(last))
 
     @route("GET", r"/api/arena/demos")
     def arena_demos(self, sess):

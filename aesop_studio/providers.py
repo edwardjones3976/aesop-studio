@@ -628,6 +628,21 @@ def probe(store=None) -> dict[str, dict]:
                 r.update(state="UNAVAILABLE", evidence=f"{endpoint} does not list exact configured model {expected}")
         routes[rid] = r
 
+    from . import local_brain_client
+    r = _base("local", "local_model", "local_brain_client.py", ["chat"], "none (loopback)", "local",
+              "The front door (lb-brain) of the seven local agents. Chat only: no tools, no file access. The model is "
+              "loaded for each answer and unloaded after it, so an answer takes longer to start.")
+    r.update(filesystem_scope="none (only the previewed context is sent to a loopback server)",
+             cancellation_behavior="Aesop ends its client together with the model server it started",
+             incremental_cost_status="$0 provider spend; uses this PC's graphics cards", last_verified_at=now,
+             auth_status="local_loopback")
+    if os.environ.get("AESOP_PROBE_OFFLINE") == "1":
+        r.update(evidence="probe skipped (offline test mode)")
+    else:
+        found, evidence = local_brain_client.installed()
+        r.update(state="READY_LOCAL" if found else "UNAVAILABLE", version=found, evidence=evidence)
+    routes["local-brain"] = r
+
     # ---- CLI lanes verified by an explicit owner-triggered live call (stored), plus local status where offered
     # Owner 2026-11-19 AS-24: retired subscription CLI lanes are omitted; leftover verify:* kv rows are ignored.
     for rid, prov, cmdf, auth, billing_note in (
@@ -730,6 +745,7 @@ DISPLAY = {
     "director-ollama": ("Director · Ollama", "Director"),
     "perplexity": ("Perplexity", "Perplexity"), "firecrawl": ("Firecrawl", "Firecrawl"),
     "perplexity-orchestrator": ("Perplexity Orchestrator", "Perplexity"),
+    "local-brain": ("Local Brain", "Local Brain"),
     "simulated": ("Simulated (test only)", "Simulated"),
 }
 
@@ -858,6 +874,14 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
             raise RuntimeError(evidence)
         return [sys.executable, "-I", str(Path(__file__).with_name("local_director_client.py")),
                 route_id.removeprefix("director-"), expected, out_file]
+    if route_id == "local-brain" and mode == "chat":
+        from . import local_brain_client
+        if model:
+            raise RuntimeError("Local Brain has one model of its own; clear the model in Project settings")
+        if prompt is not None and len(prompt) > local_brain_client.MAX_PROMPT:
+            raise RuntimeError(f"Local Brain takes up to {local_brain_client.MAX_PROMPT:,} characters per message, "
+                               "earlier messages and files included")
+        return local_brain_client.argv("chat", out_file)
     if route_id == "simulated":
         return _sim_cmd() + [mode, out_file]
     raise RuntimeError(f"route {route_id} has no in-app execution path for {mode}")
