@@ -1,5 +1,4 @@
 """Build + review: one automatic review per build, owner-gated fixes, bounded rounds (simulated routes)."""
-import json
 import os
 import shutil
 import subprocess
@@ -14,7 +13,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import providers, team  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor  # noqa: E402
 
 
 class TestTeam(unittest.TestCase):

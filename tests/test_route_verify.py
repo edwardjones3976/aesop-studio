@@ -52,7 +52,7 @@ class Base(unittest.TestCase):
                 mock.patch.object(providers, "_agy_cmd", none), \
                 mock.patch.object(providers, "_local_models", lambda *a: None), \
                 mock.patch("aesop_studio.research_routes.status",
-                           lambda: {"firecrawl": False, "perplexity": False}), \
+                           lambda: {"firecrawl": False}), \
                 mock.patch("aesop_studio.research_routes.key_problem", lambda *a: None), \
                 mock.patch.object(providers, "_run", side_effect=run):
             return providers.probe(self.store)["cursor"]

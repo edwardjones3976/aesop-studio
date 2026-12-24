@@ -33,7 +33,8 @@ class Drive:
 
     def vision_routes(self) -> list[str]:
         routes = providers.cached(self.store)
-        return [r for r in VISION_ROUTES if r in routes and providers.usable(routes[r], "chat")]
+        return [r for r in VISION_ROUTES if r in routes and not routes[r].get("hidden")
+                and providers.usable(routes[r], "chat")]
 
     def status(self) -> dict:
         r = self.run
@@ -49,7 +50,7 @@ class Drive:
             raise ValueError("say what the provider should do")
         if provider not in self.vision_routes():
             raise ValueError(f"{providers.display_name(provider)} can't see the page; pick "
-                             + " or ".join(providers.display_name(r) for r in self.vision_routes()) or "a vision provider")
+                             + (" or ".join(providers.display_name(r) for r in self.vision_routes()) or "a vision provider"))
         with self.lock:
             if self.run and self.run["state"] == "RUNNING":
                 raise ValueError("a provider is already browsing; stop it first")

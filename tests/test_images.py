@@ -11,7 +11,7 @@ os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
 from aesop_studio import providers, security  # noqa: E402
-from aesop_studio.services import MAX_IMAGES_PER_MESSAGE, Services  # noqa: E402
+from aesop_studio.services import IMAGE_ROUTES, MAX_IMAGES_PER_MESSAGE, Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import TERMINAL, Supervisor, _data_urls  # noqa: E402
 
@@ -88,7 +88,14 @@ class TestImages(unittest.TestCase):
         self.svc.build_context(self.p["id"], self.c["id"], "x", ids[:MAX_IMAGES_PER_MESSAGE], "simulated")
         with self.assertRaises(ValueError) as e:
             self.svc.build_context(self.p["id"], self.c["id"], "x", ids[:1], "antigravity")
-        self.assertIn("can't see photos", str(e.exception))
+        err = str(e.exception)
+        self.assertIn("can't see photos", err)
+        self.assertIn("Codex", err)
+        self.assertIn("Claude Code", err)
+        self.assertNotIn("Codex API", err)
+        self.assertIn("openai-api", IMAGE_ROUTES)
+        self.svc.update_project(self.p["id"], {"transfer_policy": {"simulated": True, "openai-api": True}})
+        self.svc.build_context(self.p["id"], self.c["id"], "x", ids[:1], "openai-api")
         self.svc.update_project(self.p["id"], {"transfer_policy": {"simulated": False}})
         with self.assertRaises(PermissionError):
             self.svc.build_context(self.p["id"], self.c["id"], "x", ids[:1], "simulated")

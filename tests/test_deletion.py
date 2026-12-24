@@ -1,5 +1,4 @@
 """Owner deletions: conversations and roundtable sessions, including derived copies."""
-import json
 import os
 import shutil
 import tempfile

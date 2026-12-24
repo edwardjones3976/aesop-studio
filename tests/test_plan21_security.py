@@ -11,7 +11,6 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
 
 from aesop_studio import backup, comparison, security
 from aesop_studio.sessions import Sessions

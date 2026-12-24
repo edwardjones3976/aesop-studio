@@ -271,6 +271,12 @@ class TestArenaHttp(unittest.TestCase):
         self.assertIn("lanes", cmp_)
         self.assertTrue(cmp_["live_dual_generation"])
 
+        st, _, body = self.req("GET", "/api/arena/compare?demo=alpine&a=openai-api&b=simulated",
+                               headers={"Cookie": cookie})
+        self.assertEqual(st, 200)
+        named_hidden = json.loads(body)
+        self.assertEqual(named_hidden["lanes"]["a"]["route_id"], "openai-api")
+
         st, _, body = self.req("GET", "/arena/demos.js")
         self.assertEqual(st, 200)
         self.assertIn(b"AesopArenaDemos", body)
@@ -290,6 +296,29 @@ class TestArenaHttp(unittest.TestCase):
         st, _, body = self.req("GET", "/api/arena/estimate?route=missing&demo=alpine",
                                headers={"Cookie": cookie})
         self.assertEqual(st, 400)
+
+        original = self.srv.app.store.one("SELECT v FROM kv WHERE k='routes'")["v"]
+        routes = providers.cached(self.srv.app.store)
+        for rid in ("openai-api", "perplexity-orchestrator"):
+            routes[rid] = dict(routes[rid], state="READY_METERED_DISABLED", hidden=True)
+        for rid in routes.keys() - {"openai-api", "perplexity-orchestrator", "simulated"}:
+            routes[rid] = dict(routes[rid], state="AUTH_REQUIRED")  # whatever this computer has signed in
+        routes["codex"] = dict(routes.get("codex", {}), state="READY_METERED_DISABLED", hidden=False)
+        self.srv.app.store.x(
+            "INSERT INTO kv(k,v) VALUES('routes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (json.dumps(routes),))
+        try:
+            st, _, body = self.req("GET", "/api/arena/compare?demo=alpine", headers={"Cookie": cookie})
+            self.assertEqual(st, 200)
+            cmp_hidden = json.loads(body)
+            self.assertNotIn(cmp_hidden["lanes"]["a"]["route_id"], ("openai-api", "perplexity-orchestrator"))
+            self.assertNotIn(cmp_hidden["lanes"]["b"]["route_id"], ("openai-api", "perplexity-orchestrator"))
+            self.assertEqual(cmp_hidden["lanes"]["a"]["route_id"], "simulated")
+            self.assertNotEqual(cmp_hidden["lanes"]["a"]["route_id"], "codex")
+        finally:
+            self.srv.app.store.x(
+                "INSERT INTO kv(k,v) VALUES('routes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (original,))
 
     def test_arena_run_simulated_and_refuse_metered(self):
         cookie, csrf = self.login()

@@ -1,4 +1,5 @@
-"""Atomic spend ledger. OpenAI is the only permitted new biller.
+"""Atomic spend ledger. OpenAI and Perplexity are the permitted metered billers.
+Perplexity remains because Orchestrator still bills as perplexity.
 
 Two separate envelopes, never mixed:
 - mission:  development/integration spend, $165 aggregate ceiling, needs the mission permit
@@ -16,7 +17,7 @@ import time
 from .store import Store, new_id
 
 CEILING_USD = 165.0
-ALLOWED_BILLERS = {"openai", "perplexity"}  # Perplexity added on owner request 2026-10-23 (Sonar chat route)
+ALLOWED_BILLERS = {"openai", "perplexity"}  # Perplexity stays because Orchestrator still bills as perplexity
 FREEZE_OPTIONAL_AT = 120.0
 PRIORITIZE_CORE_AT = 145.0
 

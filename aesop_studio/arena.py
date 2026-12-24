@@ -54,8 +54,8 @@ DEMOS = (
 
 LIVE_NOTE = (
     "Run both dispatches two free-route chat turns (included / local / simulated) "
-    "through the existing chat APIs. Metered lanes stay off until the owner sets a "
-    "limit or permit — Arena never reserves ledger for a refused lane."
+    "through the existing chat APIs. Run both stays on free lanes. A monthly limit or "
+    "mission permit does not unlock a metered route. Arena never reserves ledger for a refused lane."
 )
 
 PROMPT_HEAD = (
@@ -65,7 +65,7 @@ PROMPT_HEAD = (
 
 REFUSE_METERED = (
     "Arena Run both only allows included, local, or simulated lanes. "
-    "Metered routes stay off until the owner sets a limit or permit; nothing was reserved."
+    "Metered routes stay off. Run both stays on free lanes. A monthly limit or mission permit does not unlock a metered route; nothing was reserved."
 )
 
 

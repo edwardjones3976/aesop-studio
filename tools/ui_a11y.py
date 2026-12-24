@@ -1,7 +1,7 @@
 """Keyboard / accessibility / zoom QA for Aesop Studio (Playwright + installed Chrome, synthetic data).
 
-Checks: Ctrl+K palette opens and Escape closes it with focus restored; Ctrl+1/2/3 switch workspaces
-(not while typing); visible focus indicator; icon buttons have accessible names; 200% zoom
+Checks: Ctrl+K palette opens and Escape closes it with focus restored; Ctrl+1 Chat and Ctrl+2 Build
+(research notebook opens inside Chat; shortcuts ignored while typing); visible focus indicator; icon buttons have accessible names; 200% zoom
 (CSS viewport halved) has no page-level horizontal overflow; reduced-motion emulation leaves no
 long transitions; composer min/max height; pane width persistence across reload.
 """
@@ -56,7 +56,7 @@ def main():
                               "closed_on_escape": not still_open, "focus_restored": before == after,
                               "focus_before": before, "focus_after": after}
 
-            # Ctrl+1/2/3
+            # Ctrl+1 Chat and Ctrl+2 Build
             ws = {}
             for key, name in (("1", "chat"), ("2", "agent")):  # Ctrl+3 opens the research notebook inside Chat
                 page.locator("body").click(position={"x": 5, "y": 5})
