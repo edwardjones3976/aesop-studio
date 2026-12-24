@@ -1983,7 +1983,7 @@ function inspPlan(body, pid, gen) {
         h("div", { class: "ttl" }, icon("check"), h("h3", {}, "Plan"), items.length ? h("span", { class: "faint" }, `${done} of ${items.length} done`) : null),
         h("div", { class: "row" }, studyBtn, draftBtn, done ? abtn("Clear done", () => post("POST", `/api/projects/${pid}/plan/clear-done`), "ghost sm", "trash") : null)),
       addIn,
-      items.length ? h("ol", { class: "plist" }, ...items.map(row))
+      items.length ? h("ol", { class: "planlist" }, ...items.map(row))
         : h("p", { class: "muted" }, "No steps yet. Add one above, let the provider draft some from the chat, or start a Build task — builds file their own steps and tick them off."),
       (d.studies || []).length ? h("div", { class: "studies" }, h("h4", {}, "Reference studies"),
         ...(d.studies || []).map((st) => h("details", { class: `study st-${st.state.toLowerCase()}` },
