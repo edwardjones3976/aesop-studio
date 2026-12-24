@@ -628,8 +628,9 @@ def probe(store=None) -> dict[str, dict]:
 
     from . import local_brain_client
     r = _base("local", "local_model", "local_brain_client.py", ["chat"], "none (loopback)", "local",
-              "The front door (lb-brain) of the seven local agents. Chat only: no tools, no file access. The model is "
-              "loaded for each answer and unloaded after it, so an answer takes longer to start.")
+              "The front door (lb-brain) of the seven local agents. Chat only, no file access. It can run a short program "
+              "in Desk Code's offline container to check an answer. The model is loaded for each answer and unloaded "
+              "after it, so an answer takes longer to start.")
     r.update(filesystem_scope="none (only the previewed context is sent to a loopback server)",
              cancellation_behavior="Aesop ends its client together with the model server it started",
              incremental_cost_status="$0 provider spend; uses this PC's graphics cards", last_verified_at=now,
