@@ -1,10 +1,9 @@
 """Studio-side manager for the owner's own Chrome (driven over the DevTools port by browser_worker).
 
-There is exactly one browser: the owner's Chrome, with their profile, logins and extensions. Studio drives one tab
-in it. A Chrome that is already running without the DevTools port cannot be attached to, so connect() offers —
-with the owner's explicit confirmation — to close and reopen Chrome with the port on (tabs restored, logins kept).
-The worker subprocess runs under the project's .venv Python, which has Playwright; every command is one request /
-one reply, serialized with a timeout, so a slow page never blocks another caller.
+There is exactly one browser: Studio's own Chrome window and profile, kept apart from the owner's default profile.
+Studio drives one tab in it over the DevTools port. The worker subprocess runs under the project's .venv Python,
+which has Playwright; every command is one request / one reply, serialized with a timeout, so a slow page never
+blocks another caller.
 """
 from __future__ import annotations
 
@@ -68,17 +67,6 @@ def _port_open(port: int = CDP_PORT) -> bool:
         return False
     finally:
         s.close()
-
-
-def _chrome_running() -> bool:
-    if os.name != "nt":
-        return False
-    try:
-        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/NH"], capture_output=True, text=True,
-                           timeout=10, creationflags=NEW_GROUP)
-        return "chrome.exe" in (r.stdout or "")
-    except (OSError, subprocess.TimeoutExpired):
-        return False
 
 
 class Browser:

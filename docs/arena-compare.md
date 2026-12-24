@@ -11,8 +11,8 @@ Dual-lane model comparison shell **inside Aesop Studio** — left rail tab **Are
 ## What ships
 
 - **Split panes** — Lane A / Lane B.
-- **Lane pickers** — each lane independently selects any Studio route from `/api/routes` (codex, claude, cursor, antigravity, director-lmstudio/ollama, simulated, etc.), including `READY_METERED_DISABLED` so metered estimates can be compared while spend stays off. Preferences persist per browser.
-- **Cost readout** — per-lane estimate from `/api/arena/estimate` (and bundled `/api/arena/compare`). Uses ledger-aligned billing basis / state: included/local/simulated → `$0`; any `METERED` state (even when `billing_basis` still says subscription) is never reported as free; Codex API → verified price-table ceiling for a reference brief; other metered routes → honest “unknown” note. Stale estimate responses are ignored via a cost-request generation.
+- **Lane pickers** — each lane independently selects an offered Studio route: visible `/api/routes` entries (codex, claude, cursor, antigravity, director-lmstudio/ollama, simulated, etc.), plus a hidden route only when it is the open project's saved default. Hidden Codex API and Perplexity Orchestrator stay out of new pickers. `READY_METERED_DISABLED` remains pickable so metered estimates can be compared while spend stays off. Named `/api/arena/estimate` queries can still price a hidden route. Preferences persist per browser.
+- **Cost readout** — per-lane estimate from `/api/arena/estimate` (and bundled `/api/arena/compare`). Uses ledger-aligned billing basis / state: included/local/simulated → `$0`; any `METERED` state (even when `billing_basis` still says subscription) is never reported as free; a named Codex API estimate → verified price-table ceiling for a reference brief; other metered routes → honest “unknown” note. Stale estimate responses are ignored via a cost-request generation.
 - **Run both (free routes)** — enabled only when **both** lanes are included / local / simulated (`READY_INCLUDED`, `READY_LOCAL`, `SIMULATED`, or non-metered `billing_basis` in `subscription_included` / `local`). Dispatches two chat turns through the existing `Services.send` path (same reserve/settle as Chat). Metered / `READY_METERED_DISABLED` lanes keep the button disabled or return 400 with a clear note — **nothing is reserved** for a refused lane. Results poll side-by-side; Stop cancels both local process trees (remote stop is not provable). Stale run replies are ignored via `runGen` / `viewGen`.
 - **Loadable demos** (interactive fixtures, not screenshots-only): Alpine Atlas, Lost Valley, Deep Time Atlas, Optical Gallery. Plain canvas/CSS under `static/arena/`; no new Python deps, no CDN (CSP `script-src 'self'`).
 
@@ -31,4 +31,4 @@ Dual-lane model comparison shell **inside Aesop Studio** — left rail tab **Are
 
 ## Hard rules
 
-Loopback only; redact; archive don’t delete; metered off until permitted. Arena estimates never invent credentials. Run both never reserves ledger for a refused lane.
+Loopback only; redact; archive don’t delete; Run both stays on free lanes; a monthly limit or mission permit does not unlock a metered route. Arena estimates never invent credentials. Run both never reserves ledger for a refused lane.

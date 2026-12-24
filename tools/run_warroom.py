@@ -25,12 +25,15 @@ Facts about the current UI (from the design contract, 49 QA screenshots at 7 vie
   text #EEF4FA / #AFBED0, one coral primary action #FF916C (dark text), mint #80E1CB for verified, sky focus #9BD7FF.
   Segoe UI Variable; 14px body, 22px workspace heading; 12px panel radius; subtle shadows.
 - Layout: 60px topbar (logo, breadcrumb Project / Workspace / Activity, Ctrl+K search, provider+route chip, help,
-  inspector toggle), 64-68px icon+label rail (Chat, Build, Research, Memory, Saved; Providers/Evidence at bottom),
+  inspector toggle), 64-68px icon+label rail (Chat, Build, Arena, Memory, Saved; Providers/Evidence at bottom),
   220-248px project explorer with initials avatars and a coral 'New project' button, flexible canvas, 320-400px
-  inspector with tabs Preview/Files/Changes/Terminal/Logs. Mobile: bottom nav, one column.
+  inspector with tabs Preview/Files/Changes/Terminal/Plan/Browser. Mobile: bottom nav, one column.
 - Chat: message cards with avatar initials, provider name + access-route chip + status pill, cost line for metered
   calls; composer card with attachment chips, Ctrl+Enter hint, 'Preview context' and a coral Send.
-- Research: two-column forms (Add a source / Record a finding), proposals in dashed sky cards.
+  Ctrl+3 opens the research notebook panel inside Chat (the separate Research rail tab was retired).
+- Research notebook (in Chat): two-column forms (Add a source / Record a finding), proposals in dashed sky cards.
+- Arena: rail workspace for two-lane compare; Ctrl+4 opens it. Hidden Codex API and Perplexity Orchestrator
+  stay out of new pickers.
 - Evidence: KPI tiles for budget, tables for acceptance/latency/research.
 - QA status: 0 horizontal overflow at 360-1920px, all controls >=40px, WCAG text contrast 5.9-17:1.
 - Known weaknesses: the project header block (title, root path chip, provider chips, Settings) repeats the topbar and

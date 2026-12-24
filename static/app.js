@@ -42,7 +42,13 @@ const tone = (s) => {
 const statePill = (s) => h("span", { class: "pill " + tone(s) }, s);
 const DONE = ["COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"];
 const USABLE = ["READY_INCLUDED", "READY_LOCAL", "SIMULATED", "READY_METERED"];
-const usableRoutes = () => Object.entries(S.routes).filter(([, r]) => USABLE.includes(r.state));
+const routeOffered = (id, r) => !r.hidden || (S.project && id === S.project.provider_default);
+const usableRoutes = () => Object.entries(S.routes).filter(([id, r]) => USABLE.includes(r.state) && routeOffered(id, r));
+// New projects never inherit another project's hidden default (openai-api / perplexity-orchestrator).
+const newProjectChoices = (routes) => ({
+  usable: Object.entries(routes).filter(([, r]) => USABLE.includes(r.state) && !r.hidden),
+  disabled: Object.entries(routes).filter(([, r]) => r.state === "READY_METERED_DISABLED" && !r.hidden).map(([id]) => id),
+});
 const isMetered = (r) => !!r && /METERED/.test(r.state || "");
 // The access route is always shown next to the provider so billing is never ambiguous.
 const access = (state) => state === "READY_INCLUDED" ? "official CLI · plan quota"
@@ -70,13 +76,13 @@ const ICONS = {
   folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", check: "M5 12l5 5L20 7", x: "M6 6l12 12M18 6L6 18",
   alert: "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
   info: "M12 16v-4M12 8h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z", refresh: "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5",
-  upload: "M12 16V4M7 9l5-5 5 5M4 20h16", download: "M12 4v12M7 11l5 5 5-5M4 20h16", menu: "M4 6h16M4 12h16M4 18h16",
+  download: "M12 4v12M7 11l5 5 5-5M4 20h16", menu: "M4 6h16M4 12h16M4 18h16",
   archive: "M3 4h18v4H3zM5 8v12h14V8M10 12h4", stop: "M7 7h10v10H7z", sparkle: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z",
   clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z", link: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", db: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
   dollar: "M12 2v20M17 6H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6", note: "M4 4h16v16H4zM8 9h8M8 13h8M8 17h5",
   help: "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
-  panel: "M3 4h18v16H3zM15 4v16", signout: "M10 4H5v16h5M15 8l4 4-4 4M19 12H9", more: "M12 5h.01M12 12h.01M12 19h.01", users: "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8", diff: "M12 3v12M6 9h12M6 21h12", trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",   list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
+  panel: "M3 4h18v16H3zM15 4v16", signout: "M10 4H5v16h5M15 8l4 4-4 4M19 12H9", more: "M12 5h.01M12 12h.01M12 19h.01", users: "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8", diff: "M12 3v12M6 9h12M6 21h12", trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
   columns: "M4 4h6v16H4zM14 4h6v16h-6z", copy: "M9 9h11v11H9zM5 15V4h11", wand: "M4 20L16 8M14 4l1 2 2 1-2 1-1 2-1-2-2-1 2-1zM19 12l.7 1.3L21 14l-1.3.7L19 16l-.7-1.3L17 14l1.3-.7z",
 };
 function icon(name, cls = "") {
@@ -402,7 +408,7 @@ function paletteItems() {
   it.push({ g: "Studio", ico: "evidence", label: "Open Evidence", run: () => openGlobal("evidence") });
   if (S.csrf) it.push({ g: "Studio", ico: "signout", label: "Sign out of Studio", run: () => guard(signOut) });
   it.push({ g: "View", ico: "panel", label: "Toggle inspector", run: () => toggleInspector($("inspectorBtn")) });
-  for (const t of ["preview", "files", "changes", "terminal", "logs"]) it.push({ g: "View", ico: "panel", label: `Inspector: ${t[0].toUpperCase() + t.slice(1)}`, run: () => openInspector(t, $("inspectorBtn")) });
+  for (const t of ["preview", "files", "changes", "terminal", "plan", "browser"]) it.push({ g: "View", ico: "panel", label: `Inspector: ${t[0].toUpperCase() + t.slice(1)}`, run: () => openInspector(t, $("inspectorBtn")) });
   if (S.project) it.push({ g: "Action", ico: "users", label: "Roundtable history", run: async () => { await setTab("artifacts"); const el = $("rtHistory"); if (el) el.scrollIntoView({ block: "start" }); } });
   it.push({ g: "Help", ico: "help", label: "Keyboard shortcuts", key: "?", run: showShortcuts });
   return it;
@@ -440,13 +446,13 @@ function setupPalette() {
   d.addEventListener("close", () => { const o = PAL.opener; if (o && o.isConnected && o.focus && document.activeElement === document.body) o.focus(); });
 }
 
-// ---------- roundtable (design-ready, NON-EXECUTING: Start is always disabled) ----------
+// ---------- roundtable (Start is implemented; it stays gated on the Live switch, roster, ack, and preflight) ----------
 const RT_OUTCOMES = ["architecture review", "adversarial challenge", "code design", "research synthesis", "creative ideation", "incident diagnosis"];
 const RT_TIME = { general: [[5, 10, 15, 20, 30], 15], war_room: [[4, 6, 8, 10], 8] };
 const RT_WINDOWS = [15, 30, 45];
-const RT_CLASS = { admin: "admin", speaker: "speaker", research: "research-only", review: "review-only" };
+const RT_CLASS = { admin: "admin", speaker: "speaker", research: "research-only" };
 const RT_MODES = { general: "General Roundtable", war_room: "Admin War Room" };
-const RT_FILTERS = [["all", "All"], ["speakers", "Speakers"], ["research", "Research"], ["review", "Review"], ["ready", "Ready only"]];
+const RT_FILTERS = [["all", "All"], ["speakers", "Speakers"], ["research", "Research"], ["ready", "Ready only"]];
 const RT_NOT_LIVE = "Live sessions are off. Use the Live switch at the top of this window.";
 const LIVE_END = ["COMPLETED", "STOPPED", "FAILED", "INTERRUPTED"];
 let RT = null;
@@ -466,7 +472,7 @@ function rtFromRecord(r) {
 }
 const rtLane = (id) => RT.lanes.find((l) => l.id === id);
 const rtSelected = () => [...RT.f.roster].map(rtLane).filter(Boolean);
-const rtQualified = () => rtSelected().filter((l) => l.counts_as_speaker && l.lane_class !== "research" && l.lane_class !== "review");
+const rtQualified = () => rtSelected().filter((l) => l.counts_as_speaker && l.lane_class !== "research");
 function rtBlockedReason(l) {
   if (RT.f.mode === "war_room" && l.lane_class !== "admin") return "Admin War Room accepts admin lanes only.";
   if (l.readiness === "NOT_DETECTED") return "Not detected on this machine.";
@@ -844,7 +850,6 @@ function rtLanesRender() {
   const shown = RT.lanes.filter((l) => {
     if (RT.filter === "speakers" && !(l.lane_class === "speaker" || l.lane_class === "admin")) return false;
     if (RT.filter === "research" && l.lane_class !== "research") return false;
-    if (RT.filter === "review" && l.lane_class !== "review") return false;
     if (RT.filter === "ready" && l.readiness !== "VERIFIED_READY") return false;
     return !q || [l.name, l.id, l.route_type, l.lane_class, l.readiness].join(" ").toLowerCase().includes(q);
   });
@@ -1493,8 +1498,7 @@ function renderWelcome() {
 }
 async function newProject(tab) {
   closeOverlay(false);
-  const usable = usableRoutes();
-  const disabled = Object.entries(S.routes).filter(([, r]) => r.state === "READY_METERED_DISABLED").map(([id]) => id);
+  const { usable, disabled } = newProjectChoices(S.routes);
   const v = await newProjectDialog(usable, disabled);
   if (!v) return;
   await guard(async () => { const p = await api("POST", "/api/projects", v); try { localStorage.setItem("aesop.proj.base" + "." + S.profile, v.base); } catch { /* */ } await loadProjects(); openProject(p.id, typeof tab === "string" ? tab : undefined); });
@@ -1558,7 +1562,7 @@ function newProjectDialog(usable, disabled) {
         h("label", { class: "np-mode" }, modeUse, h("span", {}, "Use the location itself as the project folder (existing code)"))),
       preview,
       h("div", { class: "field" }, h("label", {}, "Default provider", prov),
-        disabled.length ? h("p", { class: "muted" }, `${disabled.map(routeName).join(", ")} (separately billed API) needs a monthly operating limit in Evidence → Spend controls before it can be chosen.`) : null),
+        disabled.length ? h("p", { class: "muted" }, `${disabled.map(routeName).join(", ")} (separately billed API) stays unavailable for a new project. A monthly operating limit or mission permit does not make it choosable.`) : null),
       h("div", { class: "actions" }, okBtn, h("button", { class: "btn ghost", value: "cancel", formnovalidate: true }, "Cancel")));
     d.onclose = () => {
       if (opener && opener.isConnected && opener.focus) opener.focus();
@@ -1575,28 +1579,30 @@ async function projectSettings() {
   const pol = p.transfer_policy || {};
   const pending = dialog("Project settings", [
     { name: "name", label: "Name", value: p.name },
-    { name: "model", label: "Model", value: p.model || "", help: "Perplexity Orchestrator requires a model from its catalog. For CLI routes, leave blank to use their default." },
+    { name: "model", label: "Model", value: p.model || "", help: p.provider_default === "perplexity-orchestrator" ? "Perplexity Orchestrator requires a model from its catalog. For CLI routes, leave blank to use their default." : "Leave blank to use the provider's default model." },
     { name: "retention_days", label: "Conversation retention (days)", type: "number", value: String(p.retention_days) },
-    ...Object.keys(S.routes).filter((k) => USABLE.includes(S.routes[k].state)).map((k) => ({ name: "tp_" + k, label: `Allow sending attached project files to ${routeName(k)}?`, type: "select", value: pol[k] ? "yes" : "no", options: [{ value: "no", label: "No" }, { value: "yes", label: "Yes" }] })),
+    ...Object.keys(S.routes).filter((k) => USABLE.includes(S.routes[k].state) && routeOffered(k, S.routes[k])).map((k) => ({ name: "tp_" + k, label: `Allow sending attached project files to ${routeName(k)}?`, type: "select", value: pol[k] ? "yes" : "no", options: [{ value: "no", label: "No" }, { value: "yes", label: "Yes" }] })),
   ]);
   const form = $("dlgForm");
   const model = form.elements.namedItem("model");
-  const catalog = h("datalist", { id: "orchestratorModels" });
-  model.setAttribute("list", catalog.id);
-  const status = h("p", { class: "muted", role: "status" });
-  const refresh = h("button", { type: "button", class: "btn ghost" }, "Refresh Perplexity models");
-  model.closest(".field").append(catalog, refresh, status);
-  const loadModels = async (force = false) => {
-    refresh.disabled = true; status.textContent = "Loading Perplexity models…";
-    try {
-      const data = await api("GET", `/api/perplexity-orchestrator/models${force ? "?refresh=1" : ""}`);
-      catalog.replaceChildren(...data.models.map((m) => h("option", { value: m.id }, m.id)));
-      status.textContent = `${data.models.length} priced models available. Choose a catalog entry for Orchestrator.`;
-    } catch (e) { status.textContent = e.message; }
-    finally { refresh.disabled = false; }
-  };
-  refresh.onclick = () => loadModels(true);
-  if (S.routes["perplexity-orchestrator"]?.auth_status === "api_key_present") loadModels();
+  if (p.provider_default === "perplexity-orchestrator") {
+    const catalog = h("datalist", { id: "orchestratorModels" });
+    model.setAttribute("list", catalog.id);
+    const status = h("p", { class: "muted", role: "status" });
+    const refresh = h("button", { type: "button", class: "btn ghost" }, "Refresh Perplexity models");
+    model.closest(".field").append(catalog, refresh, status);
+    const loadModels = async (force = false) => {
+      refresh.disabled = true; status.textContent = "Loading Perplexity models…";
+      try {
+        const data = await api("GET", `/api/perplexity-orchestrator/models${force ? "?refresh=1" : ""}`);
+        catalog.replaceChildren(...data.models.map((m) => h("option", { value: m.id }, m.id)));
+        status.textContent = `${data.models.length} priced models available. Choose a catalog entry for Orchestrator.`;
+      } catch (e) { status.textContent = e.message; }
+      finally { refresh.disabled = false; }
+    };
+    refresh.onclick = () => loadModels(true);
+    if (S.routes["perplexity-orchestrator"]?.auth_status === "api_key_present") loadModels();
+  }
   const v = await pending;
   if (!v) return;
   const tp = {}; for (const [k, val] of Object.entries(v)) if (k.startsWith("tp_")) tp[k.slice(3)] = val === "yes";
@@ -1656,7 +1662,7 @@ function renderHeader() {
   const sel = $("providerSel");
   sel.replaceChildren(h("option", { value: "" }, "— choose —"), ...Object.entries(S.routes).map(([id, r]) => {
     // Only routes that can actually take a request right now are listed (owner request); others live on Providers.
-    if (!USABLE.includes(r.state) || !(r.supported_modes || []).includes("chat")) return null;
+    if (!USABLE.includes(r.state) || !(r.supported_modes || []).includes("chat") || !routeOffered(id, r)) return null;
     return h("option", { value: id, selected: id === p.provider_default }, `${routeName(id)} · ${access(r.state)}`);
   }).filter(Boolean));
   refreshRouteLabels();
@@ -1693,7 +1699,7 @@ function setTab(tab) {
   return done;
 }
 
-// ---------- task watcher (one poll shared by Build, Terminal, Changes and Logs) ----------
+// ---------- task watcher (one poll shared by Build, Terminal and Changes) ----------
 // W.gen invalidates in-flight polls when the watched task changes, so A -> B -> A never runs two loops.
 const W = { tid: null, offset: 0, text: "", task: null, timer: null, hooks: {}, gen: 0, err: null, fails: 0 };
 const PERMANENT = [401, 403, 404];
@@ -1740,7 +1746,7 @@ let inspGen = 0;
 async function renderInspector() {
   const body = $("inspBody"); const gen = ++inspGen; delete W.hooks.insp;
   if (!inspectorVisible()) return;
-  if (!S.project) { body.replaceChildren(empty("panel", "No project open", "Open a project to see its saved items, files, task changes, terminal output and task log here.")); return; }
+  if (!S.project) { body.replaceChildren(empty("panel", "No project open", "Open a project to see its saved items, files, task changes, terminal output, plan and browser here.")); return; }
   const pid = S.project.id;
   try {
     if (S.itab === "browser") return inspBrowser(body, pid, gen);
@@ -1986,7 +1992,7 @@ function inspPlan(body, pid, gen) {
         h("div", { class: "ttl" }, icon("check"), h("h3", {}, "Plan"), items.length ? h("span", { class: "faint" }, `${done} of ${items.length} done`) : null),
         h("div", { class: "row" }, studyBtn, draftBtn, done ? abtn("Clear done", () => post("POST", `/api/projects/${pid}/plan/clear-done`), "ghost sm", "trash") : null)),
       addIn,
-      items.length ? h("ol", { class: "plist" }, ...items.map(row))
+      items.length ? h("ol", { class: "planlist" }, ...items.map(row))
         : h("p", { class: "muted" }, "No steps yet. Add one above, let the provider draft some from the chat, or start a Build task — builds file their own steps and tick them off."),
       (d.studies || []).length ? h("div", { class: "studies" }, h("h4", {}, "Reference studies"),
         ...(d.studies || []).map((st) => h("details", { class: `study st-${st.state.toLowerCase()}` },
@@ -2630,7 +2636,7 @@ async function renderChat() {
   };
   let sending = false, working = false, stopping = false;
   const messageProvider = () => ($("chatProv") && $("chatProv").value) || provPick || S.project.provider_default;
-  const send = async (confirm) => {
+  const send = async () => {
     if (sending) return;
     const raw = ta.value; const provider = messageProvider();
     if (!provider) { banner("Choose a provider for this message.", "bad"); return; }
@@ -2647,7 +2653,7 @@ async function renderChat() {
     sending = true; paintSend();
     try {
       await api("POST", `/api/projects/${pid}/conversations/${cid}/messages`,
-        { text, attachment_ids: [...chosen(), ...fids, ...pics], provider, confirm_switch: !!confirm });
+        { text, attachment_ids: [...chosen(), ...fids, ...pics], provider });
       if (ta.value === raw) { ta.value = ""; grow(); ssSet(draftKey, ""); } // keep anything typed while the request was pending
       for (const x of photos.filter((y) => y.parts.some((id) => pics.includes(id)))) photos.splice(photos.indexOf(x), 1);
       for (const x of files.filter((y) => fids.includes(y.id) || y.state === "unreadable" || y.state === "error")) files.splice(files.indexOf(x), 1);
@@ -2657,15 +2663,10 @@ async function renderChat() {
       banner("Saved locally and submitted to provider.", "ok");
       if (gen === S.viewGen) { S.msgSig = ""; drawMsgs(); }
     } catch (e) {
-      if (e.status === 409 && !confirm) {
-        const go = await dialog("Use a different provider for this message?", [
-          { name: "why", label: "Reason", type: "textarea", value: e.message, readonly: true, tall: true },
-        ], "Send with this provider");
-        if (go) return send(true);
-      } else banner(e.message, "bad");
+      banner(e.message, "bad");
     } finally { sending = false; paintSend(); }
   };
-  const sendBtn = btn("Send", () => (sending ? null : working ? stopWork() : send(false)), "primary", "send");
+  const sendBtn = btn("Send", () => (sending ? null : working ? stopWork() : send()), "primary", "send");
   // While a provider is working the primary button becomes Stop; it cancels the local process tree / metered stream.
   function paintSend() {
     const stop = (working || stopping) && !sending;
@@ -2693,7 +2694,7 @@ async function renderChat() {
       { text: ta.value, attachment_ids: [...chosen(), ...readyFiles(), ...readyPhotos()], provider });
     await dialog(`Context that will be sent to ${routeName(r.provider)} (${r.chars} chars)`, [{ name: "ctx", label: "Exact payload", type: "textarea", value: r.context, tall: true, readonly: true }], "Close");
   });
-  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); } });
+  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
   const grow = autosize(ta);
   // Files already in the project: a compact searchable picker instead of one chip per file.
   const projPick = h("details", { class: "projpick" });
@@ -3420,23 +3421,27 @@ function arenaRefuseHint() {
   if (arenaBothEligible()) return ARENA.note || "Dispatch two free-route chat turns side by side.";
   const bad = [ARENA.a, ARENA.b].filter((id) => id && !arenaLaneEligible(id));
   if (!bad.length) return "Pick two included, local, or simulated lanes to enable Run both.";
-  return "Run both needs free lanes only. Metered routes stay off until a limit or permit — nothing is reserved. "
+  return "Run both stays on free lanes only. A monthly limit or mission permit does not unlock a metered route — nothing is reserved. "
     + bad.map((id) => routeName(id) || id).join(", ") + " is not eligible.";
 }
+function arenaLaneKept(id) {
+  const r = id && S.routes[id];
+  return !!(r && routeOffered(id, r));
+}
 function arenaRouteOptions(selected) {
-  return Object.entries(S.routes).map(([id, r]) => {
+  return Object.entries(S.routes).filter(([id, r]) => routeOffered(id, r)).map(([id, r]) => {
     const pickable = ARENA_PICKABLE.includes(r.state);
     return h("option", { value: id, selected: id === selected, disabled: !pickable && id !== selected },
       `${routeName(id)} · ${access(r.state)}`);
   });
 }
 function arenaDefaultLanes() {
-  const ids = Object.keys(S.routes);
+  const ids = Object.keys(S.routes).filter((id) => routeOffered(id, S.routes[id]));
   const usable = ids.filter((id) => ARENA_PICKABLE.includes(S.routes[id].state));
   const free = usable.filter((id) => arenaLaneEligible(id));
   const pick = free.length ? free : (usable.length ? usable : ids);
-  const a = ARENA.a && S.routes[ARENA.a] ? ARENA.a : (pick[0] || "");
-  const b = ARENA.b && S.routes[ARENA.b] ? ARENA.b : (pick.find((id) => id !== a) || pick[0] || a);
+  const a = arenaLaneKept(ARENA.a) ? ARENA.a : (pick[0] || "");
+  const b = arenaLaneKept(ARENA.b) ? ARENA.b : (pick.find((id) => id !== a) || pick[0] || a);
   ARENA.a = a; ARENA.b = b;
   return { a, b };
 }
@@ -3763,7 +3768,7 @@ function arenaStartCard() {
     h("div", { class: "arena-start-copy" },
       h("strong", {}, "Compare two lanes side by side"),
       h("p", {}, "Arena shows the same demo on Lane A and Lane B, each on a provider route you pick, with a cost estimate per lane. Run both sends one chat turn to each lane on free routes (included, local or simulated) and shows the answers next to each other."),
-      h("p", { class: "muted" }, "Browse the demos below any time. To run both lanes, open or create a project first; metered routes stay off until you set a limit.")),
+      h("p", { class: "muted" }, "Browse the demos below any time. To run both lanes, open or create a project first. Run both stays on free lanes. A monthly limit or mission permit does not unlock a metered route.")),
     h("div", { class: "arena-start-actions" },
       btn("Create project", create, "primary", "plus"),
       ...S.projects.slice(0, 4).map((p) => btn(`Open ${p.name}`, () => openIn(p), "outline", "folder")),
@@ -4209,7 +4214,7 @@ async function renderProviders() {
     btn("Re-verify", () => guard(async () => { banner("Re-verifying via each official CLI…"); S.routes = await api("POST", "/api/routes/refresh"); renderProviders(); if (S.project) renderHeader(); banner("Routes re-verified.", "ok"); }), "primary", "refresh")),
     h("div", { class: "note info" }, icon("shield"), h("span", {}, "States come from each official CLI's own status command. Studio never reads credential files. Handoff routes are not counted as in-app integrations.")),
     entries.length ? h("div", { class: "grid3" }, ...entries.map(([id, r]) => {
-      const metered = isMetered(r) || id === "openai-api"; const name = routeName(id);
+      const metered = isMetered(r); const name = routeName(id);
       return h("article", { class: "card route", "aria-label": name },
         h("div", { class: "rhead" }, h("span", { class: "rico av" + hashIdx(id, 8), "aria-hidden": "true" }, initials(name)),
           h("div", { class: "rname" }, h("h3", {}, name), r.family && r.family !== name ? h("p", {}, r.family) : null), statePill(r.state)),
@@ -4220,7 +4225,7 @@ async function renderProviders() {
         r.model_in_use || r.models_exhausted?.length ? h("p", { class: "muted" },
           `Using ${r.model_in_use || "no verified model"}; exhausted: ${(r.models_exhausted || []).map((m) =>
             m.model + (m.reset_text ? ` (${m.reset_text})` : "")).join(", ") || "none"}`) : null,
-        r.state === "READY_METERED_DISABLED" ? h("div", { class: "note" }, icon("info"), h("span", {}, "Not selectable until a monthly operating limit is set.")) : null,
+        r.state === "READY_METERED_DISABLED" ? h("div", { class: "note" }, icon("info"), h("span", {}, "Not selectable. A monthly operating limit or mission permit does not enable this card.")) : null,
         verifyBlock(id, r),
         metered ? h("div", { class: "row" }, btn("Spend controls", goSpend, "sm", "dollar")) : null);
     })) : empty("providers", "No routes detected", "Re-verify to check each official CLI's status."));
@@ -4499,7 +4504,7 @@ async function renderEvidence(budgetOverride) {
     h("div", { class: "grid2" },
       h("div", { class: "section" }, h("label", { for: "limitIn" }, "Monthly operating limit (USD)"),
         h("div", { class: "row" }, limitIn, btn("Save", saveLimit, "primary", "check")),
-        h("p", { class: "muted" }, "Caps separately billed API spend for normal use this calendar month. Metered routes stay disabled until a limit is set.")),
+        h("p", { class: "muted" }, "Caps separately billed API spend for normal use this calendar month. Hidden metered API routes stay off until a monthly limit is set or the mission permit is on. Codex signed in with an API key stays disabled either way.")),
       h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "permitLbl" }, h("label", {}, "Legacy mission permit")), h("div", { class: "row" }, h("span", { class: "muted" }, permitOn ? "On" : "Off"), sw)),
         h("p", { class: "muted", id: "permitDesc" }, "Optional development test envelope. Turned off automatically every time Studio restarts.")),
       h("div", { class: "section" }, h("div", { class: "row between" }, h("span", { id: "liveLbl" }, h("label", {}, "Live roundtables")), h("div", { class: "row" }, h("span", { class: "muted" }, liveOn ? "On" : "Off"), liveSw)),
@@ -4567,7 +4572,7 @@ async function renderEvidence(budgetOverride) {
       savedPlanRows.length ? table(["Saved scenario", "Steps", "Strategy", "Expected", "Cap", "Actual", ""], savedPlanRows) : null) : null,
     section("Actual spend & guardrails (this month)", "Live ledger figures for normal operating spend. Metered routes still reserve worst-case cost before dispatch.",
       h("div", { class: "tiles" },
-        tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set: metered routes disabled", "lead"),
+        tile("Monthly operating limit", usd(b.runtime_limit), b.runtime_limit ? "set by you" : "not set", "lead"),
         tile("Settled this month", usd(b.runtime_month_settled)),
         tile("Outstanding this month", usd(b.runtime_month_outstanding)),
         tile("Remaining this month", usd(b.runtime_month_remaining))),
@@ -4577,7 +4582,7 @@ async function renderEvidence(budgetOverride) {
         tile("Unresolved exposure", usd(b.ambiguous), null, "small")),
       legacyMission),
     spend];
-  const more = h("details", { class: "card evmore", id: "evmore" },
+  const more = h("details", { class: "card", id: "evmore" },
     h("summary", {}, icon("evidence", "sm"), h("span", { class: "st" }, "More evidence"), h("span", { class: "faint" }, "Acceptance matrix, task outcomes, latency, workflow measurements, backup and restore test")),
     h("div", { class: "evmore-body" },
     section("Acceptance matrix", e.acceptance.length ? `${e.acceptance.length} requirement(s)` : null,

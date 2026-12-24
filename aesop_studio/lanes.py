@@ -4,7 +4,7 @@ Lanes are discovered live, not taken from a fixed list:
   1. every route in Studio's own capability registry (providers.cached),
   2. every documented lane whose official launcher is found on this machine (PATH or known install dirs),
   3. every provider credential registered in the owner's DPAPI provider store (file *names* only).
-The nine documented lanes are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
+The seven documented lanes in DOCUMENTED_EXAMPLE are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
 and anything discovered beyond them is listed too.
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ _LOCAL = Path(os.environ.get("LOCALAPPDATA", _HOME / "AppData" / "Local"))
 CATALOG = [
     # id, name, lane_class, launcher names, extra known paths, studio route ids, billing note
     ("openai", "Codex", "admin", ["codex"], [], ["codex", "openai-api"],
-     "codex: ChatGPT plan quota; openai-api: metered, mission/runtime envelopes"),
+     "codex: ChatGPT plan quota; openai-api: hidden compatibility route, metered, mission/runtime envelopes"),
     ("claude", "Claude Code", "admin", ["claude"], [_HOME / ".local" / "bin" / "claude.exe"], ["claude"],
      "claude.ai plan quota"),
     ("cursor", "Cursor", "admin", ["cursor-agent"], [_LOCAL / "cursor-agent" / "cursor-agent.ps1"], ["cursor"],
@@ -48,7 +48,9 @@ CATALOG = [
 _EXTS = ("", ".exe", ".cmd", ".bat", ".ps1")
 
 # Live multi-provider sessions were approved by the owner (2026-10-23) but stay behind an explicit owner switch,
-# off by default, changed only through the authenticated UI/API. The broker never changes it.
+# off by default. The authenticated UI/API can change it; opening Roundtable / War Room turns it on.
+# Broker.reconcile forces it off at startup; Broker._auto_off turns it off 30 s after a session ends;
+# followup._start_round turns it on when the owner completes a follow-up round.
 AUTH_KEY = "roundtable_live_authorized"
 LIVE_GATE = {"code": "LIVE_ROUNDTABLES_OFF",
              "reason": "Live sessions are off. Use the Live switch at the top of this window (it turns on by itself "
@@ -94,8 +96,11 @@ def discover(store: Store) -> dict:
     lanes, claimed_routes = [], set()
     for lid, name, cls, launchers, extra, route_ids, billing in CATALOG:
         path = _find(launchers, extra)
-        own = [r for r in route_ids if r in routes]
-        claimed_routes.update(own)
+        claimed = [r for r in route_ids if r in routes]
+        claimed_routes.update(claimed)
+        # Hidden retired routes stay claimed so they do not reappear as extras, but they never
+        # make a documented lane verified or ready (Codex API / Orchestrator, 2026-12-02).
+        own = [r for r in claimed if not routes[r].get("hidden")]
         verified = [r for r in own if routes[r]["state"] in providers.READY_STATES]
         status = [] if verified else [_route_status(r, routes[r]) for r in own]
         installed = bool(path or lid in secrets or any(st["installed"] for st in status))
@@ -115,8 +120,6 @@ def discover(store: Store) -> dict:
             reasons.append("No official launcher found on this PC.")
         if cls == "research":
             reasons.append("Research-only lane: may supply labelled source cards later; never counts as a speaker.")
-        if cls == "review":
-            reasons.append("Review-only lane: displayed but does not count as a conversational speaker.")
         metered_only = verified and all(routes[r]["billing_basis"] == "metered" for r in verified)
         if metered_only and not funded:
             reasons.append("Only a metered route is ready and no spend envelope is active.")
@@ -139,7 +142,7 @@ def discover(store: Store) -> dict:
     # anything registered in Studio or the secret store that the catalog doesn't know about
     known = {lid for lid, *_ in CATALOG}
     for rid, r in routes.items():
-        if rid in claimed_routes:
+        if rid in claimed_routes or r.get("hidden"):
             continue
         ready = r["state"] in providers.READY_STATES
         lanes.append({"id": f"route:{rid}", "name": r.get("display_name") or rid, "lane_class": "speaker",
@@ -219,7 +222,7 @@ def _route_reason(st: dict) -> str:
     if state == "UNVERIFIED" and step == "verify":
         return f"{n}: installed but never verified in Studio. Verify with one test message to enable."
     if state == "READY_METERED_DISABLED":
-        return f"{n}: metered route is off until you set a spend limit or turn on the mission permit."
+        return f"{n}: this route stays off. A spend limit or mission permit does not enable it."
     if state == "UNVERIFIED" and "offline test mode" in st["evidence"]:
         return f"{n}: not verified (probe skipped in offline test mode)."
     return f"{n}: route is {state}; see Providers for the evidence."
@@ -246,7 +249,7 @@ def _route_type(cls, verified, routes, status=None) -> str:
             else:
                 need = _NEEDS.get(st["next_step"], "not ready")
             return f"{kind} · {need}"
-        return {"research": "research tool", "review": "review tool"}.get(cls, "official CLI (not integrated)")
+        return {"research": "research tool"}.get(cls, "official CLI (not integrated)")
     kinds = sorted({"local model" if routes[r]["billing_basis"] == "local"
                     else "separately billed API" if routes[r]["billing_basis"] == "metered"
                     else "official CLI · plan quota"

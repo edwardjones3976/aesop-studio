@@ -10,11 +10,10 @@ import urllib.parse
 from pathlib import Path
 
 from . import providers
-from .security import (atomic_write as _atomic_write, extract, html_to_text, redact, safe_fetch, sanitize_url,
-                       exclude_profiles, validate_root)
+from .security import (IMAGE_MIMES, atomic_write as _atomic_write, exclude_profiles, extract, html_to_text,
+                       image_kind, redact, safe_fetch, sanitize_url, validate_root)
 from .store import Store, new_id
 from .tasks import TERMINAL, Supervisor
-from .security import IMAGE_MIMES, image_kind
 
 # Routes verified live to see a photo (2026-10-23). Keep this list honest rather than optimistic.
 IMAGE_ROUTES = ("codex", "claude", "openai-api", "simulated")
@@ -419,8 +418,10 @@ class Services:
             return ("Firecrawl will read: " + ", ".join(urls[:3]) if urls else f"Firecrawl web search: {text}")
         if images:
             if provider not in IMAGE_ROUTES:
+                advertised = [r for r in IMAGE_ROUTES if r != "simulated"
+                              and (r not in providers.HIDDEN_ROUTES or r == provider)]
                 raise ValueError(f"{providers.display_name(provider)} can't see photos. Send this message with "
-                                 + " or ".join(providers.display_name(r) for r in IMAGE_ROUTES if r != "simulated")
+                                 + " or ".join(providers.display_name(r) for r in advertised)
                                  + ", or remove the photos")
             if not p["transfer_policy"].get(provider):
                 raise PermissionError(f"project transfer policy does not allow sending files to {provider}")
