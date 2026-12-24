@@ -2834,7 +2834,9 @@ async function renderChat() {
         named.length > 12 ? h("span", { class: "faint" }, `+${named.length - 12} more files`) : null);
       for (const aid of meta.attachments) if (!atts.some((x) => x.id === aid)) photoURL(aid).then((u) => {
         if (!u) return;
+        const stick = nearBottom();  // Photos arrive after the list is drawn and push the newest message down.
         strip.append(h("button", { type: "button", class: "mphoto", "aria-label": "Open photo", onclick: () => photoViewer(u, "Photo") }, h("img", { src: u, alt: "Attached photo" })));
+        if (stick) toBottom();
       });
     }
     let save = null;

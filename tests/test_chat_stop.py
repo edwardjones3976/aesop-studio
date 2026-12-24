@@ -191,6 +191,10 @@ class ChatStopUi(unittest.TestCase):
         self.assertRegex(js, r"working = pending\.length > 0;[^\n]*paintSend\(\)")
         self.assertRegex(js, r'case "stop"|\bstop:\s*[`"\']')
 
+    def test_photos_that_load_late_do_not_hide_the_newest_answer(self):
+        js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertRegex(js, r"const stick = nearBottom\(\);[^\n]*\n\s*strip\.append\(h\(\"button\"[^\n]*\n\s*if \(stick\) toBottom\(\);")
+
 
 if __name__ == "__main__":
     unittest.main()
