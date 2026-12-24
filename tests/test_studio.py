@@ -16,7 +16,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"  # never launch real provider CLIs in te
 from aesop_studio import backup, ledger  # noqa: E402
 from aesop_studio.security import ScopeError, contained_path, extract, redact, safe_fetch, FetchError  # noqa: E402
 from aesop_studio.server import make_server  # noqa: E402
-from aesop_studio.services import Conflict, Services  # noqa: E402
+from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import Supervisor, TERMINAL  # noqa: E402
 
