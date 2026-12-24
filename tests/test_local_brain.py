@@ -59,7 +59,7 @@ class DualGpuBrainEngine:
         if enable_thinking:
             log("think")
             if os.environ.get("FAKE_THOUGHT_TOO_LONG"): return {"content": "", "finish_reason": "length"}
-        return {"content": "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
+        return {"content": os.environ.get("FAKE_ANSWER") or "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
                 "finish_reason": os.environ.get("FAKE_FINISH", "stop")}
 """,
     # Runs the command's Python program here, so the test covers the quoting and what the program is given.
@@ -139,7 +139,8 @@ class LocalBrain(unittest.TestCase):
         answer, log = self.ask(listed)
         self.assertEqual(log, ["write", "run:js"])  # never the python lane, where Desk Code's own tools are in reach
         self.assertIn("It printed:\n42\n", answer)
-        self.assertTrue(answer.endswith("[Brain ran code in Desk Code before answering.]"), answer)
+        self.assertEqual(self.ask(listed, FAKE_ANSWER="1. 42 passed")[0], "1. 42 passed\n\n[Brain ran code in Desk Code before answering.]")
+        self.assertIn("not every number here came from it", self.ask(listed, FAKE_ANSWER="41 passed")[0])  # its own guess
         self.assertEqual(self.ask('<file name="a.txt">\nx\n</file>\n\n[user]\ncount the lines')[1][0], "write")
         earlier = "[user]\nhow many?\n1\n2\n3\n\n[assistant]\n3\n\n[user]\nthanks"
         self.assertEqual(self.ask(earlier), (mock.ANY, ["sort"]))
@@ -190,6 +191,27 @@ class LocalBrain(unittest.TestCase):
             with self.subTest(listed=listed):
                 self.assertIn("It printed:\nready 3\n", self.ask("[user]\n" + "\n".join(listed), FAKE_CODE=count)[0])
         self.assertIn("ready 1\n", self.ask("[user]\nHow many are ready: ready, lost", FAKE_CODE=count)[0])  # all on one line
+
+    def test_brain_gets_an_exact_tally_and_must_read_the_data(self):
+        rows = [f"- bill {i} {'paid' if i % 4 == 0 else 'unpaid'}" for i in range(40)]
+        listed = "[user]\nCount the paid bills.\n" + "\n".join(rows)
+        self.assertIn("message, 40 lines: bill 40, unpaid 30, paid 10\n", self.ask(listed)[0])
+        copied = "rows = '''" + "\n".join(["yes", "no"] * 9) + "'''\nprint(rows.count('yes'))"  # lines too short to spot as copied
+        votes = "[user]\nVotes are below, yes or no.\n" + "\n".join(["yes", "no"] * 20) + "\nHow many yes votes?"
+        answer, log = self.ask(votes, FAKE_CODE=copied)
+        self.assertEqual(log, ["write", "write"])
+        self.assertIn("message, 40 lines: ", answer)
+        self.assertIn("yes 20", answer)
+        sentences = ["It may rain.", "The long road to the old mill was closed all day because of rain.", "Rain again.", "No news."]
+        self.assertIn("message, 4 lines: rain 3", self.ask("[user]\nHow many mention rain?\n" + "\n".join(sentences))[0])
+
+    def test_a_count_of_nothing_is_tried_once_more(self):
+        listed = "[user]\nHow many failed?\na ok\nb ok\nc ok"
+        answer, log = self.ask(listed, FAKE_CODE="print('failed: 0')")
+        self.assertEqual(log, ["write", "run:js"] * 2)
+        self.assertIn("It printed:\nfailed: 0\n", answer)  # it really is nothing
+        self.assertIn("Finding nothing is suspicious", (self.brain / "asked.txt").read_text(encoding="utf-8"))
+        self.assertEqual(self.ask(listed, FAKE_CODE="print('failed 0 of 3')")[1], ["write", "run:js"])
 
     def test_the_program_gets_the_message_exactly_and_its_files(self):
         prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'

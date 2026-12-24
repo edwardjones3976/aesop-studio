@@ -20,6 +20,7 @@ import shlex
 import sys
 import time
 import urllib.error
+from collections import Counter
 from pathlib import Path
 
 MAX_ANSWER_TOKENS = 1536  # Local Brain's context is 6,144 tokens for question and answer together
@@ -28,6 +29,7 @@ MAX_THINKING_TOKENS = 3000   # thought and answer together, about a minute
 MAX_THINKING_PROMPT = 6_000  # characters; a longer question leaves too little room to think
 RETRY_WITHIN = 60             # seconds since the start; a later second try could outlast Studio's time limit
 MAX_CODE_OUTPUT = 2_000      # characters of a program's output that Brain gets to read
+MISMATCH = "\n\n[Brain ran code in Desk Code, but not every number here came from it, so double-check them.]"
 UNCHECKED = "\n\n[Brain could not run code to check this answer, so double-check it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -45,7 +47,7 @@ WRITE = (
     "into the program. QUESTION is the latest message as text, DATA is QUESTION without the line that asks, FILES is a "
     "dict of attached file name to text, and TEXT is everything. For example: for line in DATA.splitlines(): ...\n"
     "Count in DATA or FILES, never in QUESTION, because the request's own wording is not data. DATA can still hold an "
-    "introduction, so match the shape of whole data lines. Print each result with a label. Print only what the "
+    "introduction, so match the shape of whole data lines, and compare whole words ('paid' is also inside 'unpaid'). Print each result with a label. Print only what the "
     "program worked out, and never assert a number you worked out yourself. Use assert only to test code: include that "
     "code, check cases that follow from the request, then print what passed.")
 NEXT = {  # comes last, or "reply with only the function" in the message wins and nothing gets tested
@@ -55,12 +57,6 @@ NEXT = {  # comes last, or "reply with only the function" in the message wins an
 CODE_SETUP = r'''
 import os, re
 QUESTION = TEXT.rsplit("[user]\n", 1)[-1]
-DATA = QUESTION.strip().split("\n")
-for _end in (0, -1):  # "How many are ready?" above a list was itself counted as ready
-    asks = re.search(r"[?:]\s*$|^\s*(how|count|tally)\s", DATA[_end], re.I)
-    if len(DATA) > 3 and asks and not re.match(r"\s*[-*#\"'\d]", DATA[_end]):  # a numbered or bulleted line is data
-        DATA.pop(_end)
-DATA = "\n".join(DATA).strip()
 FILES = dict(re.findall(r'<file name="([^"]*)"[^>]*>\n(.*?)\n</file>', TEXT, re.S))
 for _name, _text in FILES.items():  # programs often open the attached file by its name
     try:
@@ -154,6 +150,45 @@ def _shown(prompt: str) -> str:
     return re.sub(r"(<file [^>]*>\n)(.*?)(\n</file>)", lambda m: m[1] + cut(m[2]) + m[3], before, flags=re.S) + mark + cut(question)
 
 
+def _data(prompt: str) -> str:
+    """The latest message without the lines that ask or introduce: "How many are ready?" above a list was itself
+    counted as ready."""
+    lines = prompt.rsplit("[user]\n", 1)[-1].strip().split("\n")
+    usual = sorted(len(line.split()) for line in lines)[len(lines) // 2]
+    for end in (0, -1):
+        asked = False
+        while len(lines) > 3:
+            line = lines[end].strip()
+            if re.match(r"[-*#\"'\d]", line):  # a numbered or bulleted line is data
+                break
+            if line and not (line[-1] in ".!?:" and len(line.split()) > 2 * usual):
+                if asked or not re.search(r"[?:]$|^(how|count|tally)\s", line, re.I):
+                    break
+                asked = True
+            lines.pop(end)
+    return "\n".join(lines)
+
+
+def _tally(prompt: str) -> str:
+    """How many lines hold each repeated word, worked out here, because the programs Brain writes miscount too."""
+    texts = [("message", _data(prompt))] + re.findall(r'<file name="([^"]*)"[^>]*>\n(.*?)\n</file>', prompt, re.S)
+    found = []
+    for name, text in texts:
+        lines = [line for line in text.split("\n") if line.strip()]
+        words = Counter(w for line in lines for w in set(re.findall(r"[^\W\d_][\w'-]*", line.lower())))
+        repeated = [f"{word} {n}" for word, n in words.most_common(25) if n > 1]
+        if len(lines) > 3 and repeated:
+            found.append(f"{name}, {len(lines)} lines: " + ", ".join(repeated))
+    return "\n".join(found)[:MAX_CODE_OUTPUT]
+
+
+def _from_code(answer: str, *sources: str) -> bool:
+    """Whether every number in the answer is in one of the sources."""
+    def numbers(text: str) -> set[str]:
+        return set(re.findall(r"\d+(?:\.\d+)?", re.sub(r"(?<=\d),(?=\d{3})", "", text)))
+    return numbers(re.sub(r"^\s*\d+[.)] ", "", answer, flags=re.M)) <= set().union(*map(numbers, sources))
+
+
 def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str, str]:
     """(finished, the program, what it printed or why it failed)."""
     shown = _shown(prompt) if kind == "compute" else prompt
@@ -162,6 +197,8 @@ def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str
         return False, "", "It was too long. Write a much shorter one."
     if shown != prompt and sum(len(line) > 8 and line in code for line in set(shown.split("\n"))) > 4:
         return False, code, "It copied the part of the data you were shown. Read all of it from DATA or FILES instead."
+    if shown != prompt and not re.search(r"\b(DATA|QUESTION|FILES|TEXT)\b|\bopen\(", code):
+        return False, code, "It did not read the data, and you were shown only part of it. Loop over DATA or FILES."
     if kind == "code" and not re.search(r"^\s*assert ", code, re.M):
         return False, code, "It tested nothing. Add assert lines after the code."
     finished, output = _run_code(code, prompt)
@@ -172,7 +209,7 @@ def _run_code(code: str, prompt: str) -> tuple[bool, str]:
     """(finished, what it printed or why not) from Desk Code's offline container."""
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.room_agent import make_agent_room_client
-    program = "TEXT = " + json.dumps(prompt, ensure_ascii=False) + CODE_SETUP + code
+    program = "TEXT, DATA = " + json.dumps([prompt, _data(prompt)], ensure_ascii=False) + CODE_SETUP + code
     command = "ulimit -v 1500000; ulimit -t 10; timeout 15 python3 -I -c " + shlex.quote(program)
     call = json.dumps({"cmd": command, "cwd": "/tmp", "timeout_s": 20})
     try:
@@ -211,6 +248,9 @@ def _chat(prompt: str) -> str:
             how = KINDS[kind]
             if how == "run":
                 finished, code, output = _settle(engine, prompt, kind)
+                if finished and kind == "compute" and re.search(r"\b0\b", output) and not re.search(r"[1-9]", output):
+                    # It guessed the shape of a line wrong, got 0, and then counted by hand. A true 0 comes out again.
+                    finished, output = False, output + "\nFinding nothing is suspicious: check each condition against a real line."
                 if not finished and time.monotonic() - began < RETRY_WITHIN:
                     finished, code, output = _settle(engine, prompt, kind, "\n\n[Your last program failed. Correct it; an "
                                                      f"assert may expect the wrong thing.]\n{code[:1500]}\n{output}")
@@ -225,9 +265,14 @@ def _chat(prompt: str) -> str:
                 asked += ("\n\n<ran_code>\n" + code + "\n\nIt printed:\n" + output + "\n</ran_code>\n"
                           "You ran this short program on the text above. Use what it printed for counts, sums and code "
                           "it tested. It proves nothing about facts, this PC or anyone's work. Answer the latest user "
-                          "message exactly in the form it asked for.")
+                          "message exactly in the form it asked for, and never count by hand.")
             else:
                 note = UNCHECKED
+            counting = kind == "compute" and COUNTING.search(prompt.rsplit("[user]\n", 1)[-1])
+            tally = _tally(prompt) if counting else ""
+            if tally:
+                asked += ("\n\n<tally>\nHow many lines hold each word:\n" + tally + "\n</tally>\nThis tally is exact. If a "
+                          "program's count of a word differs from it, the program is wrong.")
         messages = [{"role": "system", "content": system}, {"role": "user", "content": asked}]
         reply = None
         if how == "think" and len(prompt) <= MAX_THINKING_PROMPT:
@@ -249,6 +294,10 @@ def _chat(prompt: str) -> str:
     text = reply["content"]
     if not text:
         raise ValueError("Local Brain returned no text")
+    if how == "run" and kind == "compute" and note not in ("", UNCHECKED):
+        request = prompt.rsplit("[user]\n", 1)[-1].replace(_data(prompt), "")
+        if not _from_code(text, output, tally, request):
+            note = MISMATCH
     return text + ("\n\n[The answer stopped at Local Brain's length limit.]" if reply["finish_reason"] == "length" else "") + note
 
 
