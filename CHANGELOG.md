@@ -13,6 +13,7 @@ All notable changes to this repository are documented here. The server uses cale
 
 ## Unreleased
 
+- **Chat stays at the newest answer:** Photos in earlier messages load after the chat is drawn and pushed the newest answer below the visible part. The chat now stays at the bottom unless you scrolled up.
 - **Local Brain:** A new page shows the seven local agents, their certificates, waiting approvals and T7's conduct record (`GET /api/local-brain`), and `local-brain` is a chat provider: the front door only, no tools or files, model loaded for each answer and unloaded after it. Local Brain's own client runs in a separate process, so its tokens never enter Studio.
 - **Sign out:** A top-bar button and a command-palette entry end the Studio sign-in (`POST /api/signout`) in every tab. Running tasks go on. The next sign-in needs a fresh one-time link from Studio's shortcut.
 - **Saving an answer after a lost reply:** Saving the same answer again keeps one copy. If the reply is lost, the button changes to "Check save" and asks the server first.
