@@ -54,7 +54,8 @@ class DualGpuBrainEngine:
                 log("sort")
                 return {"content": json.dumps({"kind": os.environ.get("FAKE_KIND", "other")})}
             log("write")
-            return {"content": json.dumps({"code": "print(6 * 7)"})}
+            LOG.with_name("asked.txt").write_text(text, encoding="utf-8")
+            return {"content": json.dumps({"code": os.environ.get("FAKE_CODE", "print(6 * 7)")})}
         if enable_thinking:
             log("think")
             if os.environ.get("FAKE_THOUGHT_TOO_LONG"): return {"content": "", "finish_reason": "length"}
@@ -146,11 +147,40 @@ class LocalBrain(unittest.TestCase):
 
     def test_only_what_a_program_can_settle_runs_code(self):
         # Brain once "ran" a program that printed "0 files in Downloads" and "lb-coder fixed it", and believed it.
-        self.assertEqual(self.ask("[user]\nHow many files are in my Downloads folder?")[1], ["sort"])
-        for kind, log in (("other", ["sort"]), ("nonsense", ["sort"]), ("puzzle", ["sort", "think"]),
-                          ("compute", ["sort", "write", "run:js"]), ("code", ["sort", "write", "run:js"])):
+        for nothing_given in ("How many files are in my Downloads folder?", "Run the checks: how many passed?"):
+            self.assertEqual(self.ask("[user]\n" + nothing_given)[1], ["sort"])
+        for kind, log in (("other", ["sort"]), ("puzzle", ["sort", "think"]), ("compute", ["sort", "write", "run:js"])):
             with self.subTest(kind=kind):
                 self.assertEqual(self.ask("x", FAKE_KIND=kind)[1], log)
+
+    def test_code_is_tested_and_silence_is_not_a_pass(self):
+        twice = ["sort", "write", "run:js", "write", "run:js"]
+        answer, log = self.ask("x", FAKE_KIND="code", FAKE_CODE="def f(): return 1\nassert f() == 1")
+        self.assertIn("every assert in it passed", answer)
+        self.assertEqual(log, twice[:3])
+        answer, log = self.ask("x", FAKE_KIND="code", FAKE_CODE="def f(): return 1")
+        self.assertEqual(log, ["sort", "write", "write"])  # nothing tested, so not worth running
+        self.assertTrue(answer.endswith("so double-check it.]"), answer)
+        for code in ("x = 1", "assert 1 == 2", "print('seen'); assert 1 == 2"):
+            with self.subTest(code=code):
+                answer, log = self.ask("x", FAKE_KIND="compute", FAKE_CODE=code)
+                self.assertEqual(log, twice)
+                self.assertTrue(answer.endswith("so double-check it.]"), answer)
+        self.assertIn("seen\nTraceback", (self.brain / "asked.txt").read_text(encoding="utf-8"))  # the second try sees both
+
+    def test_a_long_list_is_shown_in_part_and_counted_in_full(self):
+        rows = [f"test_{i:03d} {'PASSED' if i % 3 else 'FAILED'}" for i in range(90)]
+        listed = "[user]\nHow many failed?\n" + "\n".join(rows)
+        count = "print('failed', sum(line.endswith('FAILED') for line in QUESTION.splitlines()))"
+        self.assertIn("It printed:\nfailed 30\n", self.ask(listed, FAKE_CODE=count)[0])
+        asked = (self.brain / "asked.txt").read_text(encoding="utf-8")
+        self.assertIn("How many failed?\ntest_000", asked)
+        self.assertIn("more lines; the program has them all]\ntest_085", asked)
+        self.assertNotIn("test_050", asked)
+        copied = "DATA = '''" + "\n".join(rows[:12]) + "'''\nprint(DATA.count('FAILED'))"
+        answer, log = self.ask(listed, FAKE_CODE=copied)  # it would have counted only the part it was shown
+        self.assertEqual(log, ["write", "write"])
+        self.assertTrue(answer.endswith("so double-check it.]"), answer)
 
     def test_the_program_gets_the_message_exactly_and_its_files(self):
         prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'

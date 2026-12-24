@@ -46,7 +46,12 @@ WRITE = (
     "is everything. For example: for line in QUESTION.splitlines(): ...\n"
     "QUESTION also holds the request's own wording, so match the shape of whole data lines and do not count words in "
     "the request. Print each result with a label. Print only what the program worked out, and never assert a number "
-    "you worked out yourself. Use assert only to test code: include that code and check cases that follow from the request.")
+    "you worked out yourself. Use assert only to test code: include that code, check cases that follow from the "
+    "request, then print what passed.")
+NEXT = {  # comes last, or "reply with only the function" in the message wins and nothing gets tested
+    "compute": "\n\n[Write the program that works this out from QUESTION or FILES.]",
+    "code": "\n\n[Write the program that tests your code: the code itself, then at least three assert lines, then a print "
+            "that says they passed. The owner gets the code alone later.]"}
 CODE_SETUP = r'''
 import os, re
 QUESTION = TEXT.rsplit("[user]\n", 1)[-1]
@@ -120,14 +125,41 @@ def _reply(engine, system: str, prompt: str, field: str, spec: dict) -> str:
         return ""
 
 
-def _how(engine, prompt: str) -> str:
-    """run, think or plain. Brain names the kind of question and does not pick the tool: when it could pick, it ran
-    code for everything and took its own made-up output as proof. Counting what it was given always runs code."""
+def _kind(engine, prompt: str) -> str:
+    """The kind of question. Brain names it and does not pick the tool: when it could pick, it ran code for everything
+    and took its own made-up output as proof. Counting what it was given is always 'compute'."""
     question = prompt.rsplit("[user]\n", 1)[-1]
-    given = "<file " in prompt or question.strip().count("\n") > 1 or re.search(r'[:"\u201c]', question)
-    if COUNTING.search(question) and given:
-        return "run"
-    return KINDS.get(_reply(engine, SORT, prompt, "kind", {"type": "string", "enum": list(KINDS)}), "plain")
+    counting = COUNTING.search(question)
+    if counting and ("<file " in prompt or question.strip().count("\n") > 1
+                     or re.search(r'[:"\u201c]', question[counting.end():])):
+        return "compute"
+    return _reply(engine, SORT, prompt, "kind", {"type": "string", "enum": list(KINDS)}) or "other"
+
+
+def _shown(prompt: str) -> str:
+    """The prompt with the middle of long lists and files left out. Shown all of it, Brain copies it into the program,
+    which is slow, soon hits the length limit, and tempts it to guess the count first."""
+    def cut(text: str) -> str:
+        lines = text.split("\n")
+        if len(lines) <= 30:
+            return text
+        return "\n".join(lines[:20] + [f"[{len(lines) - 25} more lines; the program has them all]"] + lines[-5:])
+    before, mark, question = prompt.rpartition("[user]\n")
+    return re.sub(r"(<file [^>]*>\n)(.*?)(\n</file>)", lambda m: m[1] + cut(m[2]) + m[3], before, flags=re.S) + mark + cut(question)
+
+
+def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str, str]:
+    """(finished, the program, what it printed or why it failed)."""
+    shown = _shown(prompt) if kind == "compute" else prompt
+    code = _reply(engine, WRITE, shown + failed + NEXT[kind], "code", {"type": "string"})
+    if not code:
+        return False, "", "It was too long. Write a much shorter one."
+    if shown != prompt and sum(len(line) > 8 and line in code for line in set(shown.split("\n"))) > 4:
+        return False, code, "It copied the part of the data you were shown. Read all of it from QUESTION or FILES instead."
+    if kind == "code" and not re.search(r"^\s*assert ", code, re.M):
+        return False, code, "It tested nothing. Add assert lines after the code."
+    finished, output = _run_code(code, prompt)
+    return finished, code, output
 
 
 def _run_code(code: str, prompt: str) -> tuple[bool, str]:
@@ -141,9 +173,12 @@ def _run_code(code: str, prompt: str) -> tuple[bool, str]:
         reply = make_agent_room_client(load_registry()["lb-brain"]).room_code(f"return await shell.run({call});", lang="js")
         ran = reply["result"]["result"]
         printed, problem = ran["stdout"].strip(), ran["stderr"].strip()
-        if ran["backend"] == "docker-shell" and ran["exit_code"] == 0 and printed:
-            return True, printed[:MAX_CODE_OUTPUT]
-        return False, (printed[-300:] + "\n" + problem[-600:]).strip() or "it printed nothing, or took too long"
+        if ran["backend"] == "docker-shell" and ran["exit_code"] == 0:
+            if printed:
+                return True, printed[:MAX_CODE_OUTPUT]
+            if re.search(r"^assert ", code, re.M):
+                return True, "nothing, and every assert in it passed"
+        return False, (printed[-300:] + "\n" + problem[-600:]).strip() or "It printed nothing, or took too long."
     except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:  # Desk Code is off, or refused the program
         return False, f"Desk Code did not run it ({type(exc).__name__})"
 
@@ -166,19 +201,19 @@ def _chat(prompt: str) -> str:
     try:
         engine.start()
         try:
-            how = _how(engine, prompt)
-            code = _reply(engine, WRITE, prompt, "code", {"type": "string"}) if how == "run" else ""
+            kind = _kind(engine, prompt)
+            how = KINDS[kind]
+            if how == "run":
+                finished, code, output = _settle(engine, prompt, kind)
+                if not finished and time.monotonic() - began < RETRY_WITHIN:
+                    finished, code, output = _settle(engine, prompt, kind, "\n\n[Your last program failed. Correct it; an "
+                                                     f"assert may expect the wrong thing.]\n{code[:1500]}\n{output}")
         except urllib.error.HTTPError as exc:  # no room left to plan in: answer straight away, as before
             if exc.code != 400:
                 raise
-            how, code = "plain", ""
+            how = "plain"
         asked = prompt
         if how == "run":
-            finished, output = _run_code(code, prompt)
-            if not finished and time.monotonic() - began < RETRY_WITHIN:
-                failed = f"\n\n[Your last program failed. Correct it; an assert may expect the wrong thing.]\n{code}\n{output}"
-                code = _reply(engine, WRITE, prompt + failed, "code", {"type": "string"})
-                finished, output = _run_code(code, prompt)
             if finished:
                 note = "\n\n[Brain ran code in Desk Code before answering.]"
                 asked += ("\n\n<ran_code>\n" + code + "\n\nIt printed:\n" + output + "\n</ran_code>\n"
