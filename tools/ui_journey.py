@@ -11,7 +11,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -57,16 +56,6 @@ def attach_project_file(page, name: str) -> None:
     box = row.locator("input[type=checkbox]")
     if not box.is_checked():
         box.check()
-
-
-def wait_text(page, pattern: str, timeout_s: int) -> float:
-    t0 = time.time()
-    rx = re.compile(pattern, re.I)
-    while time.time() - t0 < timeout_s:
-        if rx.search(page.locator("#view").inner_text()):
-            return time.time() - t0
-        page.wait_for_timeout(250)
-    raise TimeoutError(pattern)
 
 
 def main():

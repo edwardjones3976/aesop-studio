@@ -785,10 +785,6 @@ class Handler(BaseHTTPRequestHandler):
         b = self.body()
         self.json(study.add_ref(self.app.store, b.get("path") or "", b.get("name") or "", b.get("note") or ""), 201)
 
-    @route("POST", r"/api/study/refs/(\w+)/delete")
-    def study_ref_delete(self, sess, rid):
-        self.json(study.remove_ref(self.app.store, rid))
-
     @route("POST", r"/api/study/ack")
     def study_ack(self, sess):
         on = bool(self.body().get("ack"))
