@@ -32,6 +32,7 @@ from . import (
     lanes,
     team,
     ledger,
+    local_brain_client,
     providers,
     prompt_generator,
     researcher,
@@ -273,6 +274,14 @@ class Handler(BaseHTTPRequestHandler):
     @route("GET", r"/api/routes")
     def routes(self, sess):
         self.json(providers.cached(self.app.store))
+
+    @route("GET", r"/api/local-brain")
+    def local_brain(self, sess):
+        code, out = providers._run(local_brain_client.argv("overview"), timeout=20)
+        last = (out.strip().splitlines() or ["no answer"])[-1]
+        if code:
+            raise ValueError(redact(last)[:300])
+        self.json(json.loads(last))
 
     @route("GET", r"/api/arena/demos")
     def arena_demos(self, sess):

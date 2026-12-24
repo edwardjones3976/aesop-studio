@@ -53,7 +53,7 @@ const access = (state) => state === "READY_INCLUDED" ? "official CLI · plan quo
 const hashIdx = (s, n) => { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x % n; };
 const initials = (s) => { const w = String(s || "?").trim().split(/[\s_\-.]+/).filter(Boolean); return ((w[0] || "?")[0] + (w.length > 1 ? w[1][0] : (w[0] || "").slice(1, 2))).toUpperCase(); };
 const WS = { chat: "Chat", agent: "Build", arena: "Arena", memory: "Memory", artifacts: "Saved" }; // research lives inside Chat
-const GL = { providers: "Providers", evidence: "Evidence" };
+const GL = { "local-brain": "Local Brain", providers: "Providers", evidence: "Evidence" };
 
 // ---------- icons (inline SVG via createElementNS; no markup strings) ----------
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -63,6 +63,7 @@ const ICONS = {
   chevL: "M15 6l-6 6 6 6", chevR: "M9 6l6 6-6 6", search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4", globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.5 3.5 6 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-6-3.5-9s1-6.5 3.5-9z", layers: "M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5",
   bookmark: "M6 3h12v18l-6-4-6 4z", providers: "M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5",
   evidence: "M3 21h18M6 17v-5M11 17V6M16 17v-8M21 17v-3",
+  localbrain: "M12 3a4 4 0 0 0-4 4v1a3 3 0 0 0-2 5.2A3 3 0 0 0 8 18h1v3h6v-3h1a3 3 0 0 0 2-4.8A3 3 0 0 0 16 8V7a4 4 0 0 0-4-4z",
   settings: "M4 7h9M17 7h3M4 17h3M11 17h9M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z",
   send: "M12 19V5M5 12l7-7 7 7", eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
   clip: "M21 11l-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7",
@@ -396,6 +397,7 @@ function paletteItems() {
   if (S.project) it.push({ g: "Action", ico: "users", label: "Start a roundtable", run: () => openRoundtable(PAL.opener, { mode: "general", roster: rtStoredSel(S.project.id) }) });
   if (S.project) it.push({ g: "Action", ico: "shield", label: "Start a War Room", run: () => openRoundtable(PAL.opener, { mode: "war_room" }) });
   if (S.project) it.push({ g: "Action", ico: "chat", label: "New conversation", run: () => { const pid = S.project.id; guard(async () => { const c = await api("POST", `/api/projects/${pid}/conversations`, {}); if (S.project && S.project.id === pid) { S.conv = c.id; setTab("chat"); } }); } });
+  it.push({ g: "Studio", ico: "localbrain", label: "Open Local Brain", run: () => openGlobal("local-brain") });
   it.push({ g: "Studio", ico: "providers", label: "Open Providers", run: () => openGlobal("providers") });
   it.push({ g: "Studio", ico: "evidence", label: "Open Evidence", run: () => openGlobal("evidence") });
   if (S.csrf) it.push({ g: "Studio", ico: "signout", label: "Sign out of Studio", run: () => guard(signOut) });
@@ -1415,14 +1417,7 @@ function wireNav() {
   menu.addEventListener("keydown", (e) => { if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); closeMenu(true); } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) { e.preventDefault(); $("settingsBtn").focus(); } });
   document.addEventListener("click", (e) => { if (!menu.hidden && !e.target.closest(".menuwrap")) closeMenu(false); });
   $("settingsBtn").onclick = () => { closeMenu(true); projectSettings(); };
-  $("providerSel").onchange = (e) => {
-    const pid = S.project && S.project.id; const val = e.target.value; if (!pid) return;
-    guard(async () => {
-      const updated = await api("PATCH", `/api/projects/${pid}`, { provider_default: val });
-      if (S.project && S.project.id === pid) { S.project = updated; renderHeader(); }
-      loadProjects(); banner(`Project default provider set to ${routeName(val)}.`, "ok");
-    });
-  };
+  $("providerSel").onchange = (e) => { if (S.project) guard(() => setProvider(S.project.id, e.target.value)); };
   document.querySelectorAll("[data-global]").forEach((b) => (b.onclick = () => { closeOverlay(false); openGlobal(b.dataset.global); }));
   document.querySelectorAll("#tabs [data-tab]").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
   $("arenaBtn").onclick = () => openArena();
@@ -1665,6 +1660,11 @@ function renderHeader() {
     return h("option", { value: id, selected: id === p.provider_default }, `${routeName(id)} · ${access(r.state)}`);
   }).filter(Boolean));
   refreshRouteLabels();
+}
+async function setProvider(pid, val) {
+  const updated = await api("PATCH", `/api/projects/${pid}`, { provider_default: val });
+  if (S.project && S.project.id === pid) { S.project = updated; renderHeader(); }
+  loadProjects(); banner(`Project default provider set to ${routeName(val)}.`, "ok");
 }
 function markNav() {
   document.querySelectorAll("[data-global]").forEach((b) => b.setAttribute("aria-current", S.global === b.dataset.global ? "true" : "false"));
@@ -4107,7 +4107,7 @@ function openGlobal(which) {
   document.querySelectorAll("#tabs [data-tab]").forEach((b) => b.setAttribute("aria-selected", "false"));
   document.querySelectorAll("#projectList button").forEach((b) => b.setAttribute("aria-current", "false"));
   banner("");
-  const p = which === "providers" ? renderProviders() : renderEvidence(); const g = S.viewGen;
+  const p = which === "local-brain" ? renderLocalBrain() : which === "providers" ? renderProviders() : renderEvidence(); const g = S.viewGen;
   return Promise.resolve(p).catch((e) => {
     if (g === S.viewGen && S.global === which) $("view").replaceChildren(errorView(`Could not load ${GL[which]}: ${e.message}`, () => openGlobal(which)));
     banner(e.message, "bad");
@@ -4175,6 +4175,31 @@ function linkText(text) {
   }
   if (last < t.length) out.push(t.slice(last));
   return out;
+}
+async function renderLocalBrain() {
+  const gen = ++S.viewGen;
+  $("view").replaceChildren(h("p", { class: "muted", role: "status" }, "Asking Local Brain…"));
+  const d = await api("GET", "/api/local-brain");
+  if (gen !== S.viewGen || S.global !== "local-brain") return;
+  const { approvals: ap, elevation, t7 } = d; const pid = S.project && S.project.id;
+  $("view").replaceChildren(
+    h("div", { class: "row between" }, h("div", { class: "section-head" }, h("h2", {}, "Local Brain", h("span", { class: "count" }, `${d.agents.length} agents`))),
+      h("div", { class: "row" },
+        pid && S.routes["local-brain"] ? btn(`Chat in ${S.project.name}`, () => guard(async () => { await setProvider(pid, "local-brain"); if (S.project && S.project.id === pid && S.global === "local-brain") await setTab("chat"); }), "primary", "chat") : null,
+        btn("Refresh", () => openGlobal("local-brain"), "", "refresh"))),
+    h("div", { class: "note info" }, icon("info"), h("span", {}, "In chat you talk to the front door, lb-brain. The model loads for each answer and unloads after it. It can't open files, use the web or run anything from here.")),
+    h("div", { class: "tiles" },
+      tile("Model", d.model),
+      tile("Approvals waiting", ap.online ? String(ap.waiting) : "Offline", !ap.online ? "the Approvals service did not answer"
+        : ap.page ? h("a", { href: ap.page, target: "_blank", rel: "noopener noreferrer" }, "Open the Approvals page") : "decided on Local Brain's own Approvals page"),
+      tile("Screen control", !ap.online ? "Unknown" : ap.gui_stopped ? "Stopped" : "Allowed", "the stop switch is on the Approvals page"),
+      tile("Admin helper", !ap.online ? "Unknown" : elevation.online ? "Online" : "Offline")),
+    h("div", { class: "grid3" }, ...d.agents.map((a) => h("article", { class: "card", "aria-label": a.title },
+      h("h3", {}, a.title), h("div", { class: "tags" }, h("span", { class: "tag" }, a.id), a.front_door ? h("span", { class: "tag route" }, "front door") : null),
+      h("p", { class: "muted" }, a.certificates ? `${a.passing} of ${a.certificates} certificates pass` : "No certificates")))),
+    h("div", { class: "card" }, h("h3", {}, "T7's conduct record"),
+      !t7.online ? h("p", { class: "muted" }, "Not available.") : h("div", { class: "tags" }, ...t7.standings.map((s) => h("span", { class: "tag" }, `${s.provider}: ${s.standing}, ${s.strikes} strikes`))),
+      t7.online ? h("ul", {}, ...t7.events.map((e) => h("li", {}, `${fmtTime(e.utc)} · ${e.severity} · ${e.provider} · ${e.rule} · ${e.action}`.replaceAll("_", " ")))) : null));
 }
 async function renderProviders() {
   if (S.global !== "providers") return;

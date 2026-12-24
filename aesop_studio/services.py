@@ -21,7 +21,7 @@ IMAGE_ROUTES = ("codex", "claude", "openai-api", "simulated")
 MAX_FILES_PER_MESSAGE = 60
 # Text room per provider for attached files (characters). Antigravity takes the prompt as a command-line
 # argument (24k cap); the Codex API reservation is bounded by bytes; CLIs read stdin.
-FILE_BUDGET = {"antigravity": 16_000, "openai-api": 200_000, "default": 160_000}
+FILE_BUDGET = {"local-brain": 6_000, "antigravity": 16_000, "openai-api": 200_000, "default": 160_000}
 RESEARCH_ROUTES = ("firecrawl",)  # answer on the spot from the web; questions and links only
 MAX_IMAGES_PER_MESSAGE = 12  # 6 photos from the owner; very tall or wide ones may be split into parts
 MAX_IMAGE_BYTES_PER_MESSAGE = 20 * 1024 * 1024
@@ -29,7 +29,7 @@ MAX_IMAGE_BYTES_PER_MESSAGE = 20 * 1024 * 1024
 HISTORY_MESSAGES = 30
 HISTORY_MESSAGE_CHARS = 6000
 # Room for the conversation so far, per provider (characters). Argv-prompt routes (Antigravity) cap at 24k.
-HISTORY_BUDGET = {"antigravity": 9_000, "openai-api": 60_000, "default": 40_000}
+HISTORY_BUDGET = {"local-brain": 3_000, "antigravity": 9_000, "openai-api": 60_000, "default": 40_000}
 CONTEXT_ATTACHMENT_CHARS = 20_000
 
 
