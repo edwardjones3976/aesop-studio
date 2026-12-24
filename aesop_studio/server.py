@@ -263,6 +263,13 @@ class Handler(BaseHTTPRequestHandler):
     def session(self, sess):
         self.json({"csrf": self._sitem["csrf"], "profile": self.app.store.profile, "reconciled": self.app.reconciled, "port": self.app.port})
 
+    @route("POST", r"/api/signout")
+    def signout(self, sess):
+        """Ends the sign-in everywhere. Running tasks go on. Studio's shortcut issues the next one-time link."""
+        self.app.sessions.revoke_all()
+        self._send(200, b'{"ok": true}', "application/json",
+                   {"Set-Cookie": "aesop_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
+
     @route("GET", r"/api/routes")
     def routes(self, sess):
         self.json(providers.cached(self.app.store))

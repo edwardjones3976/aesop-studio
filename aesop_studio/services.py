@@ -611,11 +611,23 @@ class Services:
     # ---------- artifacts ----------
     def save_artifact(self, pid: str, kind: str, title: str, content: str, source_ref: str | None) -> dict:
         self.project(pid)
-        aid = new_id("art")
-        self.s.x("INSERT INTO artifacts(id,project_id,kind,title,content,source_ref,created) VALUES(?,?,?,?,?,?,?)",
-                 (aid, pid, kind[:40], (title or "Untitled")[:200], content, source_ref, time.time()))
-        self.s.event("artifact_saved", pid, artifact_kind=kind)
-        return self.s.one("SELECT * FROM artifacts WHERE id=?", (aid,))
+        kind, title = kind[:40], (title or "Untitled")[:200]
+        with self.s.tx() as c:
+            # A client may lose the reply after committing a save of an answer or task result. Keep prior copies intact.
+            if source_ref:
+                saved = c.execute(
+                    "SELECT * FROM artifacts WHERE project_id=? AND kind=? AND source_ref=? "
+                    "AND title=? AND content=? ORDER BY created,id LIMIT 1",
+                    (pid, kind, source_ref, title, content),
+                ).fetchone()
+                if saved is not None:
+                    return dict(saved)
+            aid, now = new_id("art"), time.time()
+            c.execute("INSERT INTO artifacts(id,project_id,kind,title,content,source_ref,created) VALUES(?,?,?,?,?,?,?)",
+                      (aid, pid, kind, title, content, source_ref, now))
+            c.execute("INSERT INTO events(kind,project_id,data,created) VALUES(?,?,?,?)",
+                      ("artifact_saved", pid, json.dumps({"artifact_kind": kind}), now))
+            return dict(c.execute("SELECT * FROM artifacts WHERE id=?", (aid,)).fetchone())
 
     def artifacts(self, pid: str) -> list[dict]:
         return self.s.q("SELECT * FROM artifacts WHERE project_id=? ORDER BY created DESC", (pid,))

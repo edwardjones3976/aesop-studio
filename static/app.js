@@ -75,7 +75,7 @@ const ICONS = {
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", db: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
   dollar: "M12 2v20M17 6H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6", note: "M4 4h16v16H4zM8 9h8M8 13h8M8 17h5",
   help: "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
-  panel: "M3 4h18v16H3zM15 4v16", more: "M12 5h.01M12 12h.01M12 19h.01", users: "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8", diff: "M12 3v12M6 9h12M6 21h12", trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",   list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
+  panel: "M3 4h18v16H3zM15 4v16", signout: "M10 4H5v16h5M15 8l4 4-4 4M19 12H9", more: "M12 5h.01M12 12h.01M12 19h.01", users: "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8", diff: "M12 3v12M6 9h12M6 21h12", trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",   list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   columns: "M4 4h6v16H4zM14 4h6v16h-6z", copy: "M9 9h11v11H9zM5 15V4h11", wand: "M4 20L16 8M14 4l1 2 2 1-2 1-1 2-1-2-2-1 2-1zM19 12l.7 1.3L21 14l-1.3.7L19 16l-.7-1.3L17 14l1.3-.7z",
 };
 function icon(name, cls = "") {
@@ -121,8 +121,14 @@ function takeKey() {
   }
 }
 function apiKey() { return pageKey; }
+// Reloading drops everything private this page still holds in memory. Unsent drafts stay in this tab.
+async function signOut() {
+  await api("POST", "/api/signout");
+  try { localStorage.removeItem("aesop.key"); } catch { /* the server already refuses the old key */ }
+  location.replace(location.pathname);
+}
 function signInCard() {
-  navBump();
+  navBump(); $("signOutBtn").hidden = true;
   $("view").replaceChildren(h("div", { class: "empty welcome" }, h("div", { class: "eico" }, icon("shield")), h("div", { class: "et" }, h("strong", {}, "Sign-in needed"),
     h("p", {}, "Reopen Studio from its launch link (start.ps1 opens one for you). This keeps other websites and local programs from using your Studio."))));
 }
@@ -392,6 +398,7 @@ function paletteItems() {
   if (S.project) it.push({ g: "Action", ico: "chat", label: "New conversation", run: () => { const pid = S.project.id; guard(async () => { const c = await api("POST", `/api/projects/${pid}/conversations`, {}); if (S.project && S.project.id === pid) { S.conv = c.id; setTab("chat"); } }); } });
   it.push({ g: "Studio", ico: "providers", label: "Open Providers", run: () => openGlobal("providers") });
   it.push({ g: "Studio", ico: "evidence", label: "Open Evidence", run: () => openGlobal("evidence") });
+  if (S.csrf) it.push({ g: "Studio", ico: "signout", label: "Sign out of Studio", run: () => guard(signOut) });
   it.push({ g: "View", ico: "panel", label: "Toggle inspector", run: () => toggleInspector($("inspectorBtn")) });
   for (const t of ["preview", "files", "changes", "terminal", "logs"]) it.push({ g: "View", ico: "panel", label: `Inspector: ${t[0].toUpperCase() + t.slice(1)}`, run: () => openInspector(t, $("inspectorBtn")) });
   if (S.project) it.push({ g: "Action", ico: "users", label: "Roundtable history", run: async () => { await setTab("artifacts"); const el = $("rtHistory"); if (el) el.scrollIntoView({ block: "start" }); } });
@@ -1420,6 +1427,7 @@ function wireNav() {
   document.querySelectorAll("#tabs [data-tab]").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
   $("arenaBtn").onclick = () => openArena();
   $("promptBtn").onclick = () => openPromptShaper();
+  $("signOutBtn").onclick = () => guard(signOut);
   $("tabs").addEventListener("keydown", (e) => {
     if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft"].includes(e.key)) return;
     e.preventDefault();
@@ -1440,6 +1448,7 @@ async function bootData() {
     const s = await api("GET", "/api/session");
     S.csrf = s.csrf;
     S.profile = s.profile;
+    $("signOutBtn").hidden = false;
     if (s.reconciled && s.reconciled.length) recovered = `Recovered after restart: ${s.reconciled.length} unfinished task(s) marked ${[...new Set(s.reconciled.map((r) => r.to))].join(", ")}. Nothing was replayed automatically.`;
   } catch (e) {
     $("view").replaceChildren(h("div", { class: "empty welcome" }, h("div", { class: "eico" }, icon("shield")), h("div", { class: "et" }, h("strong", {}, "Sign-in needed"),
@@ -2830,10 +2839,47 @@ async function renderChat() {
     let save = null;
     if (m.role === "assistant" && m.status === "generated") {
       save = h("button", { type: "button", class: "linkish msave", "aria-label": "Save this answer to the project" }, icon("bookmark", "sm"), "Save");
+      const key = ["aesop.save", S.profile, pid, m.id].join(".");
+      const path = "/api/projects/" + pid + "/artifacts";
+      const answer = { kind: "chat_answer", title: Array.from(m.content.slice(0, 120)).slice(0, 60).join(""), content: m.content, source_ref: m.id };
+      const matches = a => a && a.id && a.project_id === pid && Object.keys(answer).every(k => a[k] === answer[k]);
+      let pending = false;
+      function setPending(on) {
+        pending = on;
+        save.lastChild.textContent = on ? "Check save" : "Save";
+        save.setAttribute("aria-label", on ? "Check saved answer" : "Save this answer to the project");
+        try { if (on) sessionStorage.setItem(key, "1"); else sessionStorage.removeItem(key); } catch { /* Current view still remembers. */ }
+      }
+      try { if (sessionStorage.getItem(key)) setPending(true); } catch { /* Tab storage unavailable. */ }
       save.onclick = async () => {
-        if (save.disabled) return; save.disabled = true;
-        try { await guard(async () => { const a = await api("POST", `/api/projects/${pid}/artifacts`, { kind: "chat_answer", title: m.content.slice(0, 60), content: m.content, source_ref: m.id }); S.preview = a && a.id; banner("Saved to project.", "ok"); if (S.itab === "preview") renderInspector(); }); }
-        finally { save.disabled = false; }
+        if (save.disabled) return;
+        save.disabled = true;
+        let confirmed = false;
+        try {
+          const checking = pending;
+          setPending(true);
+          try {
+            const a = checking ? (await api("GET", path)).find(matches) : await api("POST", path, answer);
+            if (checking && !a) {  // The save never landed. Saving again is safe: the server keeps one copy.
+              setPending(false);
+              throw new Error("This answer was not saved. You can save it again.");
+            }
+            if (!matches(a)) throw new Error("Unconfirmed");
+            confirmed = true;
+            setPending(false);
+            save.lastChild.textContent = "Saved";
+            save.setAttribute("aria-label", "Answer saved");
+            if (S.project?.id === pid && save.isConnected) {
+              S.preview = a.id;
+              banner("Saved to project.", "ok");
+              if (S.itab === "preview") renderInspector();
+            }
+          } catch (e) {
+            if (!checking && [400, 401, 403, 404, 422].includes(e.status)) setPending(false);
+            if (S.project?.id === pid && save.isConnected)
+              banner(pending ? "Save unconfirmed. Keep editing separately and use Check save before saving again." : e.message, "bad");
+          }
+        } finally { save.disabled = confirmed; }
       };
     }
     return h("article", { class: "msg " + m.role },
