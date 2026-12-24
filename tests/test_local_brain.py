@@ -205,14 +205,6 @@ class LocalBrain(unittest.TestCase):
         sentences = ["It may rain.", "The long road to the old mill was closed all day because of rain.", "Rain again.", "No news."]
         self.assertIn("message, 4 lines: rain 3", self.ask("[user]\nHow many mention rain?\n" + "\n".join(sentences))[0])
 
-    def test_a_count_of_nothing_is_tried_once_more(self):
-        listed = "[user]\nHow many failed?\na ok\nb ok\nc ok"
-        answer, log = self.ask(listed, FAKE_CODE="print('failed: 0')")
-        self.assertEqual(log, ["write", "run:js"] * 2)
-        self.assertIn("It printed:\nfailed: 0\n", answer)  # it really is nothing
-        self.assertIn("Finding nothing is suspicious", (self.brain / "asked.txt").read_text(encoding="utf-8"))
-        self.assertEqual(self.ask(listed, FAKE_CODE="print('failed 0 of 3')")[1], ["write", "run:js"])
-
     def test_the_program_gets_the_message_exactly_and_its_files(self):
         prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'
         more = "\nprint(ascii([TEXT, QUESTION, FILES, open(next(iter(FILES)), encoding='utf-8').read()]))"

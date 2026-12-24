@@ -248,9 +248,6 @@ def _chat(prompt: str) -> str:
             how = KINDS[kind]
             if how == "run":
                 finished, code, output = _settle(engine, prompt, kind)
-                if finished and kind == "compute" and re.search(r"\b0\b", output) and not re.search(r"[1-9]", output):
-                    # It guessed the shape of a line wrong, got 0, and then counted by hand. A true 0 comes out again.
-                    finished, output = False, output + "\nFinding nothing is suspicious: check each condition against a real line."
                 if not finished and time.monotonic() - began < RETRY_WITHIN:
                     finished, code, output = _settle(engine, prompt, kind, "\n\n[Your last program failed. Correct it; an "
                                                      f"assert may expect the wrong thing.]\n{code[:1500]}\n{output}")
