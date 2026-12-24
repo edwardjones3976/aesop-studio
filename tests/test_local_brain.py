@@ -35,7 +35,7 @@ class ApprovalsClient:
                     {"provider": "p@x", "standing": "clean", "strikes": 0, "note": "SECRET-NOTE"}], "recent_events": []}}
 """,
     "engine.py": """
-import io, os, urllib.error
+import io, json, os, urllib.error
 from pathlib import Path
 LOG = Path(__file__).with_name("log.txt")
 def log(word):
@@ -45,11 +45,38 @@ class DualGpuBrainEngine:
     def health(self): return {"ok": bool(os.environ.get("FAKE_BUSY"))}
     def start(self): log("start")
     def stop(self): log("stop")
-    def chat(self, messages, *, max_tokens):
-        if os.environ.get("FAKE_LONG"):
+    def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
+        text = messages[1]["content"]
+        if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and "<ran_code>" in text):
             raise urllib.error.HTTPError("http://127.0.0.1", 400, "Bad Request", {}, io.BytesIO())
+        if json_schema:
+            allowed = json_schema["properties"]["how"]["enum"]
+            log("plan:" + ",".join(allowed))
+            how = os.environ.get("FAKE_HOW", "plain")
+            return {"content": json.dumps({"how": how if how in allowed else allowed[0], "code": "print(6 * 7)"})}
+        if enable_thinking:
+            log("think")
+            if os.environ.get("FAKE_THOUGHT_TOO_LONG"): return {"content": "", "finish_reason": "length"}
         return {"content": "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
                 "finish_reason": os.environ.get("FAKE_FINISH", "stop")}
+""",
+    # Runs the command's Python program here, so the test covers the quoting and what the program is given.
+    "room_agent.py": """
+import json, os, shlex, subprocess, sys
+from LocalBrain.engine import log
+class Client:
+    def room_code(self, code, *, lang):
+        log("run:" + lang)
+        if os.environ.get("FAKE_DESK_OFF"): raise ConnectionRefusedError("down")
+        call = json.loads(code.removeprefix("return await shell.run(").removesuffix(");"))
+        assert call["cwd"] == "/tmp" and "ulimit" in call["cmd"]
+        program = shlex.split(call["cmd"])[-1] + os.environ.get("FAKE_MORE", "")
+        ran = subprocess.run([sys.executable, "-I", "-c", program], capture_output=True, text=True, encoding="utf-8")
+        return {"result": {"result": {"backend": os.environ.get("FAKE_BACKEND", "docker-shell"), "exit_code": ran.returncode,
+                                      "stdout": ran.stdout, "stderr": ran.stderr}}}
+def make_agent_room_client(agent):
+    assert agent.agent_id == "lb-brain"
+    return Client()
 """,
 }
 
@@ -83,7 +110,7 @@ class LocalBrain(unittest.TestCase):
         answer = out.read_text(encoding="utf-8")
         self.assertIn("Caf\u00e9: na\u00efve? | You are lb-brain", answer)
         self.assertIn("lb-coder (Coder)", answer)
-        self.assertEqual(self.log(), ["lb-brain", "start", "stop"])
+        self.assertEqual(self.log(), ["lb-brain", "start", "plan:plain,run,think", "stop"])
 
         proc = self.run_client("chat", str(out), prompt="x", FAKE_FINISH="length")
         self.assertIn("length limit", out.read_text(encoding="utf-8"))
@@ -93,6 +120,50 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("too long for Local Brain", proc.stderr)
         self.assertEqual(self.log()[-2:], ["start", "stop"])
         self.assertFalse(out.exists())
+
+    def ask(self, prompt, **env):
+        """(answer, what happened) for one question."""
+        (self.brain / "log.txt").unlink(missing_ok=True)
+        out = self.tmp / "answer.txt"
+        proc = self.run_client("chat", str(out), prompt=prompt, **env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log()
+        self.assertEqual((log[:2], log[-1]), (["lb-brain", "start"], "stop"))
+        return out.read_text(encoding="utf-8"), log[2:-1]
+
+    def test_counting_what_it_was_given_always_runs_code(self):
+        listed = "[user]\nHow many of these passed?\na PASSED\nb FAILED\nc PASSED"
+        answer, log = self.ask(listed)
+        self.assertEqual(log, ["plan:run", "run:js"])  # never the python lane, where Desk Code's own tools are in reach
+        self.assertIn("It printed:\n42\n", answer)
+        self.assertTrue(answer.endswith("[Brain ran code in Desk Code before answering.]"), answer)
+        self.assertEqual(self.ask('<file name="a.txt">\nx\n</file>\n\n[user]\ncount the lines')[1][0], "plan:run")
+        earlier = "[user]\nhow many?\n1\n2\n3\n\n[assistant]\n3\n\n[user]\nthanks"
+        self.assertEqual(self.ask(earlier), (mock.ANY, ["plan:plain,run,think"]))
+
+    def test_the_program_gets_the_message_exactly_and_its_files(self):
+        prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'
+        more = "\nprint(ascii([TEXT, QUESTION, FILES]))"
+        answer, _ = self.ask(prompt, FAKE_HOW="run", FAKE_MORE=more)
+        want = [prompt, 'It\'s "this"; $(echo no)', {"it's.txt": '1 $HOME `x` \\n "q"\ncaf\u00e9'}]
+        self.assertIn(ascii(want), answer)
+
+    def test_an_answer_that_could_not_be_checked_says_so(self):
+        for env in ({"FAKE_DESK_OFF": "1"}, {"FAKE_MORE": "\nraise SystemExit(3)"}, {"FAKE_BACKEND": "host"}):
+            with self.subTest(env=env):
+                answer, log = self.ask("x", FAKE_HOW="run", **env)
+                self.assertEqual(log, ["plan:plain,run,think", "run:js", "plan:run", "run:js"])  # one more try
+                self.assertNotIn("<ran_code>\n", answer)
+                self.assertTrue(answer.endswith("Double-check any numbers in it.]"), answer)
+        answer, _ = self.ask("x", FAKE_HOW="run", FAKE_NO_ROOM="1")
+        self.assertNotIn("<ran_code>\n", answer)
+        self.assertTrue(answer.endswith("Double-check any numbers in it.]"), answer)
+
+    def test_hard_questions_get_thought_and_always_an_answer(self):
+        self.assertEqual(self.ask("x", FAKE_HOW="think")[1], ["plan:plain,run,think", "think"])
+        answer, _ = self.ask("x", FAKE_HOW="think", FAKE_THOUGHT_TOO_LONG="1")
+        self.assertIn("x | You are lb-brain", answer)
+        self.assertEqual(self.ask("x" * 6_001, FAKE_HOW="think")[1], ["plan:plain,run,think"])  # no room to think
 
     def test_a_job_that_is_already_running_is_left_alone(self):
         proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1")
