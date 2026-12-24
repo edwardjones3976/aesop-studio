@@ -31,6 +31,8 @@ RETRY_WITHIN = 60             # seconds since the start; a later second try coul
 MAX_CODE_OUTPUT = 2_000      # characters of a program's output that Brain gets to read
 MISMATCH = "\n\n[Brain ran code in Desk Code, but not every number here came from it, so double-check them.]"
 UNCHECKED = "\n\n[Brain could not run code to check this answer, so double-check it.]"
+ZERO = "\n\n[Brain ran code in Desk Code and it found 0. That can also mean the program missed something, so double-check it.]"
+PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
 SORT = (
@@ -44,8 +46,9 @@ SORT = (
 WRITE = (
     "Write a short Python 3.12 program that settles the latest user message. Reply with JSON: code. Use the standard "
     "library only; there is no internet and nothing from the owner's PC. The data is already loaded, so never copy it "
-    "into the program. QUESTION is the latest message as text, DATA is QUESTION without the line that asks, FILES is a "
-    "dict of attached file name to text, and TEXT is everything. For example: for line in DATA.splitlines(): ...\n"
+    "into the program. DATA is the list to work on: the latest message without the line that asks, or the attached file "
+    "when the message holds no list. FILES is a dict of attached file name to text, QUESTION is the latest message, "
+    "and TEXT is everything. With several files DATA is empty, so read them from FILES by name. For example: for line in DATA.splitlines(): ...\n"
     "Count in DATA or FILES, never in QUESTION, because the request's own wording is not data. DATA can still hold an "
     "introduction, so match the shape of whole data lines, and compare whole words ('paid' is also inside 'unpaid'). Print each result with a label. Print only what the "
     "program worked out, and never assert a number you worked out yourself. Use assert only to test code: include that "
@@ -133,7 +136,7 @@ def _kind(engine, prompt: str) -> str:
     question = prompt.rsplit("[user]\n", 1)[-1]
     counting = COUNTING.search(question)
     if counting and ("<file " in prompt or question.strip().count("\n") > 1
-                     or re.search(r'[:"\u201c]', question[counting.end():])):
+                     or re.search(r':|["\u201d]\W*$', question[counting.end():])):  # not: count the photos in my "Trip" folder
         return "compute"
     return _reply(engine, SORT, prompt, "kind", {"type": "string", "enum": list(KINDS)}) or "other"
 
@@ -150,7 +153,20 @@ def _shown(prompt: str) -> str:
     return re.sub(r"(<file [^>]*>\n)(.*?)(\n</file>)", lambda m: m[1] + cut(m[2]) + m[3], before, flags=re.S) + mark + cut(question)
 
 
+def _files(prompt: str) -> list[tuple[str, str]]:
+    return re.findall(r'<file name="([^"]*)"[^>]*>\n(.*?)\n</file>', prompt, re.S)
+
+
 def _data(prompt: str) -> str:
+    """The list the question is about. A question about an attached file once got only itself here, so Brain's program
+    found nothing to count and said 0. With several files it is empty: only the program can tell which one is meant."""
+    message, files = _message(prompt), _files(prompt)
+    if not files or sum(1 for line in message.split("\n") if line.strip()) > 3:
+        return message
+    return files[0][1] if len(files) == 1 else ""
+
+
+def _message(prompt: str) -> str:
     """The latest message without the lines that ask or introduce: "How many are ready?" above a list was itself
     counted as ready."""
     lines = prompt.rsplit("[user]\n", 1)[-1].strip().split("\n")
@@ -171,9 +187,8 @@ def _data(prompt: str) -> str:
 
 def _tally(prompt: str) -> str:
     """How many lines hold each repeated word, worked out here, because the programs Brain writes miscount too."""
-    texts = [("message", _data(prompt))] + re.findall(r'<file name="([^"]*)"[^>]*>\n(.*?)\n</file>', prompt, re.S)
     found = []
-    for name, text in texts:
+    for name, text in [("message", _message(prompt)), *_files(prompt)]:
         lines = [line for line in text.split("\n") if line.strip()]
         words = Counter(w for line in lines for w in set(re.findall(r"[^\W\d_][\w'-]*", line.lower())))
         repeated = [f"{word} {n}" for word, n in words.most_common(25) if n > 1]
@@ -199,6 +214,8 @@ def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str
         return False, code, "It copied the part of the data you were shown. Read all of it from DATA or FILES instead."
     if shown != prompt and not re.search(r"\b(DATA|QUESTION|FILES|TEXT)\b|\bopen\(", code):
         return False, code, "It did not read the data, and you were shown only part of it. Loop over DATA or FILES."
+    if kind == "compute" and not _data(prompt) and re.search(r"\bDATA\b", code):
+        return False, code, "DATA is empty, because several files are attached. Read the right ones from FILES by name."
     if kind == "code" and not re.search(r"^\s*assert ", code, re.M):
         return False, code, "It tested nothing. Add assert lines after the code."
     finished, output = _run_code(code, prompt)
@@ -295,6 +312,10 @@ def _chat(prompt: str) -> str:
         request = prompt.rsplit("[user]\n", 1)[-1].replace(_data(prompt), "")
         if not _from_code(text, output, tally, request):
             note = MISMATCH
+        elif re.search(r"(?<![\d.])0(?!\.?\d)", output):  # it cannot tell "none" from "my pattern never matched"
+            note = ZERO
+    if kind == "compute" and re.search(r'^<file [^>]* truncated="', prompt, re.M):  # Studio cuts files at 6,000 characters
+        note += PARTIAL
     return text + ("\n\n[The answer stopped at Local Brain's length limit.]" if reply["finish_reason"] == "length" else "") + note
 
 

@@ -144,11 +144,13 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(self.ask('<file name="a.txt">\nx\n</file>\n\n[user]\ncount the lines')[1][0], "write")
         earlier = "[user]\nhow many?\n1\n2\n3\n\n[assistant]\n3\n\n[user]\nthanks"
         self.assertEqual(self.ask(earlier), (mock.ANY, ["sort"]))
-        self.assertEqual(self.ask("[user]\nHow many times is e in: the sea")[1][0], "write")
+        for given in ("How many times is e in: the sea", 'How many times is e in "the sea"?'):
+            self.assertEqual(self.ask("[user]\n" + given)[1][0], "write")
 
     def test_only_what_a_program_can_settle_runs_code(self):
         # Brain once "ran" a program that printed "0 files in Downloads" and "lb-coder fixed it", and believed it.
-        for nothing_given in ("How many files are in my Downloads folder?", "Run the checks: how many passed?"):
+        for nothing_given in ("How many files are in my Downloads folder?", "Run the checks: how many passed?",
+                              'Count the photos in my "Holiday 2026" folder.'):
             self.assertEqual(self.ask("[user]\n" + nothing_given)[1], ["sort"])
         for kind, log in (("other", ["sort"]), ("puzzle", ["sort", "think"]), ("compute", ["sort", "write", "run:js"])):
             with self.subTest(kind=kind):
@@ -192,6 +194,28 @@ class LocalBrain(unittest.TestCase):
                 self.assertIn("It printed:\nready 3\n", self.ask("[user]\n" + "\n".join(listed), FAKE_CODE=count)[0])
         self.assertIn("ready 1\n", self.ask("[user]\nHow many are ready: ready, lost", FAKE_CODE=count)[0])  # all on one line
 
+    def test_a_question_about_an_attached_file_gets_the_file(self):
+        # Brain once said 0 of 26 away games were won: its program looped over a DATA that held only the question.
+        def attached(name, wins):
+            return f'<file name="{name}" sha256="ab">\nplace,us,them\n' + "away,3,1\n" * wins + "home,1,2\n</file>\n\n"
+        wins = "print('wins', sum(line.startswith('away') for line in DATA.splitlines()))"
+        for ask in ("How many away games did we win?", "Here are our scores.\n\nHow many away games did we win?\n\nThanks!"):
+            with self.subTest(ask=ask):
+                answer, log = self.ask(attached("a.csv", 10) + "[user]\n" + ask, FAKE_CODE=wins)
+                self.assertIn("It printed:\nwins 10\n", answer)
+                self.assertIn("a.csv, 12 lines: away 10", answer)
+                self.assertEqual(log, ["write", "run:js"])
+        cut = attached("a.csv", 10).replace(' sha256="ab"', ' sha256="ab" truncated="99 of 200 chars"')
+        self.assertTrue(self.ask(cut + "[user]\nHow many away games?", FAKE_CODE=wins)[0].endswith("only the start of it.]"))
+        listed = attached("a.csv", 10) + "[user]\nHow many of these are away?\naway\nhome\naway\nhome"
+        self.assertIn("It printed:\nwins 2\n", self.ask(listed, FAKE_CODE=wins)[0])  # the message has its own list
+        both = attached("a.csv", 10) + attached("b.csv", 4) + "[user]\nHow many away games are in b.csv?"
+        answer, log = self.ask(both, FAKE_CODE=wins)
+        self.assertEqual(log, ["write", "write"])  # not worth running: it would count nothing, or both files
+        self.assertTrue(answer.endswith("so double-check it.]"), answer)
+        named = wins.replace("DATA", "FILES['b.csv']")
+        self.assertIn("It printed:\nwins 4\n", self.ask(both, FAKE_CODE=named)[0])
+
     def test_brain_gets_an_exact_tally_and_must_read_the_data(self):
         rows = [f"- bill {i} {'paid' if i % 4 == 0 else 'unpaid'}" for i in range(40)]
         listed = "[user]\nCount the paid bills.\n" + "\n".join(rows)
@@ -204,6 +228,13 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("yes 20", answer)
         sentences = ["It may rain.", "The long road to the old mill was closed all day because of rain.", "Rain again.", "No news."]
         self.assertIn("message, 4 lines: rain 3", self.ask("[user]\nHow many mention rain?\n" + "\n".join(sentences))[0])
+
+    def test_a_count_of_nothing_says_to_check_it(self):
+        listed = "[user]\nHow many are lost?\na ready\nb ready\nc ready"
+        for printed, warned in (("lost 0", True), ("0 lost, 3 ready", True), ("lost 10", False), ("total 20.0", False), ("share 0.5", False)):
+            with self.subTest(printed=printed):
+                answer = self.ask(listed, FAKE_CODE=f"len(DATA); print({printed!r})", FAKE_ANSWER="Done.")[0]
+                self.assertEqual(answer.endswith("so double-check it.]"), warned, answer)
 
     def test_the_program_gets_the_message_exactly_and_its_files(self):
         prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'
