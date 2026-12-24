@@ -31,6 +31,7 @@ RETRY_WITHIN = 60             # seconds since the start; a later second try coul
 MAX_CODE_OUTPUT = 2_000      # characters of a program's output that Brain gets to read
 MISMATCH = "\n\n[Brain ran code in Desk Code, but not every number here came from it, so double-check them.]"
 UNCHECKED = "\n\n[Brain could not run code to check this answer, so double-check it.]"
+ZERO = "\n\n[Brain ran code in Desk Code and it found 0. That can also mean the program missed something, so double-check it.]"
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -135,7 +136,7 @@ def _kind(engine, prompt: str) -> str:
     question = prompt.rsplit("[user]\n", 1)[-1]
     counting = COUNTING.search(question)
     if counting and ("<file " in prompt or question.strip().count("\n") > 1
-                     or re.search(r'[:"\u201c]', question[counting.end():])):
+                     or re.search(r':|["\u201d]\W*$', question[counting.end():])):  # not: count the photos in my "Trip" folder
         return "compute"
     return _reply(engine, SORT, prompt, "kind", {"type": "string", "enum": list(KINDS)}) or "other"
 
@@ -311,6 +312,8 @@ def _chat(prompt: str) -> str:
         request = prompt.rsplit("[user]\n", 1)[-1].replace(_data(prompt), "")
         if not _from_code(text, output, tally, request):
             note = MISMATCH
+        elif re.search(r"(?<![\d.])0(?!\.?\d)", output):  # it cannot tell "none" from "my pattern never matched"
+            note = ZERO
     if kind == "compute" and re.search(r'^<file [^>]* truncated="', prompt, re.M):  # Studio cuts files at 6,000 characters
         note += PARTIAL
     return text + ("\n\n[The answer stopped at Local Brain's length limit.]" if reply["finish_reason"] == "length" else "") + note

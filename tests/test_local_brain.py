@@ -144,11 +144,13 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(self.ask('<file name="a.txt">\nx\n</file>\n\n[user]\ncount the lines')[1][0], "write")
         earlier = "[user]\nhow many?\n1\n2\n3\n\n[assistant]\n3\n\n[user]\nthanks"
         self.assertEqual(self.ask(earlier), (mock.ANY, ["sort"]))
-        self.assertEqual(self.ask("[user]\nHow many times is e in: the sea")[1][0], "write")
+        for given in ("How many times is e in: the sea", 'How many times is e in "the sea"?'):
+            self.assertEqual(self.ask("[user]\n" + given)[1][0], "write")
 
     def test_only_what_a_program_can_settle_runs_code(self):
         # Brain once "ran" a program that printed "0 files in Downloads" and "lb-coder fixed it", and believed it.
-        for nothing_given in ("How many files are in my Downloads folder?", "Run the checks: how many passed?"):
+        for nothing_given in ("How many files are in my Downloads folder?", "Run the checks: how many passed?",
+                              'Count the photos in my "Holiday 2026" folder.'):
             self.assertEqual(self.ask("[user]\n" + nothing_given)[1], ["sort"])
         for kind, log in (("other", ["sort"]), ("puzzle", ["sort", "think"]), ("compute", ["sort", "write", "run:js"])):
             with self.subTest(kind=kind):
@@ -226,6 +228,13 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("yes 20", answer)
         sentences = ["It may rain.", "The long road to the old mill was closed all day because of rain.", "Rain again.", "No news."]
         self.assertIn("message, 4 lines: rain 3", self.ask("[user]\nHow many mention rain?\n" + "\n".join(sentences))[0])
+
+    def test_a_count_of_nothing_says_to_check_it(self):
+        listed = "[user]\nHow many are lost?\na ready\nb ready\nc ready"
+        for printed, warned in (("lost 0", True), ("0 lost, 3 ready", True), ("lost 10", False), ("total 20.0", False), ("share 0.5", False)):
+            with self.subTest(printed=printed):
+                answer = self.ask(listed, FAKE_CODE=f"len(DATA); print({printed!r})", FAKE_ANSWER="Done.")[0]
+                self.assertEqual(answer.endswith("so double-check it.]"), warned, answer)
 
     def test_the_program_gets_the_message_exactly_and_its_files(self):
         prompt = '<file name="it\'s.txt" sha256="ab">\n1 $HOME `x` \\n "q"\ncaf\u00e9\n</file>\n\n[user]\nIt\'s "this"; $(echo no)'
