@@ -1,6 +1,7 @@
 """The Local Brain page and route, against a stand-in Local Brain: nothing here needs the real one or a graphics card."""
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,8 @@ from aesop_studio import ledger, local_brain_client, providers
 from aesop_studio.server import Handler
 from aesop_studio.store import Store
 
+TS_CODE = "export function rank(b: Bid): number {\n  return b.level * 3;\n}\n"
+TS_TESTS = TS_CODE + "".join(f"expectSame(rank({{ level: {n} }}), {n * 3}, 'level {n}');\n" for n in (1, 2, 3))
 FAKE = {
     "__init__.py": "",
     "agents_registry.py": """
@@ -41,9 +44,13 @@ LOG = Path(__file__).with_name("log.txt")
 def log(word):
     with LOG.open("a") as f: f.write(word + " ")
 class DualGpuBrainEngine:
-    def __init__(self, *, provider): log(provider)
+    def __init__(self, *, provider):
+        log(provider)
+        self.cfg = {"dual_gpu_args": ["-ngl", "99", "-c", "6144", "-b", "512"]}
     def health(self): return {"ok": bool(os.environ.get("FAKE_BUSY"))}
-    def start(self): log("start")
+    def start(self):
+        log("start")
+        LOG.with_name("loaded.txt").write_text(" ".join(self.cfg["dual_gpu_args"]))
     def stop(self): log("stop")
     def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
         text = messages[1]["content"]
@@ -54,6 +61,7 @@ class DualGpuBrainEngine:
                 log("sort")
                 return {"content": json.dumps({"kind": os.environ.get("FAKE_KIND", "other")})}
             log("write")
+            LOG.with_name("told.txt").write_text(messages[0]["content"], encoding="utf-8")
             LOG.with_name("asked.txt").write_text(text, encoding="utf-8")
             return {"content": json.dumps({"code": os.environ.get("FAKE_CODE", "print(6 * 7)")})}
         if enable_thinking:
@@ -65,11 +73,18 @@ class DualGpuBrainEngine:
     # Runs the command's Python program here, so the test covers the quoting and what the program is given.
     "room_agent.py": """
 import json, os, shlex, subprocess, sys
-from LocalBrain.engine import log
+from LocalBrain.engine import LOG, log
 class Client:
     def room_code(self, code, *, lang):
         log("run:" + lang)
         if os.environ.get("FAKE_DESK_OFF"): raise ConnectionRefusedError("down")
+        if code.startswith("const SOURCE = "):  # TypeScript; what the container would answer comes from the test
+            log("ts")
+            source, end = json.JSONDecoder().raw_decode(code.removeprefix("const SOURCE = "))
+            LOG.with_name("source.txt").write_text(source, encoding="utf-8")
+            LOG.with_name("wrapper.txt").write_text(code.removeprefix("const SOURCE = ")[end:], encoding="utf-8")
+            ran = {"code": 0, "out": "All 3 checks passed.", "err": "", "late": False}
+            return {"backend": os.environ.get("FAKE_BACKEND", "docker-js"), "result": {**ran, **json.loads(os.environ.get("FAKE_RAN", "{}"))}}
         call = json.loads(code.removeprefix("return await shell.run(").removesuffix(");"))
         assert call["cwd"] == "/tmp" and "ulimit" in call["cmd"]
         program = shlex.split(call["cmd"])[-1] + os.environ.get("FAKE_MORE", "")
@@ -254,6 +269,50 @@ class LocalBrain(unittest.TestCase):
         answer, _ = self.ask("x", FAKE_KIND="compute", FAKE_NO_ROOM="1")
         self.assertNotIn("<ran_code>\n", answer)
         self.assertTrue(answer.endswith("so double-check it.]"), answer)
+
+    def test_typescript_is_tested_as_it_is(self):
+        fix = "[user]\nFix rank in bids.ts:\n" + TS_CODE
+        answer, log = self.ask(fix, FAKE_KIND="code", FAKE_CODE=TS_TESTS)
+        self.assertEqual(log, ["sort", "write", "run:js", "ts"])
+        self.assertIn("It printed:\nAll 3 checks passed.\n", answer)
+        self.assertTrue(answer.endswith("[Brain ran code in Desk Code before answering.]"), answer)
+        self.assertIn("TypeScript program that tests", (self.brain / "told.txt").read_text(encoding="utf-8"))
+        self.assertTrue((self.brain / "source.txt").read_text(encoding="utf-8").endswith(TS_TESTS))
+        self.assertEqual(self.ask(fix, FAKE_KIND="code", FAKE_CODE=TS_CODE)[1], ["sort", "write", "write"])  # tested too little
+        for env in ({"FAKE_BACKEND": "host"}, {"FAKE_DESK_OFF": "1"}, {"FAKE_RAN": '{"code": 1, "out": "FAILED level 1"}'}):
+            with self.subTest(env=env):
+                self.assertTrue(self.ask(fix, FAKE_KIND="code", FAKE_CODE=TS_TESTS, **env)[0].endswith("so double-check it.]"))
+        python = self.ask("[user]\nWrite a Python function like rank in bids.ts", FAKE_KIND="code", FAKE_CODE="assert 1 == 1")
+        self.assertNotIn("ts", python[1])
+
+    def test_what_typescript_does_is_found_by_running_it(self):
+        asks = "[user]\nWhat does rank give for level 4? From bids.ts:\n" + TS_CODE
+        prints = {"FAKE_KIND": "compute", "FAKE_CODE": TS_CODE + "console.log('rank', rank({ level: 4 }));"}
+        answer, log = self.ask(asks, FAKE_ANSWER="12", FAKE_RAN='{"out": "rank 12"}', **prints)
+        self.assertEqual((answer, log), ("12\n\n[Brain ran code in Desk Code before answering.]", ["sort", "write", "run:js", "ts"]))
+        self.assertIn("finds out by running that code", (self.brain / "told.txt").read_text(encoding="utf-8"))
+        self.assertIn("not every number here came from it", self.ask(asks, FAKE_ANSWER="13", FAKE_RAN='{"out": "rank 12"}', **prints)[0])
+        self.assertEqual(self.ask(asks, FAKE_ANSWER="0", FAKE_RAN='{"out": "rank 0"}', **prints)[0],
+                         "0\n\n[Brain ran code in Desk Code before answering.]")  # a result of 0 is not a count that missed
+        self.assertNotIn("ts", self.ask("[user]\nHow many functions are in bids.ts?\n" + TS_CODE, FAKE_KIND="compute")[1])
+
+    def test_a_larger_context_is_loaded_for_this_answer_only(self):
+        self.ask("x")
+        self.assertEqual((self.brain / "loaded.txt").read_text(), "-ngl 99 -c 12288 -b 512")
+
+    @unittest.skipUnless(shutil.which("node") and Path("/.dockerenv").exists(), "needs Node inside a container")
+    def test_the_typescript_runner_itself(self):
+        def run(code):
+            self.ask("[user]\nFix rank in bids.ts:\n" + TS_CODE, FAKE_KIND="code", FAKE_CODE=code)
+            program = "const r = await (async () => {const SOURCE = " + json.dumps((self.brain / "source.txt").read_text(encoding="utf-8")) \
+                + (self.brain / "wrapper.txt").read_text(encoding="utf-8") + "})(); console.log(JSON.stringify(r));"
+            proc = subprocess.run(["node", "--input-type=module", "-e", program], capture_output=True, text=True, timeout=30)
+            return json.loads(proc.stdout)
+        self.assertEqual(run(TS_TESTS)["out"].strip(), "All 3 checks passed.")
+        wrong = run(TS_TESTS.replace("3, 'level 1'", "4, 'level 1'"))
+        self.assertEqual((wrong["code"], wrong["out"].strip()), (1, "FAILED level 1: got 3, wanted 4"))
+        self.assertIn("ERR_ACCESS_DENIED", run("import fs from 'node:fs';\nfs.readFileSync('/etc/passwd');\n" + TS_TESTS)["err"])
+        self.assertIn("ERR_ACCESS_DENIED", run("import { spawnSync } from 'node:child_process';\nspawnSync('ls');\n" + TS_TESTS)["err"])
 
     def test_hard_questions_get_thought_and_always_an_answer(self):
         self.assertEqual(self.ask("x", FAKE_KIND="puzzle")[1], ["sort", "think"])
