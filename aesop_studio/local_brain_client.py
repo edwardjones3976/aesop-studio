@@ -10,6 +10,7 @@ Before it answers, Brain names the kind of question. That decides whether it ans
 program first, or thinks longer.
 Its program runs in Desk Code's offline container: no network, no files from this PC and none of Desk Code's own
 tools, which is why it goes through shell.run there and never through the Python lane, where those tools are in reach.
+TypeScript and JavaScript run there as they are, in a second Node with no files, programs or pipes in reach.
 """
 from __future__ import annotations
 
@@ -23,11 +24,13 @@ import urllib.error
 from collections import Counter
 from pathlib import Path
 
-MAX_ANSWER_TOKENS = 1536  # Local Brain's context is 6,144 tokens for question and answer together
+CONTEXT = 12_288          # tokens for question, program and answer together; Local Brain's own setting is 6,144
+MAX_ANSWER_TOKENS = 2048
+MAX_PROGRAM_TOKENS = 3072  # the program that works out or tests an answer
 MAX_PROMPT = 12_000       # characters; refused before the model is loaded
 MAX_THINKING_TOKENS = 3000   # thought and answer together, about a minute
 MAX_THINKING_PROMPT = 6_000  # characters; a longer question leaves too little room to think
-RETRY_WITHIN = 60             # seconds since the start; a later second try could outlast Studio's time limit
+RETRY_WITHIN = 120            # seconds since the start; a later second try could outlast Studio's time limit
 MAX_CODE_OUTPUT = 2_000      # characters of a program's output that Brain gets to read
 MISMATCH = "\n\n[Brain ran code in Desk Code, but not every number here came from it, so double-check them.]"
 UNCHECKED = "\n\n[Brain could not run code to check this answer, so double-check it.]"
@@ -57,6 +60,60 @@ NEXT = {  # comes last, or "reply with only the function" in the message wins an
     "compute": "\n\n[Write the program that works this out from DATA or FILES.]",
     "code": "\n\n[Write the program that tests your code: the code itself, then at least three assert lines, then a print "
             "that says they passed. The owner gets the code alone later.]"}
+WEB_CODE = re.compile(r"\b(type|java)script\b|\b[\w-]+\.(ts|tsx|mts|js|jsx|mjs)\b|```(ts|js|typescript|javascript)\b", re.I)
+WRITE_WEB = (
+    "Write a TypeScript program that tests your answer to the latest user message. Reply with JSON: code. It runs in "
+    "Node 22 with the types removed and not checked. There is no internet, no package, no JSX and no file. Never import "
+    "the project's own files: copy in the types, constants and functions the tests need from the message, exactly as "
+    "they are written there, and leave out the rest. expectSame(got, want, 'what it tests') already exists, so "
+    "don't write it; it compares whole objects and lists. Put the code that was asked for first, then at least three expectSame lines, one of them an "
+    "edge case. Write no comments. Work out each want from the request, never from what your code returns.")
+NEXT_WEB = ("\n\n[Write the program that tests your code: the code itself, then at least three expectSame lines. The owner gets "
+            "the code alone later.]")
+HAS_CODE = re.compile(r"^\s*(export |async )*(function \w+\s*[(<]|(const|let) \w+[^=\n]*=|(interface|type|class) \w+)", re.M)
+TEXT_COUNT = re.compile(r"\b(how many|how often|count|number of)\b[^?.\n]{0,40}\b(lines?|words?|characters|functions|files|imports|comments|times|occurrences)\b", re.I)
+WRITE_TRACE = (
+    "The latest user message asks what the code in it does with given values. Write a TypeScript program that finds out "
+    "by running that code. Reply with JSON: code. It runs in Node 22 with the types removed and not checked. There is "
+    "no internet, no package and no file. Never import the project's own files: copy in the types, constants and "
+    "functions you need from the message, exactly as they are written there, and never write your own version of "
+    "their rules. Build the values the message describes in the shapes that code expects, with every field it reads. "
+    "Call the code, then console.log each result with a label. Never print a result you worked out yourself.")
+NEXT_TRACE = "\n\n[Write the program that runs the code from the message on the values given there and prints the result.]"
+OWN_CHECK = re.compile(r"^(\s*(?:export )?(?:function|const|let|var) )expectSame\b(?=[^(\n]*\(\s*(?:got|actual|result|received|a)\b[^,\n]*,\s*(?:want|wanted|expected|exp|b)\b)", re.M)
+WEB_SETUP = r'''
+import { isDeepStrictEqual as __same, inspect as __show } from "node:util";
+let __n = 0; const __bad: string[] = [];
+(globalThis as any).expectSame = (got: unknown, want: unknown, what = "check " + (__n + 1)) => {
+  __n++; if (!__same(got, want)) __bad.push(`FAILED ${what}: got ${__show(got, { depth: 4 }).slice(0, 200)}, wanted ${__show(want, { depth: 4 }).slice(0, 200)}`);
+};
+process.on("exit", (code) => {
+  if (__bad.length) console.log(__bad.slice(0, 5).join("\n"));
+  if (!code && __n < __least) console.log("Only " + __n + " expectSame lines ran; at least three must.");
+  if (code || __bad.length || __n < __least) process.exitCode = 1; else if (__n) console.log("All " + __n + " checks passed.");
+});
+'''
+# Runs in Desk Code's JavaScript container, which has no network. That lane's own tools listen on the outer program's
+# pipes, so the inner Node gets no pipe but its own output, and its permission lock stops it from opening others,
+# starting programs, or reading and writing files.
+RUN_WEB = r'''
+const fs = await import("node:fs"), { spawn } = await import("node:child_process");
+if (process.platform !== "linux" || !fs.existsSync("/.dockerenv")) return { refused: "not in a container" };
+const dir = fs.mkdtempSync("/tmp/brain-");
+try {
+  fs.writeFileSync(dir + "/program.mts", SOURCE);
+  return await new Promise((done) => {
+    const p = spawn(process.execPath, ["--no-warnings", "--max-old-space-size=512", "--permission", "--allow-fs-read=" + dir + "/",
+      "--experimental-transform-types", dir + "/program.mts"], { cwd: dir, env: {}, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "", late = false;
+    const clock = setTimeout(() => { late = true; p.kill("SIGKILL"); }, 10000);
+    p.stdout.on("data", (x) => { out = (out + x).slice(-8000); });
+    p.stderr.on("data", (x) => { err = (err + x).slice(0, 8000); });
+    p.on("error", (x) => { clearTimeout(clock); done({ code: 1, out, err: String(x), late }); });
+    p.on("close", (code) => { clearTimeout(clock); done({ code, out, err, late }); });
+  });
+} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+'''
 CODE_SETUP = r'''
 import os, re
 QUESTION = TEXT.rsplit("[user]\n", 1)[-1]
@@ -123,7 +180,7 @@ def _reply(engine, system: str, prompt: str, field: str, spec: dict) -> str:
     """One field of a JSON reply, or "" when it was cut off at the length limit."""
     schema = {"type": "object", "additionalProperties": False, "required": [field], "properties": {field: spec}}
     reply = engine.chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                        max_tokens=MAX_ANSWER_TOKENS, json_schema=schema)
+                        max_tokens=MAX_PROGRAM_TOKENS if field == "code" else MAX_ANSWER_TOKENS, json_schema=schema)
     try:
         return json.loads(reply["content"])[field]
     except (ValueError, KeyError, TypeError):
@@ -206,6 +263,17 @@ def _from_code(answer: str, *sources: str) -> bool:
 
 def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str, str]:
     """(finished, the program, what it printed or why it failed)."""
+    if kind == "trace" or kind == "code" and _is_web(prompt):
+        system, last = (WRITE_TRACE, NEXT_TRACE) if kind == "trace" else (WRITE_WEB, NEXT_WEB)
+        code = _reply(engine, system, prompt + failed + last, "code", {"type": "string"})
+        if not code:
+            return False, "", "It was too long. Copy in less and write a shorter one."
+        if kind == "trace" and "console.log(" not in code:
+            return False, code, "It printed nothing. End with console.log lines."
+        if kind == "code" and len(re.findall(r"\bexpectSame\(", code)) < 3:
+            return False, code, "It tested too little. Add at least three expectSame(got, want, 'what it tests') lines."
+        finished, output = _run_web(code, 3 if kind == "code" else 0)
+        return finished, code, output
     shown = _shown(prompt) if kind == "compute" else prompt
     code = _reply(engine, WRITE, shown + failed + NEXT[kind], "code", {"type": "string"})
     if not code:
@@ -220,6 +288,44 @@ def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str
         return False, code, "It tested nothing. Add assert lines after the code."
     finished, output = _run_code(code, prompt)
     return finished, code, output
+
+
+def _is_web(prompt: str) -> bool:
+    """Whether the code asked for is TypeScript or JavaScript. A question that names Python is not."""
+    question = prompt.rsplit("[user]\n", 1)[-1]
+    return bool(WEB_CODE.search(question) or WEB_CODE.search(prompt)) and not re.search(r"\bpython\b", question, re.I)
+
+
+def _traces(prompt: str) -> bool:
+    """Whether the question is what TypeScript or JavaScript code in the prompt does, not how much text it has."""
+    question = prompt.rsplit("[user]\n", 1)[-1]
+    return bool(HAS_CODE.search(prompt)) and _is_web(prompt) and not TEXT_COUNT.search(question)
+
+
+def _run_web(code: str, least: int = 3) -> tuple[bool, str]:
+    """(finished, what it printed or why not) for a TypeScript program, run as it is."""
+    code = OWN_CHECK.sub(r"\1__own_same", code)  # its own copy would hide the one that counts
+    if least and re.search(r"^\s*(?:export )?(?:function|const|let|var) expectSame\b", code, re.M):
+        return False, "It wrote its own expectSame. Leave that out; expectSame(got, want, 'what it tests') already exists."
+    from LocalBrain.agents_registry import load_registry
+    from LocalBrain.room_agent import make_agent_room_client
+    try:
+        reply = make_agent_room_client(load_registry()["lb-brain"]).room_code(
+            "const SOURCE = " + json.dumps(f"const __least = {least};" + WEB_SETUP + code) + ";" + RUN_WEB, lang="js")
+        ran = reply["result"]
+        if reply["backend"] != "docker-js" or "refused" in ran:
+            return False, "Desk Code did not run it (no container)"
+        printed, problem = ran["out"].strip(), ran["err"].strip()
+        if ran["code"] == 0 and printed:
+            return True, printed[-MAX_CODE_OUTPUT:]
+        if ran["late"]:
+            return False, "It took longer than 10 seconds."
+        if re.search(r"ERR_ACCESS_DENIED|(__dirname|__filename|require) is not defined", problem):
+            return False, "It tried to open a file or start a program. Neither is possible here; test the code itself."
+        problem = "\n".join(line for line in problem.split("\n") if line.strip() and not re.match(r"\s+at |file:|/tmp/|Node\.js v|node:internal|\s+triggerUncaught", line))
+        return False, (printed[-900:] + "\n" + problem[:600]).strip() or "It printed nothing."
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:  # Desk Code is off, or refused the program
+        return False, f"Desk Code did not run it ({type(exc).__name__})"
 
 
 def _run_code(code: str, prompt: str) -> tuple[bool, str]:
@@ -243,6 +349,13 @@ def _run_code(code: str, prompt: str) -> tuple[bool, str]:
         return False, f"Desk Code did not run it ({type(exc).__name__})"
 
 
+def _widen(engine) -> None:
+    """Gives this one load a larger context. Local Brain's own settings file is left as it is."""
+    args = list(engine.cfg["dual_gpu_args"])
+    args[args.index("-c") + 1] = str(CONTEXT)
+    engine.cfg.update(dual_gpu_args=args)
+
+
 def _chat(prompt: str) -> str:
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.engine import DualGpuBrainEngine
@@ -258,16 +371,19 @@ def _chat(prompt: str) -> str:
         "Answer in plain language, and say so when you don't know.")
     note = ""
     began = time.monotonic()
+    _widen(engine)
     try:
         engine.start()
         try:
             kind = _kind(engine, prompt)
-            how = KINDS[kind]
+            if kind in ("compute", "puzzle") and _traces(prompt):
+                kind = "trace"
+            how = KINDS.get(kind, "run")
             if how == "run":
                 finished, code, output = _settle(engine, prompt, kind)
                 if not finished and time.monotonic() - began < RETRY_WITHIN:
                     finished, code, output = _settle(engine, prompt, kind, "\n\n[Your last program failed. Correct it; an "
-                                                     f"assert may expect the wrong thing.]\n{code[:1500]}\n{output}")
+                                                     f"assert may expect the wrong thing.]\n{code[:6000 if kind == 'trace' or kind == 'code' and _is_web(prompt) else 1500]}\n{output}")
         except urllib.error.HTTPError as exc:  # no room left to plan in: answer straight away, as before
             if exc.code != 400:
                 raise
@@ -308,11 +424,12 @@ def _chat(prompt: str) -> str:
     text = reply["content"]
     if not text:
         raise ValueError("Local Brain returned no text")
-    if how == "run" and kind == "compute" and note not in ("", UNCHECKED):
-        request = prompt.rsplit("[user]\n", 1)[-1].replace(_data(prompt), "")
+    if how == "run" and kind in ("compute", "trace") and note not in ("", UNCHECKED):
+        request = prompt.rsplit("[user]\n", 1)[-1]
+        request = request if kind == "trace" else request.replace(_data(prompt), "")
         if not _from_code(text, output, tally, request):
             note = MISMATCH
-        elif re.search(r"(?<![\d.])0(?!\.?\d)", output):  # it cannot tell "none" from "my pattern never matched"
+        elif kind == "compute" and re.search(r"(?<![\d.])0(?!\.?\d)", output):  # it cannot tell "none" from "my pattern never matched"
             note = ZERO
     if kind == "compute" and re.search(r'^<file [^>]* truncated="', prompt, re.M):  # Studio cuts files at 6,000 characters
         note += PARTIAL
