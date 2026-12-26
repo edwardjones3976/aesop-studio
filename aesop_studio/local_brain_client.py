@@ -506,6 +506,7 @@ def _defined(prompt: str, name: str) -> bool:
 PIECE = re.compile(r"(?:export |default |declare |async |abstract )*(function\*?|const|let|var|class|interface|enum|type)\s+(\w+)\s*(?:[<(:={;]|extends\b|implements\b)")
 
 
+STATEMENT = re.compile(r"(\w+)(?:\??\.\w+|\[[^\]\n]*\])*\s*(?:\([^\n]*(?:;|[({\[,])\s*(?://.*)?$|(?:[-+*/|&?]{0,2})=(?![=>])|\+\+|--)")
 TEXTS = re.compile(r"""(['"`])(?:\\.|(?!\1).)*\1|/\*.*?\*/|//[^\n]*|(?:(?<=[(,=:\[!&|?{};>])|(?<=return)|^)(\s*)/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*""", re.S)
 
 
@@ -515,7 +516,8 @@ def _bare(code: str) -> str:
 
 
 def _pieces(prompt: str) -> dict[str, str]:
-    """Every top-level definition of the web code in the prompt, by its name. The last one with a name counts."""
+    """Every top-level definition of the web code in the prompt, by its name, and what is done with one before the next, in
+    order. The last one with a name counts."""
     found: dict[str, str] = {}
     name, lines = "", []
     for line in [*prompt.replace("\r", "").split("\n"), "end"]:
@@ -527,6 +529,8 @@ def _pieces(prompt: str) -> dict[str, str]:
             found[name], name = "\n".join(lines), ""
         if start := PIECE.match(line):
             name, lines = start[2], [line]
+        elif (start := STATEMENT.match(line)) and start[1] in found:
+            name, lines = f"{start[1]}, line {len(found)}", [line]
     return found
 
 

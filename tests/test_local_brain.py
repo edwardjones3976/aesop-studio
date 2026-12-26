@@ -425,6 +425,11 @@ class LocalBrain(unittest.TestCase):
         quoted = [{**test, "want": "'throws'"} for test in tests]
         self.assertEqual(tried(answer("return 'throws';"), tests=quoted)[1], "passed")
 
+    def test_what_the_message_does_with_its_values_is_kept(self):
+        code = "const values: number[] = [];\nvalues.push(1);\nlet total = 0;\ntotal += 2;\nvalues.forEach((one) => {\n  total += one;\n});\nfunction count() { return values.length; }"
+        found = local_brain_client._pieces("[user]\nvalues are wrong (I think). total (all) is right.\n```ts\n" + code + "\n```\ncount (it) is broken")
+        self.assertEqual("\n".join(found.values()), code)
+
     def test_a_request_for_new_code_reports_no_fault(self):
         given = "\n```ts\ninterface Item { label: string }\nfunction old() {}\n```"
         for text, fault in (("Write a TypeScript function repair(x: Item) to fix broken labels.", False), ("Write repair(x: Item): Item, which fixes the broken label.", False),
