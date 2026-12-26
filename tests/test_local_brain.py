@@ -318,12 +318,18 @@ class LocalBrain(unittest.TestCase):
                      'import { lowestBid } from "./x";'):
             name = "lowest_bid" if "_" in line else "lowestBid"
             self.assertEqual(local_brain_client._missing(f"[user]\nFix the function {name}.\n{line}"), [], line)
+        long = "[user]\nFix saveRoom.\nclass Rooms {\n  async saveRoom(\n    room: Room,\n    done: () => void,\n  ): Promise<void> {\n  }\n}"
+        self.assertEqual(local_brain_client._missing(long), [])
+        self.assertEqual(local_brain_client._missing("[user]\nPlease fix this.\nThe function saveRoom() is slow.\nfunction store() {}"), ["saveRoom"])
         earlier = "[assistant]\nfunction lowestBid(a) { return a; }\n\n[user]\nNow change lowestBid() so that it skips passes."
         self.assertEqual(local_brain_client._missing(earlier), [])
         for fine in ("Fix the function below.", "Write a function lowestBid and fix nothing else.", "Add a function called lowestBid, then update rank.",
                      "Change rank so that it calls lowestBid().", "Change the function rank to use setTimeout.", "What does the function lowestBid do?",
                      "Fix the typo in room-notes.md and update src/lowestBid.ts.", "Rename rank to lowestBid.", "Fix my iPhone reminders.",
-                     "Update the README for GitHub and JavaScript."):
+                     "Update the README for GitHub and JavaScript.", "Write an async function `saveRoom` to fix the save race.",
+                     "Create a Python function `parse_date` to fix malformed dates.",
+                     "Fix the bug in this code:\n// Call the function saveRoom after validation.\nfunction store() {}",
+                     "Fix the bug in this code:\n```ts\n// Call the function saveRoom after validation.\n```"):
             self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
 
     def test_code_goes_to_the_coding_agent_and_a_fault_is_shown_first(self):
@@ -371,6 +377,23 @@ class LocalBrain(unittest.TestCase):
                 self.assertEqual(log[-3:], ["start", "write", "run:js"] if "FAKE_WILL_NOT_LOAD" in trouble else ["sort", "write", "run:js"])
         (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.tmp / "gone.gguf")}}))
         self.assertEqual(tried(right, FAKE_CODE="assert 1 == 1")[1], ["sort", "write", "run:js"])  # its model file is gone
+
+    def test_the_code_at_fault_must_be_copied_whole(self):
+        missing = local_brain_client._not_given
+        py = "def a(x):\n    if x < 0:\n        return 0\n\n    return x\n"
+        prompt = "[user]\nFix it.\n```python\nN = 3\n" + py + "\ndef b():\n    return 1\n```"
+        for fine in (py, "def b():\n    return 1", "N = 3\n" + py, py.replace("\n\n", "\n"), "def a(x):\n\tif x < 0:\n\t\treturn 0\n\treturn x"):
+            self.assertEqual(missing(prompt, fine, False), "", fine)
+        for bad in (py.replace("    if x < 0:\n        return 0\n", ""), "def a(x):\n    if x < 0:\n        return 0", py.replace("    return x", "        return x"), "", "def c(): pass"):
+            self.assertNotEqual(missing(prompt, bad, False), "", bad)
+        ts = "export function a(x: number) {\n  if (x < 0) {\n    return 0;\n  }\n  return x;\n}"
+        prompt = "[user]\nFix it.\n" + ts + "\n\nconst b = (x: number) => x;"
+        for fine in (ts, ts.replace("export ", ""), ts.replace("  ", ""), "const b = (x: number) => x;\n\n" + ts):
+            self.assertEqual(missing(prompt, fine, True), "", fine)
+        for bad in (ts.replace("  if (x < 0) {\n    return 0;\n  }\n", ""), ts.removesuffix("\n}"), ts.replace("return 0;", "return 1;")):
+            self.assertNotEqual(missing(prompt, bad, True), "", bad)
+        moved = [local_brain_client._code_lines(text, False) for text in ("if x:\n    a()\n    b()", "if x:\n    a()\nb()")]
+        self.assertNotEqual(*moved)  # in Python that is another program
 
     def test_a_larger_context_is_loaded_for_this_answer_only(self):
         self.ask("x")

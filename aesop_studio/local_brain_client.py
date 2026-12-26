@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import sys
+import textwrap
 import time
 import urllib.error
 from collections import Counter
@@ -123,7 +124,8 @@ try {
 NAME = r"(?:`([A-Za-z_]\w*)(?:\(\))?`|([A-Za-z_]\w*)(?=\(\))|(?<![\w./-])(?!i(?:Phone|Pad|Mac|Cloud|OS)|macOS|eBay)([a-z]+(?:[A-Z]\w*|_\w+))(?![\w/-]|\.\w))"
 CHANGES = r"\b(?:correct|fix|repair|change|edit|update|rewrite|refactor|simplify|improve|debug|extend)\b"
 CODE_NAMED = re.compile(rf"(?i:\b(?:function|method|class|helper|hook)\s+|{CHANGES}\s+(?:the\s+|my\s+|our\s+)?){NAME}")
-MADE_NEW = re.compile(r"\b(?:write|add|create|make|build|implement|introduce|named|called|into|to|new|a|an)\s+(?:(?:the|a|an|new|small|helper)\s+)*$", re.I)
+MADE_NEW = re.compile(r"\b(?:(?:write|add|create|make|build|implement|introduce)\s+(?:(?!(?:for|to|of|in|on|from|that|which|so)\b)[\w-]+\s+){0,6}|(?:named|called|into|to|new|a|an)\s+(?:(?:the|a|an|new|small|helper)\s+)*)$", re.I)
+CODE_LINE = re.compile(r"^(?:\s{2,}|\t|\s*(?://|/\*|\*|#|[)}\]]|import |from \w+ import|@\w)).*$|^.*(?:[{};]|=>|\w = .*)\s*$", re.M)
 # A request to write a function can hold "count" or "how many" without being a counting question.
 ASKS_CODE = re.compile(rf"\b(?:write|implement|create|add|make|reply with|{CHANGES[5:-3]})\b[^.\n]{{0,60}}\b(?:function|method|class|program|script)\b", re.I)
 FAULT = re.compile(r"\b(?:fix|repair|debug|faults?|faulty|bugs?|broken|crash(?:es|ed|ing)?|correct (?:the|this|it|my|that)|corrected|(?:doesn't|does not|isn't|not) work(?:ing)?)\b", re.I)
@@ -342,15 +344,48 @@ def _missing(prompt: str) -> list[str]:
     question = prompt.rsplit("[user]\n", 1)[-1]
     if not re.search(CHANGES, question, re.I):
         return []
-    names = []
-    for found in CODE_NAMED.finditer(question):
+    names, said = [], CODE_LINE.sub("", re.sub(r"```.*?(?:```|\Z)", "", question, flags=re.S))  # a comment in the code asks for nothing
+    for found in CODE_NAMED.finditer(said):
         name = next(group for group in found.groups() if group)
-        defined = (rf"\b(?:function\*?|const|let|var|class|interface|type|enum|def|fn|func|sub)\s+{name}\s*(?:[(<=:{{]|extends\b|implements\b)"
-                   rf"|^\s*(?:(?:public|private|protected|static|async|export|get|set)\s+)*{name}\s*(?:[(<][^\n]*\{{|[:=]\s*(?:async\b|function\b|\())"
+        defined = (rf"\b(?:function\*?|const|let|var|class|interface|type|enum|def|fn|func|sub)\s+{name}(?!\s*\(\)(?!\s*[:{{-]))\s*(?:[(<=:{{]|extends\b|implements\b)"
+                   rf"|^\s*(?:(?:public|private|protected|static|async|export|get|set)\s+)*{name}\s*(?:(?:<[^>\n]*>)?\((?:[^()]|\([^()]*\))*\)\s*(?::[^;{{}}]{{0,200}})?\{{|[:=]\s*(?:async\b|function\b|\())"
                    rf"|\bimport\b[^\n]*\b{name}\b")
-        if name not in names and not MADE_NEW.search(question[:found.start()]) and not re.search(defined, prompt, re.M):
+        if name not in names and not MADE_NEW.search(said[:found.start()]) and not re.search(defined, prompt, re.M):
             names.append(name)
     return names
+
+
+def _code_lines(text: str, web: bool) -> list[str]:
+    """Lines to compare code by. Indentation only counts in Python."""
+    kept = [re.sub(r"^(\s*)export (?:default )?", r"\1", line.rstrip()) for line in text.expandtabs(4).split("\n") if line.strip()]
+    return [line.strip() for line in kept] if web else textwrap.dedent("\n".join(kept)).split("\n")
+
+
+def _not_given(prompt: str, original: str, web: bool) -> str:
+    """The first line of a block in original that is not in the prompt as one whole block, or "". A copy with a line
+    left out would fail the tests, and the fault would then be the copy's."""
+    blocks: list[list[str]] = []
+    for line in textwrap.dedent(original.expandtabs(4)).split("\n"):
+        starts = re.match(r"(?:export |default |async )*(?:function|const|let|var|class|interface|type|enum|def)\b|@", line)
+        if not blocks or starts and not blocks[-1][-1].startswith("@"):
+            blocks.append([])
+        if line.strip():
+            blocks[-1].append(line)
+        elif not blocks[-1]:
+            blocks.pop()
+    given = [line for line in prompt.expandtabs(4).split("\n") if line.strip()]
+    def indent(line: str) -> int:
+        return len(line) - len(line.lstrip())
+    for block in blocks:
+        want, n = _code_lines("\n".join(block), web), len(block)
+        for at in range(len(given) - n + 1):
+            after = given[at + n] if at + n < len(given) else ""
+            ends = indent(after) <= indent(given[at]) and not (web and re.match(r"\s*[})\]]", after))
+            if ends and _code_lines("\n".join(given[at:at + n]), web) == want:
+                break
+        else:
+            return block[0].strip()
+    return "" if blocks else "(empty)"
 
 
 def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
@@ -369,12 +404,9 @@ def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
         setup, original, tests, fixed = (part[f].strip("\n") for f in fields[1:])
     except (ValueError, KeyError, TypeError, AttributeError):
         return "failed", "", "It was too long. Copy in less and write fewer tests."
-    def lines(text: str) -> list[str]:
-        return [re.sub(r"^export (?:default )?", "", " ".join(line.split())) for line in text.split("\n") if line.strip()]
     kept = f"{tests}\n\n{fixed}"
-    made_up = [line for line in lines(original) if line not in set(lines(prompt))]
-    if made_up or not original.strip():
-        return "not given", kept, "original is not the code from the message. Copy it exactly, line by line. Not in the message: " + (made_up or ["(empty)"])[0][:200]
+    if wrong := _not_given(prompt, original, web):
+        return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
     if len(re.findall(r"\bexpectSame\(" if web else r"^\s*assert ", tests, re.M)) < 3:
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines."
     def run(code: str) -> tuple[bool, str]:
@@ -383,7 +415,7 @@ def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
     passed, output = run(fixed)
     if not passed:
         return "failed", kept, "The corrected code did not pass:\n" + output
-    unchanged = lines(fixed) == lines(original)
+    unchanged = _code_lines(fixed, web) == _code_lines(original, web)
     before, printed = (True, output) if unchanged else run(original)
     if before:
         return "no fault" if unchanged else "not shown", f"{tests}\n\n{original}", "The code from the message, unchanged:\n" + printed
