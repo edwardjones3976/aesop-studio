@@ -479,6 +479,8 @@ def _not_given(prompt: str, code: str, web: bool, *, setup: bool = False) -> str
 class _Count(ast.NodeTransformer):
     """Counts the checks that run. A test for an error is a try, whose own assert must not run."""
     def visit_Assert(self, node: ast.Assert) -> list[ast.stmt]:
+        if node.msg is None and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq):
+            node.msg = ast.Tuple([ast.Constant(ast.unparse(node.test)), ast.Constant("got"), node.test.left], ast.Load())  # or it only learns that a line failed
         return [*ast.parse("__ran.append(1)").body, node]
 
     def visit_Try(self, node: ast.Try) -> ast.stmt:
@@ -543,7 +545,7 @@ def _still_open(line: str) -> dict[str, int]:
 def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
     """Web tests from their forms, each in its own block, so that one that stops does not hide the others. known are the
     names that the code beside them holds. A form that cannot be read, or that has its own copy of the code it tests, is left out."""
-    ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []
+    ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []  # made: [given, what guards it, its checks]
     later = re.search(r"\basync\b|\bPromise\b", code)  # its results come later, and so do its refusals
     def broken(part: str) -> bool:
         return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
@@ -552,7 +554,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
     def declared(part: str) -> set[str]:
         return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)}
-    seen: dict[str, str] = {}
+    seen: dict[str, list] = {}
     for test in tests:
         what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
         if not call or not want or any(broken(part) for part in (given, call, want)) or any(";" in _bare(part) and "{" not in part for part in (call, want)):
@@ -565,11 +567,10 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
             given = f"const {unknown[0]} = {given}"
         if ours & declared(given):
             continue
-        before = next((seen[name] for name in unknown if name in seen and name not in declared(given)), "")  # an earlier test made it
+        shared = next((seen[name] for name in unknown if name in seen and name not in declared(given)), None)  # an earlier test made it
+        before = shared[0] if shared else ""
         if "=>" not in call and any(name not in declared(given) | declared(before) for name in unknown):
             continue
-        for name in declared(given):
-            seen.setdefault(name, given)
         what = json.dumps(what or call)
         if re.match(r"throws?\b", want):  # in quotes it is a text that the code should give
             check = f"await __rejects(async () => {call}, {what});" if later else f"expectThrows(() => {call}, {what});"
@@ -578,9 +579,15 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
                     and re.match(r"\w*", want)[0] not in known | declared(given + before):
                 want = json.dumps(want)  # a text without its quotes
             check = f"expectSame({'await ' if later and not call.startswith('await ') else ''}{call}, {want}, {what});"
-        block = f"{{\n{given}{';' if given else ''}\n{check}\n}}"
-        made.append(f"try {{\n{before + ';' if before else ''}\n{block}\n}} catch (e: any) {{ __stopped(e, {what}); }}")
-    return made
+        def guarded(body: str) -> str:
+            return f"try {{\n{body}\n}} catch (e: any) {{ __stopped(e, {what}); }}"
+        if shared:  # after the earlier ones and on the same value, which they may have changed
+            shared[2].append(guarded(f"{given};\n{check}" if given else check))
+            continue
+        made.append([given, guarded, [guarded(check)]])
+        for name in declared(given):
+            seen.setdefault(name, made[-1])
+    return [guarded("\n".join([given + ";" if given else "", *checks])) for given, guarded, checks in made]
 
 
 def _whole(lines: list[str]) -> list[str]:
@@ -673,9 +680,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     def run(code: str) -> tuple[bool, str]:
         if web:
             return _run_web("\n".join((without(code), code, after, tests)))
-        said = re.sub(r"^(\s*)assert ((?:[^,=\n#]|\([^()\n]*\))+?) == ([^,\n#]+)$",
-                      lambda m: f"{m[0]}, ({(m[2] + ' == ' + m[3])!r}, 'got', {m[2]})", tests, flags=re.M)  # or it only learns that some line failed
-        return _run_code("\n".join((without(code), code, _counted(said), "print('All checks passed.')")), prompt)
+        return _run_code("\n".join((without(code), code, _counted(tests), "print('All checks passed.')")), prompt)
     passed, output = run(fixed)
     if not passed:
         gone, against = re.search(r"\b(\w+)'? is not defined", output), answer and not NOT_RUN.search(output)

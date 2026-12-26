@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -429,6 +430,21 @@ class LocalBrain(unittest.TestCase):
         code = "const values: number[] = [];\nvalues.push(1);\nlet total = 0;\ntotal += 2;\nvalues.forEach((one) => {\n  total += one;\n});\nfunction count() { return values.length; }"
         found = local_brain_client._pieces("[user]\nvalues are wrong (I think). total (all) is right.\n```ts\n" + code + "\n```\ncount (it) is broken")
         self.assertEqual("\n".join(found.values()), code)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_tests_that_share_a_value_see_what_the_earlier_ones_did(self):
+        answer = "class Counter {\n  count = 0;\n  next() { return ++this.count; }\n}"
+        tests = [{"what": str(n), "given": "const counter = new Counter()" if n == 1 else "", "call": "counter.next()", "want": str(n)} for n in (1, 2, 3)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite a TypeScript class Counter.", answer=answer, fault=False)[0], "passed")
+
+    def test_a_failed_assert_says_what_it_got(self):
+        for line, said in (("assert 'a == b' == fmt('ab')", None), ("assert fmt('ab', (1, 2)) == 'c'", "\"fmt('ab', (1, 2)) == 'c'\", 'got', 'a == b'")):
+            code = "def fmt(*_): return 'a == b'\n" + local_brain_client._counted("\n".join([line] * 3))
+            ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 1 if said else 0, ran.stderr)
+            self.assertIn(said or "", ran.stderr)
 
     def test_a_request_for_new_code_reports_no_fault(self):
         given = "\n```ts\ninterface Item { label: string }\nfunction old() {}\n```"
