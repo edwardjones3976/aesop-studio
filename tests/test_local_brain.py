@@ -53,7 +53,7 @@ class DualGpuBrainEngine:
         if self.cfg.get("model_path") == os.environ.get("FAKE_WILL_NOT_LOAD", "none"): raise RuntimeError("no memory")
         LOG.with_name("loaded.txt").write_text(" ".join(self.cfg["dual_gpu_args"]))
     def stop(self): log("stop")
-    def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
+    def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None, temperature=0.0, seed=42):
         text = messages[1]["content"]
         if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and ("<ran_code>" in text or "<not_given>" in text)):
             raise urllib.error.HTTPError("http://127.0.0.1", 400, "Bad Request", {}, io.BytesIO())
@@ -352,8 +352,8 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual((self.brain / "loaded.txt").read_text(), "-ngl 99 -c 12288 -b 512 --cache-ram 0")
 
         fine = {**right, "tests": "assert rank(0) == 0\nassert rank(3) == 9\nassert rank(3) > 8"}
-        answer, log = tried(fine)  # the tests do not show the fault, twice
-        self.assertEqual(log.count("prove"), 2)
+        answer, log = tried(fine)  # the tests never show the fault
+        self.assertEqual(log.count("prove"), 3)
         self.assertIn("could not make the reported fault happen.]", answer)
         self.assertIn("do not show the fault", (self.brain / "proof.txt").read_text(encoding="utf-8"))
         self.assertIn("passes the same tests.]", tried(fine, right)[0])
@@ -362,10 +362,10 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("could not make the reported fault happen.]", answer)
 
         for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
-                           ({"fixed": "def rank(level):\n    return 7"}, "did not pass")):
+                           ({"fixed": "def rank(level):\n    return 7"}, "'rank(2) == 4', 'got', 7")):
             with self.subTest(why=why):
                 answer, log = tried({**right, **wrong})
-                self.assertEqual(log.count("prove"), 2)
+                self.assertEqual(log.count("prove"), 3)
                 self.assertIn(why, answer)
                 self.assertIn("so double-check it.]\n\n" + handed, answer)
 

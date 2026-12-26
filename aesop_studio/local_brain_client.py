@@ -138,7 +138,9 @@ PROVE = (
     "original: the function or functions at fault, copied from the message exactly, line by line, with nothing corrected. "
     "Leave it empty if the message does not hold that function.\n"
     "tests: at least three %s lines and the values they need. Work out each expected value from rules, never from what "
-    "the code does now. One must be the case that was reported, and the others must hold already.\n"
+    "the code does now. One must be the case that was reported. The others must be cases that the rules settle and that the "
+    "code gets right already. Leave out every case that the rules do not mention: there the code is right as it is.\n"
+    "cause: one sentence that names the wrong line and says what it must do instead, checked against every test.\n"
     "fixed: the same functions, complete, with the fault corrected and nothing else changed. If the code already follows "
     "the rules, copy original here unchanged. A report can be mistaken.\n"
     "setup, original and tests are run together, and then setup, fixed and tests. %s Never import the project's own files.")
@@ -207,11 +209,11 @@ def _overview() -> dict:
     }
 
 
-def _reply(engine, system: str, prompt: str, field: str, spec: dict) -> str:
+def _reply(engine, system: str, prompt: str, field: str, spec: dict, more: dict | None = None) -> str:
     """One field of a JSON reply, or "" when it was cut off at the length limit."""
     schema = {"type": "object", "additionalProperties": False, "required": [field], "properties": {field: spec}}
     reply = engine.chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                        max_tokens=MAX_PROGRAM_TOKENS if field == "code" else MAX_ANSWER_TOKENS, json_schema=schema)
+                        max_tokens=MAX_PROGRAM_TOKENS if field == "code" else MAX_ANSWER_TOKENS, json_schema=schema, **(more or {}))
     try:
         return json.loads(reply["content"])[field]
     except (ValueError, KeyError, TypeError):
@@ -292,11 +294,11 @@ def _from_code(answer: str, *sources: str) -> bool:
     return numbers(re.sub(r"^\s*\d+[.)] ", "", answer, flags=re.M)) <= set().union(*map(numbers, sources))
 
 
-def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str, str]:
+def _settle(engine, prompt: str, kind: str, failed: str = "", more: dict | None = None) -> tuple[bool, str, str]:
     """(finished, the program, what it printed or why it failed)."""
     if kind == "trace" or kind == "code" and _is_web(prompt):
         system, last = (WRITE_TRACE, NEXT_TRACE) if kind == "trace" else (WRITE_WEB, NEXT_WEB)
-        code = _reply(engine, system, prompt + failed + last, "code", {"type": "string"})
+        code = _reply(engine, system, prompt + failed + last, "code", {"type": "string"}, more)
         if not code:
             return False, "", "It was too long. Copy in less and write a shorter one."
         if kind == "trace" and "console.log(" not in code:
@@ -306,7 +308,7 @@ def _settle(engine, prompt: str, kind: str, failed: str = "") -> tuple[bool, str
         finished, output = _run_web(code, 3 if kind == "code" else 0)
         return finished, code, output
     shown = _shown(prompt) if kind == "compute" else prompt
-    code = _reply(engine, WRITE, shown + failed + NEXT[kind], "code", {"type": "string"})
+    code = _reply(engine, WRITE, shown + failed + NEXT[kind], "code", {"type": "string"}, more)
     if not code:
         return False, "", "It was too long. Write a much shorter one."
     if shown != prompt and sum(len(line) > 8 and line in code for line in set(shown.split("\n"))) > 4:
@@ -388,20 +390,20 @@ def _not_given(prompt: str, original: str, web: bool) -> str:
     return "" if blocks else "(empty)"
 
 
-def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
+def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> tuple[str, str, str]:
     """(verdict, the tests and the corrected code, what they printed) for a reported fault. "shown": the tests fail on
     the code as it was given and pass on the corrected code. "not shown": the code as given passes them too. "no fault":
     it does, and the model corrected nothing. "not given": what it says is at fault is not in the message. "failed": none of these. A model that believes every report corrects code that was right, so the code has to say it."""
     web = _is_web(prompt)
-    fields = ("rules", "setup", "original", "tests", "fixed")
+    fields = ("rules", "setup", "original", "tests", "cause", "fixed")
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
               "properties": {f: {"type": "array", "items": {"type": "string"}} if f == "rules" else {"type": "string"} for f in fields}}
     reply = engine.chat([{"role": "system", "content": PROVE % (PROVE_WEB if web else PROVE_PYTHON)},
                          {"role": "user", "content": prompt + failed + "\n\n[Reply with the JSON that tests the reported fault.]"}],
-                        max_tokens=MAX_PROGRAM_TOKENS, json_schema=schema)
+                        max_tokens=MAX_PROGRAM_TOKENS, json_schema=schema, **(more or {}))
     try:
         part = json.loads(reply["content"])
-        setup, original, tests, fixed = (part[f].strip("\n") for f in fields[1:])
+        setup, original, tests, fixed = (part[f].strip("\n") for f in ("setup", "original", "tests", "fixed"))
     except (ValueError, KeyError, TypeError, AttributeError):
         return "failed", "", "It was too long. Copy in less and write fewer tests."
     kept = f"{tests}\n\n{fixed}"
@@ -410,10 +412,15 @@ def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
     if len(re.findall(r"\bexpectSame\(" if web else r"^\s*assert ", tests, re.M)) < 3:
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines."
     def run(code: str) -> tuple[bool, str]:
-        program = "\n".join((setup, code, tests))
-        return _run_web(program) if web else _run_code(program + "\nprint('All checks passed.')", prompt)
+        if web:
+            return _run_web("\n".join((setup, code, tests)))
+        said = re.sub(r"^(\s*)assert ((?:[^,=\n#]|\([^()\n]*\))+?) == ([^,\n#]+)$",
+                      lambda m: f"{m[0]}, ({(m[2] + ' == ' + m[3])!r}, 'got', {m[2]})", tests, flags=re.M)  # or it only learns that some line failed
+        return _run_code("\n".join((setup, code, said, "print('All checks passed.')")), prompt)
     passed, output = run(fixed)
     if not passed:
+        if _code_lines(fixed, web) != _code_lines(original, web):
+            output = f"{output[:900]}\n\nThe same tests on the code from the message:\n{run(original)[1][:900]}\n\nA test that fails on both may expect something that the rules do not say. Leave such a test out."
         return "failed", kept, "The corrected code did not pass:\n" + output
     unchanged = _code_lines(fixed, web) == _code_lines(original, web)
     before, printed = (True, output) if unchanged else run(original)
@@ -529,20 +536,26 @@ def _chat(prompt: str, began: float | None = None) -> str:
             how = KINDS.get(kind, "run")
             if kind == "code" and not alone and (spec := _coder()):
                 engine, coder = _hand_over(engine, spec)
-            retry_within = CODER_RETRY_WITHIN if coder else RETRY_WITHIN
+            retry_within, tries = (CODER_RETRY_WITHIN, 3) if coder else (RETRY_WITHIN, 2)
             if coder and _reports_fault(prompt):
                 verdict, code, output = _prove(engine, prompt)
-                if verdict in ("not shown", "not given", "failed") and time.monotonic() - began < retry_within:
+                for again in range(1, tries):
+                    if verdict in ("shown", "no fault") or time.monotonic() - began >= retry_within:
+                        break
                     verdict, code, output = _prove(engine, prompt, "\n\n[" + (
                         "Your tests pass on the code as it was given, so they do not show the fault. Test the reported case itself. If "
                         "the code already follows the rules, copy original to fixed." if verdict == "not shown" else
-                        "Your last try failed. Correct it; a test may expect the wrong thing.") + f"]\n{code[:6000]}\n{output}")
+                        "Your last try failed. Do not send the same again: either fixed is wrong, or a test expects the wrong thing.")
+                        + f"]\n{code[:6000]}\n{output}", {"temperature": 0.4, "seed": again})
                 finished = verdict == "shown"
             elif how == "run":
                 finished, code, output = _settle(engine, prompt, kind)
-                if not finished and time.monotonic() - began < retry_within:
+                for again in range(1, tries):
+                    if finished or time.monotonic() - began >= retry_within:
+                        break
                     finished, code, output = _settle(engine, prompt, kind, "\n\n[Your last program failed. Correct it; an "
-                                                     f"assert may expect the wrong thing.]\n{code[:6000 if kind == 'trace' or kind == 'code' and _is_web(prompt) else 1500]}\n{output}")
+                                                     f"assert may expect the wrong thing.]\n{code[:6000 if kind == 'trace' or kind == 'code' and _is_web(prompt) else 1500]}\n{output}",
+                                                     {"temperature": 0.4, "seed": again} if coder else None)
         except urllib.error.HTTPError as exc:  # no room left to plan in: answer straight away, as before
             if exc.code != 400:
                 raise
@@ -573,7 +586,7 @@ def _chat(prompt: str, began: float | None = None) -> str:
                               "fault is not in the message, say that it is missing, ask for its code, and never write your own version of "
                               "it. If it is there after all, give your best answer, and never say that you tested it.")
                 elif coder:
-                    asked += (f"\n\n<tried>\n{code[:4000]}\n\n{output}\n</tried>\nYour tests did not pass, so nothing here is tested. If the "
+                    asked += (f"\n\n<tried>\n{code[:4000]}\n\n{output}\n</tried>\nThe owner has not seen this, so do not mention it. Your tests did not pass, so nothing here is tested. If the "
                               "message asks for things that cannot all be true together, say which ones and give no code. Otherwise "
                               "give your best answer in the form it asks for, and never say that you tested it.")
             counting = kind == "compute" and COUNTING.search(prompt.rsplit("[user]\n", 1)[-1])
