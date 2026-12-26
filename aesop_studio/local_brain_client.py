@@ -133,7 +133,8 @@ PROVE = (
     "rules: the sentences of the message that say how the code should behave, word for word.\n"
     "setup: the types, constants and other functions that the tests need, copied from the message exactly. Leave out the "
     "functions you put in original.\n"
-    "original: the function or functions at fault, copied from the message exactly, line by line, with nothing corrected.\n"
+    "original: the function or functions at fault, copied from the message exactly, line by line, with nothing corrected. "
+    "Leave it empty if the message does not hold that function.\n"
     "tests: at least three %s lines and the values they need. Work out each expected value from rules, never from what "
     "the code does now. One must be the case that was reported, and the others must hold already.\n"
     "fixed: the same functions, complete, with the fault corrected and nothing else changed. If the code already follows "
@@ -355,7 +356,7 @@ def _missing(prompt: str) -> list[str]:
 def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
     """(verdict, the tests and the corrected code, what they printed) for a reported fault. "shown": the tests fail on
     the code as it was given and pass on the corrected code. "not shown": the code as given passes them too. "no fault":
-    it does, and the model corrected nothing. "failed": none of these. A model that believes every report corrects code that was right, so the code has to say it."""
+    it does, and the model corrected nothing. "not given": what it says is at fault is not in the message. "failed": none of these. A model that believes every report corrects code that was right, so the code has to say it."""
     web = _is_web(prompt)
     fields = ("rules", "setup", "original", "tests", "fixed")
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
@@ -373,7 +374,7 @@ def _prove(engine, prompt: str, failed: str = "") -> tuple[str, str, str]:
     kept = f"{tests}\n\n{fixed}"
     made_up = [line for line in lines(original) if line not in set(lines(prompt))]
     if made_up or not original.strip():
-        return "failed", kept, "original is not the code from the message. Copy it exactly, line by line. Not in the message: " + (made_up or ["(empty)"])[0][:200]
+        return "not given", kept, "original is not the code from the message. Copy it exactly, line by line. Not in the message: " + (made_up or ["(empty)"])[0][:200]
     if len(re.findall(r"\bexpectSame\(" if web else r"^\s*assert ", tests, re.M)) < 3:
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines."
     def run(code: str) -> tuple[bool, str]:
@@ -499,7 +500,7 @@ def _chat(prompt: str, began: float | None = None) -> str:
             retry_within = CODER_RETRY_WITHIN if coder else RETRY_WITHIN
             if coder and _reports_fault(prompt):
                 verdict, code, output = _prove(engine, prompt)
-                if verdict in ("not shown", "failed") and time.monotonic() - began < retry_within:
+                if verdict in ("not shown", "not given", "failed") and time.monotonic() - began < retry_within:
                     verdict, code, output = _prove(engine, prompt, "\n\n[" + (
                         "Your tests pass on the code as it was given, so they do not show the fault. Test the reported case itself. If "
                         "the code already follows the rules, copy original to fixed." if verdict == "not shown" else
@@ -535,7 +536,11 @@ def _chat(prompt: str, began: float | None = None) -> str:
                           "message exactly in the form it asked for, and never count by hand.")
             else:
                 note = UNCHECKED
-                if coder:
+                if verdict == "not given":
+                    asked += ("\n\n<not_found>\nThe message does not hold the function you tried to correct.\n</not_found>\nIf the function at "
+                              "fault is not in the message, say that it is missing, ask for its code, and never write your own version of "
+                              "it. If it is there after all, give your best answer, and never say that you tested it.")
+                elif coder:
                     asked += (f"\n\n<tried>\n{code[:4000]}\n\n{output}\n</tried>\nYour tests did not pass, so nothing here is tested. If the "
                               "message asks for things that cannot all be true together, say which ones and give no code. Otherwise "
                               "give your best answer in the form it asks for, and never say that you tested it.")

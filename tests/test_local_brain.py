@@ -353,7 +353,7 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(log, [*start, "prove", "run:js"])
         self.assertIn("could not make the reported fault happen.]", answer)
 
-        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "Copy it exactly"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
+        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
                            ({"fixed": "def rank(level):\n    return 7"}, "did not pass")):
             with self.subTest(why=why):
                 answer, log = tried({**right, **wrong})
