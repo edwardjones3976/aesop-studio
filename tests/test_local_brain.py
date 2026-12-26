@@ -351,6 +351,7 @@ class LocalBrain(unittest.TestCase):
                  "fixed": "def rank(level):\n    return level * level"}
         handed, start = "[Brain handed this to its coding agent.]", ["sort", "stop", "lb-brain", "start"]
         def tried(*proofs, prompt=ask, **env):
+            proofs = [{**proof, "tests": [proof["tests"]]} for proof in proofs]
             return self.ask(prompt, FAKE_KIND="code", FAKE_PROOFS=json.dumps(proofs), **env)
 
         answer, log = tried(right)
@@ -409,7 +410,7 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think", "prove", "run:js", "run:js"])  # a test failed: it thinks again
         self.assertIn("passes the same tests.]", answer)
         self.assertIn("so nothing here is tested", tried(wrong_test, FAKE_ANSWER="")[0])
-        tried({**right, "tests": "def rank(level): return 4\n" + right["tests"]})
+        tried({**right, "setup": ",", "tests": "def rank(level): return 4\n" + right["tests"]})
         self.assertIn("tests define rank again", (self.brain / "proof.txt").read_text(encoding="utf-8"))
         new = "[user]\nWrite a Python function that squares a rank."
         log = tried(prompt=new, FAKE_ANSWER=worked_out, FAKE_CODE=right["fixed"] + "\n" + right["tests"])[1]

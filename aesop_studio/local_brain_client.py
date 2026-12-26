@@ -141,7 +141,7 @@ PROVE = (
     "functions you put in original.\n"
     "original: the function or functions at fault, copied from the message exactly, line by line, with nothing corrected. "
     "Leave it empty if the message does not hold that function.\n"
-    "tests: at least three and at most eight %s lines and the values they need. Work out each expected value from rules, never from what "
+    "tests: a list of three to eight %s lines, with the lines that make a value they need, one whole statement in each entry. Work out each expected value from rules, never from what "
     "the code does now. One must be the case that was reported. The others must be cases that the rules settle and that the "
     "code gets right already. For every limit or number in the rules, test the value just below it, the value itself and the "
     "value just above it. Leave out every case that the rules do not mention: there the code is right as it is.\n"
@@ -152,7 +152,8 @@ PROVE = (
 THINK_CODE = (
     "You are lb-coder, the coding agent of Local Brain. Answer the latest user message exactly in the form it asks for.\n"
     "- Go through its rules one by one, with the edge cases that each rule settles, and compare the code with them.\n"
-    "- Change only what the message asks for. Keep names, types and everything else as they are.\n"
+    "- Correct the whole fault, so that every rule holds in every case, even when the smallest change would do less. Keep "
+    "names, types and everything the message does not ask about as they are.\n"
     "- A report can be mistaken. If the code already follows the rules, say so and give no corrected version.\n"
     "- If the message asks for things that cannot all be true together, say which ones and give no code.\n"
     "- If the function to correct is not in the message, say that it is missing, ask for its code, and never write your own.\n"
@@ -452,15 +453,18 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draf
     web = _is_web(prompt)
     fields = ("rules", "setup", "original", "tests", "cause", "fixed")
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
-              "properties": {f: {"type": "array", "items": {"type": "string"}} if f == "rules" else {"type": "string"} for f in fields}}
+              "properties": {f: {"type": "array", "items": {"type": "string"}} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
     reply = engine.chat([{"role": "system", "content": PROVE % (PROVE_WEB if web else PROVE_PYTHON)},
                          {"role": "user", "content": prompt + failed + "\n\n[Reply with the JSON that tests the reported fault.]"}],
                         json_schema=schema, **{"max_tokens": MAX_PROGRAM_TOKENS, **(more or {})})
     try:
         part = json.loads(reply["content"])
-        setup, original, tests, fixed = (part[f].strip("\n") for f in ("setup", "original", "tests", "fixed"))
+        setup, original, fixed = (part[f].strip("\n") for f in ("setup", "original", "fixed"))
+        lines = [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
+        tests = "\n".join(lines)
     except (ValueError, KeyError, TypeError, AttributeError):
         return "failed", "", "It was too long. Copy in less and write fewer tests."
+    setup = setup if re.search(r"\w", setup) else ""  # a lone comma for "nothing"
     kept = f"{tests}\n\n{fixed}"
     if wrong := _not_given(prompt, original, web):
         return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
@@ -483,7 +487,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draf
     passed, output = run(fixed)
     if not passed:
         if _code_lines(fixed, web) != _code_lines(original, web):
-            output = f"{output[:900]}\n\nThe same tests on the code from the message:\n{run(original)[1][:900]}\n\nA test that fails on both may expect something that the rules do not say. Leave such a test out."
+            output = f"{output[:900]}\n\nThe same tests on the code from the message:\n{run(original)[1][:900]}\n\nIf a test fails on both, work out from the rules again what it should give."
         return "failed", kept, "The corrected code did not pass:\n" + output
     unchanged = _code_lines(fixed, web) == _code_lines(original, web)
     before, printed = (True, output) if unchanged else run(original)
@@ -517,7 +521,8 @@ def _think(engine, prompt: str, room: int) -> dict | None:
 def _worked(draft: dict | None) -> str:
     return "" if draft is None else (
         f"\n\n<your_answer>\n{draft['content'][:6000]}\n</your_answer>\nYou worked this answer out carefully before any test "
-        "ran. Where it holds corrected code, use that code exactly.")
+        "ran. Where it holds corrected code, use that code exactly. Test every rule of the message by itself: each example it "
+        "names, both sides of each limit, the smallest and the empty input, and an input where two rules meet.")
 
 
 def _hand_over(engine, spec: dict):
