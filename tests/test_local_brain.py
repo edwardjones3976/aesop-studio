@@ -50,16 +50,24 @@ class DualGpuBrainEngine:
     def health(self): return {"ok": bool(os.environ.get("FAKE_BUSY"))}
     def start(self):
         log("start")
+        if self.cfg.get("model_path") == os.environ.get("FAKE_WILL_NOT_LOAD", "none"): raise RuntimeError("no memory")
         LOG.with_name("loaded.txt").write_text(" ".join(self.cfg["dual_gpu_args"]))
     def stop(self): log("stop")
     def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
         text = messages[1]["content"]
         if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and "<ran_code>" in text):
             raise urllib.error.HTTPError("http://127.0.0.1", 400, "Bad Request", {}, io.BytesIO())
+        if os.environ.get("FAKE_CODER_STOPS") and self.cfg.get("model_path"): raise ConnectionResetError("bad allocation")
         if json_schema:
             if "kind" in json_schema["properties"]:
                 log("sort")
                 return {"content": json.dumps({"kind": os.environ.get("FAKE_KIND", "other")})}
+            if "original" in json_schema["properties"]:
+                log("prove")
+                LOG.with_name("proof.txt").write_text(text, encoding="utf-8")
+                proofs = json.loads(os.environ["FAKE_PROOFS"])
+                at = LOG.read_text().split().count("prove") - 1
+                return {"content": json.dumps(proofs[min(at, len(proofs) - 1)])}
             log("write")
             LOG.with_name("told.txt").write_text(messages[0]["content"], encoding="utf-8")
             LOG.with_name("asked.txt").write_text(text, encoding="utf-8")
@@ -317,6 +325,52 @@ class LocalBrain(unittest.TestCase):
                      "Fix the typo in room-notes.md and update src/lowestBid.ts.", "Rename rank to lowestBid.", "Fix my iPhone reminders.",
                      "Update the README for GitHub and JavaScript."):
             self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
+
+    def test_code_goes_to_the_coding_agent_and_a_fault_is_shown_first(self):
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "args": ["--cache-ram", "0"]}))
+        given = "def rank(level):\n    return level * 3"
+        ask = "[user]\nRank 2 should give 4, a player reports. Fix it. A rank is the level times itself.\n" + given
+        right = {"rules": ["A rank is the level times itself."], "setup": "", "original": given, "tests": "assert rank(2) == 4\nassert rank(0) == 0\nassert rank(3) == 9",
+                 "fixed": "def rank(level):\n    return level * level"}
+        handed, start = "[Brain handed this to its coding agent.]", ["sort", "stop", "lb-brain", "start"]
+        def tried(*proofs, prompt=ask, **env):
+            return self.ask(prompt, FAKE_KIND="code", FAKE_PROOFS=json.dumps(proofs), **env)
+
+        answer, log = tried(right)
+        self.assertEqual(log, [*start, "prove", "run:js", "run:js"])
+        self.assertIn("passes the same tests.]\n\n" + handed, answer)
+        self.assertIn("You are lb-coder", answer)
+        self.assertIn("AssertionError", answer)  # what the code as given did
+        self.assertEqual((self.brain / "loaded.txt").read_text(), "-ngl 99 -c 12288 -b 512 --cache-ram 0")
+
+        fine = {**right, "tests": "assert rank(0) == 0\nassert rank(3) == 9\nassert rank(3) > 8"}
+        answer, log = tried(fine)  # the tests do not show the fault, twice
+        self.assertEqual(log.count("prove"), 2)
+        self.assertIn("could not make the reported fault happen.]", answer)
+        self.assertIn("do not show the fault", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        self.assertIn("passes the same tests.]", tried(fine, right)[0])
+        answer, log = tried({**fine, "fixed": given})  # it agrees that nothing is wrong
+        self.assertEqual(log, [*start, "prove", "run:js"])
+        self.assertIn("could not make the reported fault happen.]", answer)
+
+        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "Copy it exactly"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
+                           ({"fixed": "def rank(level):\n    return 7"}, "did not pass")):
+            with self.subTest(why=why):
+                answer, log = tried({**right, **wrong})
+                self.assertEqual(log.count("prove"), 2)
+                self.assertIn(why, answer)
+                self.assertIn("so double-check it.]\n\n" + handed, answer)
+
+        log = tried(prompt="[user]\nWrite a function that counts how many ranks are odd: 1, 2, 3.", FAKE_CODE="assert 1 == 1")[1]
+        self.assertEqual(log, [*start, "write", "run:js"])  # new code has no fault to show, and it is no counting question
+        self.assertNotIn(handed, self.ask("[user]\nWho wrote Dune?")[0])
+        for trouble in ({"FAKE_WILL_NOT_LOAD": str(self.model)}, {"FAKE_CODER_STOPS": "1"}):
+            with self.subTest(trouble=trouble):  # Brain answers by itself
+                answer, log = tried(right, **trouble, FAKE_CODE="assert 1 == 1")
+                self.assertTrue(answer.endswith("[Brain ran code in Desk Code before answering.]"), answer)
+                self.assertEqual(log[-3:], ["start", "write", "run:js"] if "FAKE_WILL_NOT_LOAD" in trouble else ["sort", "write", "run:js"])
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.tmp / "gone.gguf")}}))
+        self.assertEqual(tried(right, FAKE_CODE="assert 1 == 1")[1], ["sort", "write", "run:js"])  # its model file is gone
 
     def test_a_larger_context_is_loaded_for_this_answer_only(self):
         self.ask("x")
