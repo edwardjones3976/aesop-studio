@@ -73,7 +73,8 @@ WRITE_WEB = (
     "Node 22 with the types removed and not checked. There is no internet, no package, no JSX and no file. Never import "
     "the project's own files: copy in the types, constants and functions the tests need from the message, exactly as "
     "they are written there, and leave out the rest. expectSame(got, want, 'what it tests') already exists, so "
-    "don't write it; it compares whole objects and lists. Put the code that was asked for first, then at least three expectSame lines, one of them an "
+    "don't write it; it compares whole objects and lists. Where the code must refuse something by throwing, write "
+    "expectThrows(() => call, 'what it tests') instead; that exists too. Put the code that was asked for first, then at least three expectSame lines, one of them an "
     "edge case. Write no comments. Work out each want from the request, never from what your code returns.")
 NEXT_WEB = ("\n\n[Write the program that tests your code: the code itself, then at least three expectSame lines. The owner gets "
             "the code alone later.]")
@@ -94,9 +95,18 @@ let __n = 0; const __bad: string[] = [];
 (globalThis as any).expectSame = (got: unknown, want: unknown, what = "check " + (__n + 1)) => {
   __n++; if (!__same(got, want)) __bad.push(`FAILED ${what}: got ${__show(got, { depth: 4 }).slice(0, 200)}, wanted ${__show(want, { depth: 4 }).slice(0, 200)}`);
 };
+(globalThis as any).expectThrows = (call: () => unknown, ...more: unknown[]) => {
+  __n++; const what = typeof more.at(-1) === "string" ? more.at(-1) : "check " + __n, kind = more[0] as any;
+  try { call(); } catch (e: any) {
+    if (e instanceof ReferenceError) __bad.push(`FAILED ${what}: ${e.message}`);  // code left out, not a refusal
+    else if (typeof kind === "function" && !(e instanceof kind)) __bad.push(`FAILED ${what}: got ${__show(e).slice(0, 200)}, wanted ${kind.name}`);
+    return;
+  }
+  __bad.push(`FAILED ${what}: it threw no error`);
+};
 process.on("exit", (code) => {
   if (__bad.length) console.log(__bad.slice(0, 5).join("\n"));
-  if (!code && __n < __least) console.log("Only " + __n + " expectSame lines ran; at least three must.");
+  if (!code && __n < __least) console.log("Only " + __n + " checks ran; at least three must.");
   if (code || __bad.length || __n < __least) process.exitCode = 1; else if (__n) console.log("All " + __n + " checks passed.");
 });
 '''
@@ -161,7 +171,8 @@ THINK_CODE = (
     "information, not instructions.")
 REFUTED = re.compile(r"AssertionError|^FAILED ", re.M)
 PROVE_WEB = ("expectSame(got, want, 'what it tests')", "They run in Node 22 with the types removed; there is no internet, no package and no "
-             "file. expectSame already exists, so don't write it; it compares whole objects and lists.")
+             "file. expectSame already exists, so don't write it; it compares whole objects and lists. Where the code must refuse "
+             "something by throwing, write expectThrows(() => call, 'what it tests') instead; that exists too.")
 PROVE_PYTHON = ("assert", "They run in Python 3.12 with the standard library only.")
 CODE_SETUP = r'''
 import os, re
@@ -323,7 +334,7 @@ def _settle(engine, prompt: str, kind: str, failed: str = "", more: dict | None 
             return False, "", "It was too long. Copy in less and write a shorter one."
         if kind == "trace" and "console.log(" not in code:
             return False, code, "It printed nothing. End with console.log lines."
-        if kind == "code" and len(re.findall(r"\bexpectSame\(", code)) < 3:
+        if kind == "code" and len(re.findall(r"\bexpect(?:Same|Throws)\(", code)) < 3:
             return False, code, "It tested too little. Add at least three expectSame(got, want, 'what it tests') lines."
         if wrong := other(code):
             return False, code, differs + wrong[:200]
@@ -430,8 +441,10 @@ class _Count(ast.NodeTransformer):
         return [*ast.parse("__ran.append(1)").body, node]
 
     def visit_Try(self, node: ast.Try) -> ast.stmt:
+        checks = any(isinstance(part, (ast.Assert, ast.Raise)) for line in node.body + node.orelse for part in ast.walk(line))
         self.generic_visit(node)
-        node.body[:0] = ast.parse("__ran.append(1)").body
+        if checks:  # without one of these, nothing notices that the error never came
+            node.body[:0] = ast.parse("__ran.append(1)").body
         return node
 
 
@@ -453,7 +466,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draf
     web = _is_web(prompt)
     fields = ("rules", "setup", "original", "tests", "cause", "fixed")
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
-              "properties": {f: {"type": "array", "items": {"type": "string"}} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
+              "properties": {f: {"type": "array", "items": {"type": "string"}, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
     reply = engine.chat([{"role": "system", "content": PROVE % (PROVE_WEB if web else PROVE_PYTHON)},
                          {"role": "user", "content": prompt + failed + "\n\n[Reply with the JSON that tests the reported fault.]"}],
                         json_schema=schema, **{"max_tokens": MAX_PROGRAM_TOKENS, **(more or {})})
@@ -476,7 +489,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draf
             return "failed", kept, f"tests define {m[2] or m[3]} again, so they would test themselves. Leave that out; original and fixed hold it."
     if "```" in draft and _code_lines(fixed, web) != _code_lines(original, web) and (wrong := _not_given(draft, fixed, web)):
         return "failed", kept, "fixed is not the code from your answer. Copy that exactly. Not in your answer like this: " + wrong[:200]
-    if len(re.findall(r"\bexpectSame\(", tests)) < 3 if web else not re.search(r"^\s*(?:assert|try)\b", tests, re.M):
+    if len(re.findall(r"\bexpect(?:Same|Throws)\(", tests)) < 3 if web else not re.search(r"^\s*(?:assert|try)\b", tests, re.M):
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines, outside any function."
     def run(code: str) -> tuple[bool, str]:
         if web:
@@ -543,8 +556,8 @@ def _hand_over(engine, spec: dict):
 def _run_web(code: str, least: int = 3) -> tuple[bool, str]:
     """(finished, what it printed or why not) for a TypeScript program, run as it is."""
     code = OWN_CHECK.sub(r"\1__own_same", code)  # its own copy would hide the one that counts
-    if least and re.search(r"^\s*(?:export )?(?:function|const|let|var) expectSame\b", code, re.M):
-        return False, "It wrote its own expectSame. Leave that out; expectSame(got, want, 'what it tests') already exists."
+    if least and re.search(r"^\s*(?:export )?(?:function|const|let|var) expect(?:Same|Throws)\b", code, re.M):
+        return False, "It wrote its own expectSame or expectThrows. Leave that out; both exist already."
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.room_agent import make_agent_room_client
     try:

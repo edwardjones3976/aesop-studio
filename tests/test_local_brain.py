@@ -343,6 +343,18 @@ class LocalBrain(unittest.TestCase):
                      "Fix the bug in this code:\n```ts\n// Call the function saveRoom after validation.\n```"):
             self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_refusal_counts_only_when_the_code_itself_refused(self):
+        code = "class Refused extends Error {}\nconst rank = (n) => { if (n > 3) throw new Refused('no'); return n; };\n"
+        def tried(tests):
+            program = self.brain / "program.mts"
+            program.write_text("const __least = 3;" + local_brain_client.WEB_SETUP + code + tests, encoding="utf-8")
+            return subprocess.run(["node", "--no-warnings", "--experimental-transform-types", str(program)], capture_output=True, text=True).stdout
+        self.assertIn("All 3 checks", tried("expectSame(rank(1), 1, 'a'); expectThrows(() => rank(4), Refused, 'b'); expectThrows(() => rank(5), 'c');"))
+        said = tried("expectThrows(() => rank(1), 'a'); expectThrows(() => rank(4), TypeError, 'b'); expectThrows(() => level(5), 'c');")
+        for wrong in ("a: it threw no error", "b: got Refused", "c: level is not defined"):
+            self.assertIn("FAILED " + wrong, said)
+
     def test_code_goes_to_the_coding_agent_and_a_fault_is_shown_first(self):
         (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "args": ["--cache-ram", "0"]}))
         given = "def rank(level):\n    return level * 3"
@@ -383,6 +395,8 @@ class LocalBrain(unittest.TestCase):
         for tests in ("for level, want in ((2, 4), (0, 0), (3, 9)):\n    assert rank(level) == want",
                       "assert rank(2) == 4\nassert rank(0) == 0\ntry:\n    rank(None)\n    assert False\nexcept TypeError:\n    pass"):
             self.assertIn("passes the same tests.]", tried({**right, "tests": tests})[0], tests)
+        silent = "\n".join(["try:\n    rank(None)\nexcept TypeError:\n    pass"] * 3)  # it never notices that no error came
+        self.assertIn("tested too little", tried({**right, "tests": silent})[0])
 
         root = "def root(level):\n    return math.sqrt(level)"
         faulty = {**right, "original": root, "tests": "assert root(4) == 2\nassert root(9) == 3\nassert root(0) == 0", "fixed": "def root(level):\n    return level ** 0.5"}
