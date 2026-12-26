@@ -67,8 +67,6 @@ class DualGpuBrainEngine:
                 LOG.with_name("proof.txt").write_text(text, encoding="utf-8")
                 proofs = json.loads(os.environ["FAKE_PROOFS"])
                 at = LOG.read_text().split().count("prove") - 1
-                with LOG.with_name("thought.txt").open("a") as f: f.write(f"{enable_thinking}:{max_tokens} ")
-                if enable_thinking and os.environ.get("FAKE_THOUGHT_TOO_LONG"): return {"content": "", "finish_reason": "length"}
                 return {"content": json.dumps(proofs[min(at, len(proofs) - 1)])}
             log("write")
             LOG.with_name("told.txt").write_text(messages[0]["content"], encoding="utf-8")
@@ -388,11 +386,14 @@ class LocalBrain(unittest.TestCase):
         settings = self.brain / "coding_agent.json"
         plain = settings.read_text()
         settings.write_text(json.dumps({**json.loads(plain), "think": 4500}))
-        thought = self.brain / "thought.txt"
-        thought.unlink()
-        self.assertIn("passes the same tests.]", tried(right)[0])
-        self.assertIn("passes the same tests.]", tried(right, FAKE_THOUGHT_TOO_LONG="1")[0])  # the next try goes without
-        self.assertEqual(thought.read_text().split(), ["True:4500", "True:4500", "False:3072"])
+        answer, log = tried(right, FAKE_ANSWER="THOUGHT")
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js"])
+        self.assertIn("<your_answer>\nTHOUGHT\n", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        self.assertIn("passes the same tests.]", answer)
+        answer = tried({**right, "tests": ""}, FAKE_ANSWER="THOUGHT")[0]  # no test worked, so its own answer it is
+        self.assertTrue(answer.startswith("THOUGHT\n\n[Brain could not run"), answer)
+        self.assertIn("passes the same tests.]", tried(right, FAKE_THOUGHT_TOO_LONG="1")[0])
+        self.assertNotIn("<your_answer>", (self.brain / "proof.txt").read_text(encoding="utf-8"))
         settings.write_text(plain)
 
         log = tried(prompt="[user]\nWrite a function that counts how many ranks are odd: 1, 2, 3.", FAKE_CODE="assert 1 == 1")[1]
