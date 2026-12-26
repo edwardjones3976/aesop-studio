@@ -445,6 +445,16 @@ class LocalBrain(unittest.TestCase):
                 (1, "a", "const a = new Counter()"), (2, "b", "const b = new Counter()"), (3, "a", ""), (4, "b", ""), (5, "c", "const c = new Counter()"), (6, "a", ""))]
             self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite a TypeScript class Counter.", answer=answer, fault=False)[0], "passed")
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_an_expected_value_may_come_from_an_earlier_test(self):
+        answer = "function twice(n: number) { return n === 9 ? 'late fee' : 2 * n; }"
+        forms = (("const expected = 2, late = 4", "twice(1)", "expected"), ("", "twice(1)", "expected"), ("", "twice(2)", "late"), ("", "twice(2)", "expected + late - 2"), ("", "[twice(2)]", "[late]"), ("", "twice(9)", "late fee"))
+        tests = [{"what": str(n), "given": given, "call": call, "want": want} for n, (given, call, want) in enumerate(forms)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            verdict = local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=answer, fault=False)
+        self.assertEqual(verdict[0], "passed", verdict)
+
     def test_a_failed_assert_says_what_it_got(self):
         for line, said in (("assert 'a == b' == fmt('ab')", None), ("assert fmt('ab', (1, 2)) == 'c'", "\"fmt('ab', (1, 2)) == 'c'\", 'got', 'a == b'")):
             code = "def fmt(*_): return 'a == b'\n" + local_brain_client._counted("\n".join([line] * 3))

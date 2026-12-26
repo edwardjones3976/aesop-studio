@@ -568,7 +568,8 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
             given = f"const {unknown[0]} = {given}"
         if ours & declared(given):
             continue
-        uses = {name for name in unknown + names(given) if name in seen and name not in declared(given)}  # earlier tests made these
+        wanted = [] if re.match(r"throws?\b", want) or re.match(r"[A-Za-z]\w*(?!\w|[.\[(]|\s*$|\s+[-+*/]\s)", want) else names(want)  # a text without quotes names nothing
+        uses = {name for name in unknown + names(given) + wanted if name in seen and name not in declared(given)}  # earlier tests made these
         if "=>" not in call and any(name not in declared(given) | uses for name in unknown):
             continue
         what = json.dumps(what or call)
