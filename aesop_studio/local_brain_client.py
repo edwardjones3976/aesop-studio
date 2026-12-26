@@ -27,6 +27,7 @@ import textwrap
 import time
 import urllib.error
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CONTEXT = 12_288          # tokens for question, program and answer together; Local Brain's own setting is 6,144
@@ -752,6 +753,14 @@ def _think(engine, prompt: str, room: int, new: bool = False, **more) -> dict | 
     return reply if reply["content"] and reply["finish_reason"] == "stop" else None
 
 
+def _thoughts(engine, asks: list[str], room: int, new: bool, seed: int) -> list[dict | None]:
+    """An answer to each of these, all worked out at the same time, with a different seed each."""
+    if len(asks) == 1:
+        return [_think(engine, asks[0], room, new, seed=seed)]
+    with ThreadPoolExecutor(len(asks)) as pool:
+        return list(pool.map(lambda n: _think(engine, asks[n], room, new, seed=seed + n), range(len(asks))))
+
+
 def _code_of(answer: dict | None) -> str:
     """The code an answer ends with, with the imports and definitions of its earlier blocks that the last one leaves out,
     or "" when it holds none: something is missing, impossible or right already."""
@@ -794,18 +803,17 @@ def _apart(one: tuple, other: tuple) -> int:
     return sum(a.get(what) != b.get(what) for what in a.keys() | b.keys()) if all(ran) else 99
 
 
-def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began: float) -> tuple[dict, str, str, str]:
-    """(the answer to give, verdict, its tests, what they printed). When nothing speaks for the first answer, the coding agent
-    works out others, and the same tests judge them all. Tests are written without thinking and are often wrong; shown one,
-    the model bends a right answer until it fits. So the next answer sees neither the first nor the tests, and two answers
-    with the same results outvote them. While no two agree on anything, the tests are probably right: then every other try
-    corrects the best answer so far with the tests in view. In the end the one that differs least from the other answers and
-    from the tests is given. An answer without code is a vote for giving no code: it stands when most of them say so."""
+def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int, began: float, slots: int = 1) -> tuple[dict, str, str, str]:
+    """(the answer to give, verdict, its tests, what they printed). first holds the answers so far, and slots is how many the
+    coding agent can work out at once. The same tests judge them all. Tests are written without thinking and are often wrong;
+    shown one, the model bends a right answer until it fits. So the answers see neither each other nor the tests, and those with
+    the same results form a group. Each answer is a vote for its group, the tests are one more for those that pass them, and an
+    answer without code is a vote for giving none. It goes on until one group has at least two votes and more than any other.
+    While no two agree on anything, the tests are probably right: then some tries correct the best answer so far with the
+    tests in view. When the time is up, the answer that differs least from the others and from the tests is given."""
     slowest, held = 0.0, {}
     given = set(_pieces(prompt)) if fault and _is_web(prompt) else set()
     fresh, corrected, refused = [], [], []  # answers that saw nothing of the others; those that did; those without code
-    def time_left() -> bool:  # for one more answer like the slowest so far
-        return time.monotonic() - began + 1.3 * slowest < CODER_DONE_WITHIN
     def code_of(reply: dict) -> str:  # one line out of the function corrects nothing
         code = _code_of(reply)
         return code if not given or any((m := PIECE.match(line)) and m[2] in given for line in code.split("\n")) or given & _unpacked(code) else ""
@@ -833,54 +841,64 @@ def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began
             one[1] == other[1] == "refuted" and _said(one[3]) and _said(one[3]) == _said(other[3]) and _against(one[3]) == _against(other[3]))
     def agreed() -> bool:  # on anything at all that the tests say is wrong
         return any(_said(a[3]).get(what) == gave for i, a in enumerate(fresh) for b in fresh[:i] for what, gave in _said(b[3]).items())
-    if not code_of(draft):  # something is missing, impossible or right already, or so it says
-        refused.append(draft)
-    else:
-        fresh.append(judge(draft))
-        if fresh[0][1] in ("shown", "passed", "no fault", "not shown"):
-            return fresh[0]
-        slowest = 20.0
-    for seed in range(1, 11):
-        if not time_left():
+    def groups() -> list[list[tuple]]:
+        found = []
+        for entry in fresh:
+            passes = entry[1] in ("shown", "passed")
+            home = next((group for group in found if (passes and group[0][1] in ("shown", "passed")) or alike(group[0], entry)), None)
+            if home is None:
+                found.append([entry])
+            else:
+                home.append(entry)
+        return sorted(found + [[entry] for entry in corrected if entry[1] in ("shown", "passed")], key=votes_for, reverse=True)
+    def votes_for(group: list[tuple]) -> int:
+        return len(group) + any(entry[1] in ("shown", "passed") for entry in group)
+    def take(replies: list[dict | None], into: list[tuple]) -> None:
+        for reply in replies:
+            if reply is None:
+                continue
+            if not code_of(reply):  # something is missing, impossible or right already, or so it says
+                if into is fresh:
+                    refused.append(reply)
+                continue
+            unjudged = not held
+            entry = judge(reply)
+            if unjudged and held:  # the first tests that work: the earlier answers have to face them too
+                fresh[:] = [judge(old[0]) for old in fresh]
+            into.append(entry)
+    def winner() -> tuple | None:
+        found = groups()
+        score, next_best = (votes_for(found[0]) if found else 0), max([len(refused), *(votes_for(group) for group in found[1:])])
+        if score >= 2 and score > next_best:
+            return next((entry for entry in found[0] if entry[1] in ("shown", "passed")), found[0][0])
+        return (refused[0], "", "", "") if len(refused) > max(2, score) else None
+    take(first, fresh)
+    seed = max(1, len(first))
+    slowest = 20.0
+    while seed <= 6 * slots + 4:
+        if won := winner():
+            return won
+        if time.monotonic() - began + 1.3 * slowest >= CODER_DONE_WITHIN:  # no room for others like the slowest so far
             break
+        asks = [prompt] * slots
         tried = [entry for entry in fresh + corrected if entry[1] == "refuted"]
-        corrects = bool(tried) and not agreed() and not refused and seed % 2 == 0
-        best = min(tried, key=lambda entry: _against(entry[3])) if corrects else None
-        asked = prompt if not corrects else (
-            prompt + shown(best[0]) + f"\n\n[These tests did not pass on that answer:]\n{best[2][:4000]}\n\n{best[3][:1500]}\n\n[Go through the rules of the "
-            "message again, correct your answer and answer the message again in full. A test can be wrong: then follow the rules.]")
+        if corrects := bool(tried) and not agreed() and not refused and (slots > 1 or seed % 2 == 0):
+            best = min(tried, key=lambda entry: _against(entry[3]))
+            asks[-1] += shown(best[0]) + (
+                f"\n\n[These tests did not pass on that answer:]\n{best[2][:4000]}\n\n{best[3][:1500]}\n\n[Go through the rules of the "
+                "message again, correct your answer and answer the message again in full. A test can be wrong: then follow the rules.]")
         start = time.monotonic()
-        reply = _think(engine, asked, room, not fault, seed=seed)
-        slowest = max(slowest, time.monotonic() - start)
-        if reply is None:
-            continue
-        if not code_of(reply):
-            if not corrects:
-                refused.append(reply)
-            if len(refused) > max(2, len(fresh)):
-                break
-            continue
-        unjudged = not held
-        entry = judge(reply)
-        if unjudged and held:  # the first tests that work: the earlier answers have to face them too
-            fresh[:] = [judge(old[0]) for old in fresh]
-        (corrected if corrects else fresh).append(entry)
-        if len(fresh) < len(refused):
-            continue
-        for one in (entry, *fresh):
-            if one[1] in ("shown", "passed"):
-                return one
-        if not corrects:
-            for one in fresh[:-1]:  # two answers that did not know of each other
-                if alike(one, entry) and 2 >= len(refused):
-                    return one
-    if len(refused) > len(fresh):
-        return refused[0], "", "", ""
-    if not fresh:
-        return draft, "", "", ""
-    def votes(entry: tuple) -> int:  # answers that agree on nothing say nothing about each other: then only the tests count
+        replies = _thoughts(engine, asks, room, not fault, seed)
+        slowest, seed = max(slowest, time.monotonic() - start), seed + slots
+        take(replies[:-1] if corrects else replies, fresh)
+        take(replies[-1:] if corrects else [], corrected)
+    if won := winner():
+        return won
+    if len(refused) > len(fresh) or not fresh:
+        return (refused or first)[0], "", "", ""
+    def against(entry: tuple) -> int:  # answers that agree on nothing say nothing about each other: then only the tests count
         return (_against(entry[3]) if entry[1] == "refuted" else 99) + (sum(_apart(entry, other) for other in fresh if other is not entry) if agreed() else 0)
-    return min(fresh + corrected, key=votes)
+    return min(fresh + corrected, key=against)
 
 
 def _hand_over(engine, spec: dict):
@@ -983,10 +1001,12 @@ def _chat(prompt: str, began: float | None = None) -> str:
                 engine, coder = _hand_over(engine, found)
                 thinks, fault = int(found.get("think") or 0), bool(coder and _reports_fault(prompt))
                 if coder and thinks:
-                    draft = _think(engine, prompt, thinks, not fault) or _think(engine, prompt, thinks, not fault, seed=1)
+                    slots = max(1, int(found.get("slots") or 1))
+                    first = [answer for answer in _thoughts(engine, [prompt] * slots, thinks, not fault, 0) if answer] or [_think(engine, prompt, thinks, not fault, seed=slots)]
+                    draft = first[0]
             if draft:
                 how, note = "plain", UNCHECKED
-                draft, verdict, code, output = _test_answer(engine, prompt, draft, fault, thinks, began)
+                draft, verdict, code, output = _test_answer(engine, prompt, first, fault, thinks, began, slots)
                 if verdict == "passed":
                     note = TESTED
             retry_within, tries = (CODER_RETRY_WITHIN, 4) if coder else (RETRY_WITHIN, 2)

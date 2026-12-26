@@ -413,7 +413,7 @@ class LocalBrain(unittest.TestCase):
                 return left.pop(0) if left else {"content": "", "finish_reason": "stop"}
             with mock.patch.object(local_brain_client, "_run_web", self.node):
                 got = local_brain_client._test_answer(SimpleNamespace(chat=chat), "[user]\nWrite a TypeScript function top(list: number[]): number for the highest.\n```ts\n```",
-                                                      first, False, 100, local_brain_client.time.monotonic())
+                                                      [first], False, 100, local_brain_client.time.monotonic())
             return got[0], got[1], seen
         self.assertEqual(tried(right)[:2], (right, "passed"))
         got, verdict, seen = tried(last, right)
@@ -474,7 +474,7 @@ class LocalBrain(unittest.TestCase):
         failed = "".join(f"FAILED {n}: got 0, wanted {n}\n" for n in range(1, 6))
         with mock.patch.object(local_brain_client, "_think", lambda *a, **k: better), mock.patch.object(local_brain_client, "_prove",
                 lambda e, p, f, m, code, *a: ("refuted", "tests", f"{failed}{5 if '> 5' in code else 8} of 8 checks failed.")):
-            got = local_brain_client._test_answer(None, "[user]\nWrite same(n) in TypeScript.\n```ts\n```", first, False, 100, local_brain_client.time.monotonic())
+            got = local_brain_client._test_answer(None, "[user]\nWrite same(n) in TypeScript.\n```ts\n```", [first], False, 100, local_brain_client.time.monotonic())
         self.assertEqual(got[0], better)
 
     def test_a_refusal_stands_only_when_most_answers_refuse(self):
@@ -487,7 +487,7 @@ class LocalBrain(unittest.TestCase):
             with mock.patch.object(local_brain_client, "_think", lambda *a, **k: left.pop(0) if left else None), mock.patch.object(
                     local_brain_client, "_prove", lambda *a: (verdict, "tests", "FAILED a: got 1, wanted 2\n1 of 3 checks failed.")):
                 got = local_brain_client._test_answer(None, "[user]\nCorrect same. The report: wrong number.\n```ts\nexport function same(n: number) { return 0; }\n```",
-                                                      draft, True, 100, local_brain_client.time.monotonic())
+                                                      [draft], True, 100, local_brain_client.time.monotonic())
             return got[0], len(left)
         no, line = reply("This cannot be done."), reply("Change it to:\n```ts\n  return n;\n```")
         self.assertEqual(given(no, no, no, code("n")), (no, 1))  # three refusals settle it
