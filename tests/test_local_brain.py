@@ -361,7 +361,8 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(log, [*start, "prove", "run:js"])
         self.assertIn("could not make the reported fault happen.]", answer)
 
-        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
+        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"), ({"setup": "def rank(level):\n    return 1"}, "setup changes code"),
+                           ({"tests": "def test():\n    " + right["tests"].replace("\n", "\n    ")}, "tested too little"),
                            ({"fixed": "def rank(level):\n    return 7"}, "'rank(2) == 4', 'got', 7")):
             with self.subTest(why=why):
                 answer, log = tried({**right, **wrong})
@@ -394,6 +395,11 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(missing(prompt, fine, True), "", fine)
         for bad in (ts.replace("  if (x < 0) {\n    return 0;\n  }\n", ""), ts.removesuffix("\n}"), ts.replace("return 0;", "return 1;")):
             self.assertNotEqual(missing(prompt, bad, True), "", bad)
+        scale = "[user]\nFix it.\nSCALE = 2\n# twice\ndef rank(x):\n    # scaled\n    return x * SCALE"
+        for setup, wrong in (("SCALE = 3", "SCALE = 3"), ("SCALE = 2", ""), ("people = [1, 2]", ""), ("def rank(x):\n    return x", "def rank(x):"), ("", "")):
+            self.assertEqual(missing(scale, setup, False, setup=True), wrong)
+        self.assertEqual(missing(scale, "def rank(x):\n    return x * SCALE", False), "")  # without its comment
+        self.assertEqual(missing(prompt, "interface Card { id: string }\nconst b = (x: number) => 2 * x;", True, setup=True), "const b = (x: number) => 2 * x;")
         moved = [local_brain_client._code_lines(text, False) for text in ("if x:\n    a()\n    b()", "if x:\n    a()\nb()")]
         self.assertNotEqual(*moved)  # in Python that is another program
 

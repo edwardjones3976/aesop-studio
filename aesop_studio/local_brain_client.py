@@ -358,27 +358,35 @@ def _missing(prompt: str) -> list[str]:
 
 
 def _code_lines(text: str, web: bool) -> list[str]:
-    """Lines to compare code by. Indentation only counts in Python."""
-    kept = [re.sub(r"^(\s*)export (?:default )?", r"\1", line.rstrip()) for line in text.expandtabs(4).split("\n") if line.strip()]
+    """Lines to compare code by, without blank lines and comments. Indentation only counts in Python."""
+    notes = r"\s*(?://|/\*|\*(?!\w))" if web else r"\s*#"
+    kept = [re.sub(r"^(\s*)export (?:default )?", r"\1", line.rstrip()) for line in text.expandtabs(4).split("\n")
+            if line.strip() and not re.match(notes, line)]
     return [line.strip() for line in kept] if web else textwrap.dedent("\n".join(kept)).split("\n")
 
 
-def _not_given(prompt: str, original: str, web: bool) -> str:
-    """The first line of a block in original that is not in the prompt as one whole block, or "". A copy with a line
-    left out would fail the tests, and the fault would then be the copy's."""
+STARTS = re.compile(r"(?:export |default |async )*(?:(function\*?|const|let|var|class|interface|type|enum|def)\s+(\w+)|(\w+)(?=\s*(?::[^=\n]+)?=(?![=>])))|@")
+
+
+def _not_given(prompt: str, code: str, web: bool, *, setup: bool = False) -> str:
+    """The first line of a block of code that is not in the prompt as one whole block, or "". A copy with a line left
+    out would fail the tests, and the fault would then be the copy's. In setup, only names that the prompt defines count."""
     blocks: list[list[str]] = []
-    for line in textwrap.dedent(original.expandtabs(4)).split("\n"):
-        starts = re.match(r"(?:export |default |async )*(?:function|const|let|var|class|interface|type|enum|def)\b|@", line)
-        if not blocks or starts and not blocks[-1][-1].startswith("@"):
+    for line in textwrap.dedent(code.expandtabs(4)).split("\n"):
+        if not blocks or STARTS.match(line) and not blocks[-1][-1].startswith("@"):
             blocks.append([])
-        if line.strip():
+        if _code_lines(line, web) not in ([], [""]):
             blocks[-1].append(line)
         elif not blocks[-1]:
             blocks.pop()
-    given = [line for line in prompt.expandtabs(4).split("\n") if line.strip()]
+    given = [line for line in prompt.expandtabs(4).split("\n") if _code_lines(line, web) not in ([], [""])]
+    known = {m[2] or m[3] for line in given if (m := STARTS.match(line))}  # not the names inside a function
     def indent(line: str) -> int:
         return len(line) - len(line.lstrip())
     for block in blocks:
+        start = STARTS.match(block[0])
+        if setup and (not start or start[1] in ("interface", "type") or (start[2] or start[3]) not in known):
+            continue
         want, n = _code_lines("\n".join(block), web), len(block)
         for at in range(len(given) - n + 1):
             after = given[at + n] if at + n < len(given) else ""
@@ -387,7 +395,7 @@ def _not_given(prompt: str, original: str, web: bool) -> str:
                 break
         else:
             return block[0].strip()
-    return "" if blocks else "(empty)"
+    return "" if blocks or setup else "(empty)"
 
 
 def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> tuple[str, str, str]:
@@ -409,8 +417,10 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> t
     kept = f"{tests}\n\n{fixed}"
     if wrong := _not_given(prompt, original, web):
         return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
-    if len(re.findall(r"\bexpectSame\(" if web else r"^\s*assert ", tests, re.M)) < 3:
-        return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines."
+    if wrong := _not_given(prompt, setup, web, setup=True):
+        return "failed", kept, "setup changes code from the message. Copy this exactly as it is written there: " + wrong[:200]
+    if len(re.findall(r"\bexpectSame\(" if web else r"^assert ", tests, re.M)) < 3:  # inside a Python function they might never run
+        return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines, outside any function."
     def run(code: str) -> tuple[bool, str]:
         if web:
             return _run_web("\n".join((setup, code, tests)))
