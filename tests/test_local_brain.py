@@ -296,6 +296,28 @@ class LocalBrain(unittest.TestCase):
                          "0\n\n[Brain ran code in Desk Code before answering.]")  # a result of 0 is not a count that missed
         self.assertNotIn("ts", self.ask("[user]\nHow many functions are in bids.ts?\n" + TS_CODE, FAKE_KIND="compute")[1])
 
+    def test_a_function_brain_was_not_given_is_not_made_up(self):
+        given = "\n\nFrom bids.ts:\n" + TS_CODE
+        for ask in ("The function lowestBid below is off by one. Correct it.", "Fix `lowestBid`.", "Please fix lowestBid() in bids.ts.",
+                    "Update the lowest_bid so that it skips passes.", "Correct the method lowestBid, which ignores ties."):
+            with self.subTest(ask=ask):
+                answer, log = self.ask("[user]\n" + ask + given)
+                self.assertEqual(log, [])  # no program: it would only test what Brain made up
+                self.assertIn("<not_given>\nlowest", answer)
+                self.assertTrue(answer.endswith("so it could not see what you want changed.]"), answer)
+        self.assertIn("<not_given>", self.ask("[user]\nFix the function lowestBid.")[0])  # no code at all
+        for line in ("function lowestBid(", "const lowestBid = (", "  async lowestBid(a) {", "def lowest_bid(", "export class lowestBid {",
+                     'import { lowestBid } from "./x";'):
+            name = "lowest_bid" if "_" in line else "lowestBid"
+            self.assertEqual(local_brain_client._missing(f"[user]\nFix the function {name}.\n{line}"), [], line)
+        earlier = "[assistant]\nfunction lowestBid(a) { return a; }\n\n[user]\nNow change lowestBid() so that it skips passes."
+        self.assertEqual(local_brain_client._missing(earlier), [])
+        for fine in ("Fix the function below.", "Write a function lowestBid and fix nothing else.", "Add a function called lowestBid, then update rank.",
+                     "Change rank so that it calls lowestBid().", "Change the function rank to use setTimeout.", "What does the function lowestBid do?",
+                     "Fix the typo in room-notes.md and update src/lowestBid.ts.", "Rename rank to lowestBid.", "Fix my iPhone reminders.",
+                     "Update the README for GitHub and JavaScript."):
+            self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
+
     def test_a_larger_context_is_loaded_for_this_answer_only(self):
         self.ask("x")
         self.assertEqual((self.brain / "loaded.txt").read_text(), "-ngl 99 -c 12288 -b 512")
