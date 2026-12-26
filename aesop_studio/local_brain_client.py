@@ -141,9 +141,10 @@ PROVE = (
     "functions you put in original.\n"
     "original: the function or functions at fault, copied from the message exactly, line by line, with nothing corrected. "
     "Leave it empty if the message does not hold that function.\n"
-    "tests: at least three %s lines and the values they need. Work out each expected value from rules, never from what "
+    "tests: at least three and at most eight %s lines and the values they need. Work out each expected value from rules, never from what "
     "the code does now. One must be the case that was reported. The others must be cases that the rules settle and that the "
-    "code gets right already. Leave out every case that the rules do not mention: there the code is right as it is.\n"
+    "code gets right already. For every limit or number in the rules, test the value just below it, the value itself and the "
+    "value just above it. Leave out every case that the rules do not mention: there the code is right as it is.\n"
     "cause: one sentence that names the wrong line and says what it must do instead, checked against every test.\n"
     "fixed: the same functions, complete, with the fault corrected and nothing else changed. If the code already follows "
     "the rules, copy original here unchanged. A report can be mistaken.\n"
@@ -307,8 +308,12 @@ def _from_code(answer: str, *sources: str) -> bool:
     return numbers(re.sub(r"^\s*\d+[.)] ", "", answer, flags=re.M)) <= set().union(*map(numbers, sources))
 
 
-def _settle(engine, prompt: str, kind: str, failed: str = "", more: dict | None = None) -> tuple[bool, str, str]:
-    """(finished, the program, what it printed or why it failed)."""
+def _settle(engine, prompt: str, kind: str, failed: str = "", more: dict | None = None, draft: str = "") -> tuple[bool, str, str]:
+    """(finished, the program, what it printed or why it failed). draft is an answer whose code the program has to hold."""
+    def other(code: str) -> str:
+        worked = re.findall(r"```\w*\n(.*?)```", draft, re.S)
+        return kind == "code" and worked and _not_given(code, worked[-1], _is_web(prompt))
+    differs = "It does not test the code from your answer. Copy that exactly. This is not in the program like that: "
     if kind == "trace" or kind == "code" and _is_web(prompt):
         system, last = (WRITE_TRACE, NEXT_TRACE) if kind == "trace" else (WRITE_WEB, NEXT_WEB)
         code = _reply(engine, system, prompt + failed + last, "code", {"type": "string"}, more)
@@ -318,6 +323,8 @@ def _settle(engine, prompt: str, kind: str, failed: str = "", more: dict | None 
             return False, code, "It printed nothing. End with console.log lines."
         if kind == "code" and len(re.findall(r"\bexpectSame\(", code)) < 3:
             return False, code, "It tested too little. Add at least three expectSame(got, want, 'what it tests') lines."
+        if wrong := other(code):
+            return False, code, differs + wrong[:200]
         finished, output = _run_web(code, 3 if kind == "code" else 0)
         return finished, code, output
     shown = _shown(prompt) if kind == "compute" else prompt
@@ -332,6 +339,8 @@ def _settle(engine, prompt: str, kind: str, failed: str = "", more: dict | None 
         return False, code, "DATA is empty, because several files are attached. Read the right ones from FILES by name."
     if kind == "code" and not re.search(r"^\s*assert ", code, re.M):
         return False, code, "It tested nothing. Add assert lines after the code."
+    if wrong := other(code):
+        return False, code, differs + wrong[:200]
     finished, output = _run_code(code, prompt)
     return finished, code, output
 
@@ -434,10 +443,14 @@ def _counted(tests: str) -> str:
             "'It tested too little: at least three assert lines must run, outside any function.')")
 
 
-def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> tuple[str, str, str]:
+RAN = "The corrected code did not pass:\n"
+
+
+def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draft: str = "") -> tuple[str, str, str]:
     """(verdict, the tests and the corrected code, what they printed) for a reported fault. "shown": the tests fail on
     the code as it was given and pass on the corrected code. "not shown": the code as given passes them too. "no fault":
-    it does, and the model corrected nothing. "not given": what it says is at fault is not in the message. "failed": none of these. A model that believes every report corrects code that was right, so the code has to say it."""
+    it does, and the model corrected nothing. "not given": what it says is at fault is not in the message. "failed": none of these. A model that believes every report corrects code that was right, so the code has to say it.
+    draft is an answer it already thought through: while no test has spoken against that one, fixed has to be its code."""
     web = _is_web(prompt)
     fields = ("rules", "setup", "original", "tests", "cause", "fixed")
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
@@ -455,6 +468,8 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> t
         return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
     if wrong := _not_given(prompt, setup, web, setup=True):
         return "failed", kept, "setup changes code from the message. Copy this exactly as it is written there: " + wrong[:200]
+    if "```" in draft and _code_lines(fixed, web) != _code_lines(original, web) and (wrong := _not_given(draft, fixed, web)):
+        return "failed", kept, "fixed is not the code from your answer. Copy that exactly. Not in your answer like this: " + wrong[:200]
     if len(re.findall(r"\bexpectSame\(", tests)) < 3 if web else not re.search(r"^\s*(?:assert|try)\b", tests, re.M):
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines, outside any function."
     def run(code: str) -> tuple[bool, str]:
@@ -467,7 +482,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> t
     if not passed:
         if _code_lines(fixed, web) != _code_lines(original, web):
             output = f"{output[:900]}\n\nThe same tests on the code from the message:\n{run(original)[1][:900]}\n\nA test that fails on both may expect something that the rules do not say. Leave such a test out."
-        return "failed", kept, "The corrected code did not pass:\n" + output
+        return "failed", kept, RAN + output
     unchanged = _code_lines(fixed, web) == _code_lines(original, web)
     before, printed = (True, output) if unchanged else run(original)
     if before:
@@ -594,10 +609,12 @@ def _chat(prompt: str, began: float | None = None) -> str:
             if kind == "code" and not alone and (found := _coder()):
                 engine, coder = _hand_over(engine, found)
                 if coder and found.get("think") and (draft := _think(engine, prompt, int(found["think"]))):
-                    worked = f"\n\n<your_answer>\n{draft['content'][:6000]}\n</your_answer>\nYou worked this answer out carefully before any test ran."
+                    worked = f"\n\n<your_answer>\n{draft['content'][:6000]}\n</your_answer>\nYou worked this answer out carefully before any test ran. Where it holds corrected code, use that code exactly."
+            thought = draft["content"] if draft else ""
             retry_within, tries = (CODER_RETRY_WITHIN, 3) if coder else (RETRY_WITHIN, 2)
             if coder and _reports_fault(prompt):
-                verdict, code, output = _prove(engine, prompt, worked)
+                verdict, code, output = _prove(engine, prompt, worked, None, thought)
+                tested = output.startswith(RAN)
                 for again in range(1, tries):
                     if verdict in ("shown", "no fault") or time.monotonic() - began >= retry_within:
                         break
@@ -605,10 +622,11 @@ def _chat(prompt: str, began: float | None = None) -> str:
                         "Your tests pass on the code as it was given, so they do not show the fault. Test the reported case itself. If "
                         "the code already follows the rules, copy original to fixed." if verdict == "not shown" else
                         "Your last try failed. Do not send the same again: either fixed is wrong, or a test expects the wrong thing.")
-                        + f"]\n{code[:6000]}\n{output}", {"temperature": 0.4, "seed": again})
+                        + f"]\n{code[:6000]}\n{output}", {"temperature": 0.4, "seed": again}, "" if tested else thought)
+                    tested = tested or output.startswith(RAN)
                 finished = verdict == "shown"
             elif how == "run":
-                finished, code, output = _settle(engine, prompt, kind, worked)
+                finished, code, output = _settle(engine, prompt, kind, worked, None, thought)
                 for again in range(1, tries):
                     if finished or time.monotonic() - began >= retry_within:
                         break

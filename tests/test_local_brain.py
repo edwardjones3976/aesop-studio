@@ -399,6 +399,18 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("passes the same tests.]", answer)
         answer = tried({**right, "tests": ""}, FAKE_ANSWER="THOUGHT")[0]  # no test worked, so its own answer it is
         self.assertTrue(answer.startswith("THOUGHT\n\n[Brain could not run"), answer)
+        worked_out = f"Here:\n```python\n{right['fixed']}\n```"
+        other = {**right, "fixed": "def rank(level):\n    return level ** 2"}  # passes the tests, but is not what it worked out
+        answer, log = tried(other, right, FAKE_ANSWER=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "prove", "run:js", "run:js"])
+        self.assertIn("fixed is not the code from your answer", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        self.assertIn("passes the same tests.]", tried({**right, "tests": "assert rank(2) == 5\nassert rank(0) == 0\nassert rank(3) == 9"}, other, FAKE_ANSWER=worked_out)[0])  # a test failed: it may change its mind
+        new = "[user]\nWrite a Python function that squares a rank."
+        log = tried(prompt=new, FAKE_ANSWER=worked_out, FAKE_CODE=right["fixed"] + "\n" + right["tests"])[1]
+        self.assertEqual(log, [*start, "think", "write", "run:js"])
+        log = tried(prompt=new, FAKE_ANSWER=worked_out, FAKE_CODE=other["fixed"] + "\n" + right["tests"])[1]
+        self.assertEqual(log, [*start, "think", "write", "write", "run:js"])  # the second try may differ
+        self.assertIn("It does not test the code from your answer", (self.brain / "asked.txt").read_text(encoding="utf-8"))
         self.assertIn("passes the same tests.]", tried(right, FAKE_THOUGHT_TOO_LONG="1")[0])
         self.assertNotIn("<your_answer>", (self.brain / "proof.txt").read_text(encoding="utf-8"))
         settings.write_text(plain)
