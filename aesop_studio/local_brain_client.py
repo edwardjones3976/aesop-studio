@@ -498,13 +498,21 @@ def _defined(prompt: str, name: str) -> bool:
 PIECE = re.compile(r"(?:export |default |declare |async |abstract )*(function\*?|const|let|var|class|interface|enum|type)\s+(\w+)\s*(?:[<(:={;]|extends\b|implements\b)")
 
 
+TEXTS = re.compile(r"""(['"`])(?:\\.|(?!\1).)*\1|/\*.*?\*/|//[^\n]*|(?:(?<=[(,=:\[!&|?{};>])|(?<=return)|^)(\s*)/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*""", re.S)
+
+
+def _bare(code: str) -> str:
+    """Web code without what its texts, comments and patterns hold, so that a bracket in them does not count."""
+    return TEXTS.sub(lambda part: "''" if part[1] else (part[2] or "") + "0" if part[2] is not None else "", code)
+
+
 def _pieces(prompt: str) -> dict[str, str]:
     """Every top-level definition of the web code in the prompt, by its name. The last one with a name counts."""
     found: dict[str, str] = {}
     name, lines = "", []
     for line in [*prompt.replace("\r", "").split("\n"), "end"]:
         if name:
-            code = re.sub(r"""((['"`])(?:\\.|(?!\2).)*\2)|/\*.*?\*/|//[^\n]*""", lambda part: part[1] or "", "\n".join(lines), flags=re.S)  # comments out, texts kept
+            code = _bare("\n".join(lines))
             if any(count > 0 for count in _still_open(code).values()) or re.search(r"(?:=>|[=|&,?:+])\s*$", code) or re.match(r"\s+\S|[|&.?:})\]]", line):
                 lines.append(line)
                 continue
@@ -516,7 +524,7 @@ def _pieces(prompt: str) -> dict[str, str]:
 
 def _still_open(line: str) -> dict[str, int]:
     """How many brackets of each kind a line opens and does not close, texts left out."""
-    bare = re.sub(r"""(['"`])(?:\\.|(?!\1).)*\1""", "", line, flags=re.S)
+    bare = _bare(line)
     return {pair: bare.count(pair[0]) - bare.count(pair[1]) for pair in ("()", "[]", "{}")}
 
 
@@ -528,14 +536,14 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
     def broken(part: str) -> bool:
         return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
     def names(part: str) -> list[str]:
-        bare = re.sub(r"""(['"`])(?:\\.|(?!\1).)*\1""", "''", part, flags=re.S)
+        bare = _bare(part)
         return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
     def declared(part: str) -> set[str]:
         return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)}
     seen: dict[str, str] = {}
     for test in tests:
         what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
-        if not call or not want or any(broken(part) for part in (given, call, want)):
+        if not call or not want or any(broken(part) for part in (given, call, want)) or any(";" in _bare(part) and "{" not in part for part in (call, want)):
             continue
         call = call if later else re.sub(r"^await\s+", "", call)
         unknown = [name for name in names(call) if name not in known and name not in WEB_NAMES]
@@ -554,7 +562,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         if re.match(r"throws?\b", want):  # in quotes it is a text that the code should give
             check = f"await __rejects(async () => {call}, {what});" if later else f"expectThrows(() => {call}, {what});"
         else:
-            if re.fullmatch(r"(?!(?:null|undefined|true|false|NaN|Infinity)$)[A-Za-z][a-z]*(?:[ ,-].*)?|\d+(?:,\d.*|.*[^\d\s_.+*/()-].*)", want, re.S) and not re.match(r"new |\w+ [-+*/]", want) \
+            if re.fullmatch(r"(?!(?:null|undefined|true|false|NaN|Infinity)$)[A-Za-z][a-z]*(?:[ ,-].*)?|\d+(?:,\d.*|.*[^\d\s_.+*/()-].*)", want, re.S) and not re.match(r"new |\w+ [-+*/]|(?:0[xob][\da-f_]+|[\d_.]+(?:e[-+]?\d+)?n?)$", want, re.I) \
                     and re.match(r"\w*", want)[0] not in known | declared(given + before):
                 want = json.dumps(want)  # a text without its quotes
             check = f"expectSame({'await ' if later and not call.startswith('await ') else ''}{call}, {want}, {what});"

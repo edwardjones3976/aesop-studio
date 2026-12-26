@@ -1,6 +1,7 @@
 """The Local Brain page and route, against a stand-in Local Brain: nothing here needs the real one or a graphics card."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -378,6 +379,8 @@ class LocalBrain(unittest.TestCase):
             engine = SimpleNamespace(chat=lambda *a, **k: {"content": text[:len(text) - cut]})
             with mock.patch.object(local_brain_client, "_run_web", self.node):
                 return local_brain_client._prove(engine, prompt, answer=answer, fault=fault)
+        made = local_brain_client._from_forms([form("f(1)", want) for want in ("1e3", "0xFF", "1n", "-2", "Mon-Wed 9-17", "12,345.00", "9 to 5", "MOST * 2")] + [form("f(1); g", "1")], "", {"f", "g"})
+        self.assertEqual([re.search(r"f\(1\), (.*), \"f\(1\)\"", one)[1] for one in made], ["1e3", "0xFF", "1n", "-2", '"Mon-Wed 9-17"', '"12,345.00"', '"9 to 5"', "MOST * 2"])
         good = [form("rank(level)", "low, 1", "const level = 1"), form("rank(3)", "'top'"), form("rank(10);", "throws")]
         self.assertEqual(proved(*good)[0], "shown")
         self.assertEqual(proved(*good, form("rank(4)", "'top'"), cut=30)[0], "shown")  # it ran on; the finished ones count
@@ -443,9 +446,9 @@ class LocalBrain(unittest.TestCase):
     def test_the_definitions_in_a_message_are_found_whole(self):
         code = ["interface Loan { book: string; back: number | null }", "const FINE = 20;", "/** It's the last day. */", "const open = (all: Loan[]): Loan[] =>\n  all.filter((one) => one.back === null);",
                 "type Kind =\n  | 'a'\n  | 'b';", "export function add(\n  a: number, // don't\n): number {\n  if (a) {\n\n    return 1;\n  }\n  return 2;\n}", "class Gone extends Error {}",
-                "const strip = (line: string) => line.split('//')[0]; // it's cut"]
+                "const strip = (line: string) => line.split('//')[0]; // it's cut", "function open_(s: string) {\n  return /\\([/(]/.test(s) && 6 / 2 > 1;\n}"]
         found = local_brain_client._pieces("[user]\nFix this. A type is wrong, let us see.\n```ts\n" + "\n".join(code) + "\n```\nThanks\nconst FINE = 30;")
-        self.assertEqual(list(found), ["Loan", "FINE", "open", "Kind", "add", "Gone", "strip"])
+        self.assertEqual(list(found), ["Loan", "FINE", "open", "Kind", "add", "Gone", "strip", "open_"])
         self.assertEqual([found[name] for name in ("open", "Kind", "add")], [code[3], code[4], code[5]])
         self.assertEqual(found["FINE"], "const FINE = 30;")
 
