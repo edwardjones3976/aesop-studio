@@ -440,7 +440,7 @@ def _chat(prompt: str) -> str:
             try:
                 reply = engine.chat(messages, max_tokens=MAX_ANSWER_TOKENS)
             except urllib.error.HTTPError as exc:
-                if exc.code != 400 or asked == prompt:
+                if exc.code != 400 or asked == prompt or missing:  # without the warning it would make the code up
                     raise
                 messages[1]["content"], note = prompt, UNCHECKED  # the program and its output did not fit
                 reply = engine.chat(messages, max_tokens=MAX_ANSWER_TOKENS)

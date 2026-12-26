@@ -54,7 +54,7 @@ class DualGpuBrainEngine:
     def stop(self): log("stop")
     def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
         text = messages[1]["content"]
-        if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and "<ran_code>" in text):
+        if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and ("<ran_code>" in text or "<not_given>" in text)):
             raise urllib.error.HTTPError("http://127.0.0.1", 400, "Bad Request", {}, io.BytesIO())
         if json_schema:
             if "kind" in json_schema["properties"]:
@@ -306,6 +306,8 @@ class LocalBrain(unittest.TestCase):
                 self.assertIn("<not_given>\nlowest", answer)
                 self.assertTrue(answer.endswith("so it could not see what you want changed.]"), answer)
         self.assertIn("<not_given>", self.ask("[user]\nFix the function lowestBid.")[0])  # no code at all
+        proc = self.run_client("chat", str(self.tmp / "answer.txt"), prompt="[user]\nFix the function lowestBid.", FAKE_NO_ROOM="1")
+        self.assertIn("too long for Local Brain", proc.stderr)  # not an answer without the warning
         for line in ("function lowestBid(", "const lowestBid = (", "  async lowestBid(a) {", "def lowest_bid(", "export class lowestBid {",
                      'import { lowestBid } from "./x";'):
             name = "lowest_bid" if "_" in line else "lowestBid"
