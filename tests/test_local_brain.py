@@ -455,6 +455,28 @@ class LocalBrain(unittest.TestCase):
             verdict = local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=answer, fault=False)
         self.assertEqual(verdict[0], "passed", verdict)
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_names_taken_out_of_a_value_reach_the_tests(self):
+        self.assertEqual(local_brain_client._unpacked("const { a, b: c = 1, ...d }: any = x, [e] = y;\nlet [f, g] = z;"), {"a", "c", "d", "f", "g"})
+        code = "%sfunction grow(n: number) {\n  return n %s factor + base;\n}"
+        taken = "const { factor, more: [base] } = {\n  factor: 3, more: [0],\n};\n"
+        tests = [{"what": str(n), "given": f"const {{ n }} = {{ n: {n} }}", "call": "grow(n)", "want": f"{n} * factor + base"} for n in (1, 2, 4)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            for start in ("", taken, "const factor = 3, base = 0;\n"):
+                verdict = local_brain_client._prove(engine, "[user]\ngrow is wrong. Fix it.\n```ts\n" + code % (taken, "+") + "\n```", answer=code % (start, "*"))
+                self.assertEqual(verdict[0], "shown", verdict)
+
+    def test_answers_agree_only_when_as_many_tests_speak_against_them(self):
+        def reply(n):
+            return {"content": f"```ts\nfunction same(n: number) {{ return {n}; }}\n```", "finish_reason": "stop"}
+        first, better = reply(0), reply("n > 5 ? n : 0")
+        failed = "".join(f"FAILED {n}: got 0, wanted {n}\n" for n in range(1, 6))
+        with mock.patch.object(local_brain_client, "_think", lambda *a, **k: better), mock.patch.object(local_brain_client, "_prove",
+                lambda e, p, f, m, code, *a: ("refuted", "tests", f"{failed}{5 if '> 5' in code else 8} of 8 checks failed.")):
+            got = local_brain_client._test_answer(None, "[user]\nWrite same(n) in TypeScript.\n```ts\n```", first, False, 100, local_brain_client.time.monotonic())
+        self.assertEqual(got[0], better)
+
     def test_a_failed_assert_says_what_it_got(self):
         for line, said in (("assert 'a == b' == fmt('ab')", None), ("assert fmt('ab', (1, 2)) == 'c'", "\"fmt('ab', (1, 2)) == 'c'\", 'got', 'a == b'")):
             code = "def fmt(*_): return 'a == b'\n" + local_brain_client._counted("\n".join([line] * 3))

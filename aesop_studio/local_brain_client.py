@@ -508,6 +508,17 @@ def _defined(prompt: str, name: str) -> bool:
 PIECE = re.compile(r"(?:export |default |declare |async |abstract )*(function\*?|const|let|var|class|interface|enum|type)\s+(\w+)\s*(?:[<(:={;]|extends\b|implements\b)")
 
 
+UNPACKED = re.compile(r"\b(?:const|let|var)\s*([{\[].*?[}\]])\s*(?::[^=\n]+)?=(?![=>])", re.S)
+
+
+UNPACKS = re.compile(r"(?:export )?(?:const|let|var)\s*[{\[]")
+
+
+def _unpacked(code: str) -> set[str]:
+    """The names that web code takes out of a value: a, c and d for const { a, b: c = 1, ...d } = value."""
+    return {name for part in UNPACKED.findall(_bare(code)) for name in re.findall(r"[A-Za-z_]\w*", re.sub(r"\w+\s*:|=[^,}\]]*", "", part))}
+
+
 STATEMENT = re.compile(r"(\w+)(?:\??\.\w+|\[[^\]\n]*\])*\s*(?:\([^\n]*(?:;|[({\[,])\s*(?://.*)?$|(?:[-+*/|&?]{0,2})=(?![=>])|\+\+|--)")
 TEXTS = re.compile(r"""(['"`])(?:\\.|(?!\1).)*\1|/\*.*?\*/|//[^\n]*|(?:(?<=[(,=:\[!&|?{};>])|(?<=return)|^)(\s*)/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*""", re.S)
 
@@ -521,17 +532,20 @@ def _pieces(prompt: str) -> dict[str, str]:
     """Every top-level definition of the web code in the prompt, by its name, and what is done with one before the next, in
     order. The last one with a name counts."""
     found: dict[str, str] = {}
-    name, lines = "", []
+    name, lines, unpacked = "", [], set()
     for line in [*prompt.replace("\r", "").split("\n"), "end"]:
         if name:
             code = _bare("\n".join(lines))
             if any(count > 0 for count in _still_open(code).values()) or re.search(r"(?:=>|[=|&,?:+])\s*$", code) or re.match(r"\s+\S|[|&.?:})\]]", line):
                 lines.append(line)
                 continue
-            found[name], name = "\n".join(lines), ""
+            found[name] = "\n".join(lines)
+            name, unpacked = "", unpacked | (_unpacked(found[name]) if UNPACKS.match(lines[0]) else set())
         if start := PIECE.match(line):
             name, lines = start[2], [line]
-        elif (start := STATEMENT.match(line)) and start[1] in found:
+        elif UNPACKS.match(line):
+            name, lines = f"{{}}, line {len(found)}", [line]
+        elif (start := STATEMENT.match(line)) and (start[1] in found or start[1] in unpacked):
             name, lines = f"{start[1]}, line {len(found)}", [line]
     return found
 
@@ -554,7 +568,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         bare = _bare(part)
         return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
     def declared(part: str) -> set[str]:
-        return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)}
+        return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)} | _unpacked(part)
     seen: dict[str, int] = {}  # which test made the first value with this name
     for test in tests:
         what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
@@ -647,15 +661,19 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
                 raise
             part = json.loads(reply["content"][:reply["content"].rindex('"}') + 2] + "]}")
         if forms:
+            def bound(name: str, code: str) -> set[str]:
+                return _unpacked(code) if name[:1] == "{" else {name}
             given, own = _pieces(prompt), {m[2] for line in answer.split("\n") if (m := PIECE.match(line))}
+            own = own.union(*(_unpacked(code) for key, code in _pieces(answer).items() if key[:1] == "{"))
+            theirs = [name for name, code in given.items() if bound(name, code) & own]  # the answer has its own
             names_given = list(given)
-            at = next((i for i, name in enumerate(names_given) if name in own), len(given))  # what stands below may use it at once
-            part["setup"], after = ("\n".join(given[name] for name in some if name not in own) for some in (names_given[:at], names_given[at:]))
-            part["original"] = "\n".join(code for name, code in given.items() if name in own)
+            at = next((i for i, name in enumerate(names_given) if name in theirs), len(given))  # what stands below may use it at once
+            part["setup"], after = ("\n".join(given[name] for name in some if name not in theirs) for some in (names_given[:at], names_given[at:]))
+            part["original"] = "\n".join(code for name, code in given.items() if name in theirs)
             imports = re.findall(r"""^import\b[^\n]*['"]node:[^\n]*""", prompt, re.M)  # the project's own files are not here
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         if forms:
-            part["tests"] = _from_forms(part["tests"], fixed, set(given) | own)
+            part["tests"] = _from_forms(part["tests"], fixed, own.union(*(bound(name, code) for name, code in given.items())))
         lines = part["tests"] if forms else [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
         if web and not forms:  # the model often drops the last bracket of a test, or starts to close the list inside its text
             lines = _whole(lines)
@@ -822,7 +840,7 @@ def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began
         said = _said(tried[3])
         if tried[1] == "refuted" and not corrects:
             for one in earlier:  # the same results from two answers that did not know of each other
-                if _said(one[3]) == said and said or _code_lines(_code_of(one[0]), False) == _code_lines(_code_of(other), False):
+                if said and _said(one[3]) == said and _against(one[3]) == _against(tried[3]) or _code_lines(_code_of(one[0]), False) == _code_lines(_code_of(other), False):
                     return one
                 agree = agree or any(said.get(what) == gave for what, gave in _said(one[3]).items())
             earlier.append(tried)
