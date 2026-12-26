@@ -17,6 +17,7 @@ Only one model fits on the graphics cards, so Brain is unloaded first. Without t
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -402,6 +403,27 @@ def _not_given(prompt: str, code: str, web: bool, *, setup: bool = False) -> str
     return "" if blocks or setup else "(empty)"
 
 
+class _Count(ast.NodeTransformer):
+    """Counts the checks that run. A test for an error is a try, whose own assert must not run."""
+    def visit_Assert(self, node: ast.Assert) -> list[ast.stmt]:
+        return [*ast.parse("__ran.append(1)").body, node]
+
+    def visit_Try(self, node: ast.Try) -> ast.stmt:
+        self.generic_visit(node)
+        node.body[:0] = ast.parse("__ran.append(1)").body
+        return node
+
+
+def _counted(tests: str) -> str:
+    """The Python tests, made to fail when fewer than three of them ran: a check inside a function that nothing calls."""
+    try:
+        tests = ast.unparse(_Count().visit(ast.parse(tests)))
+    except (SyntaxError, ValueError, RecursionError):
+        return tests  # running it shows what is wrong with it
+    return (f"__ran = []\n{tests}\nif len(__ran) < 3:\n    raise SystemExit("
+            "'It tested too little: at least three assert lines must run, outside any function.')")
+
+
 def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> tuple[str, str, str]:
     """(verdict, the tests and the corrected code, what they printed) for a reported fault. "shown": the tests fail on
     the code as it was given and pass on the corrected code. "not shown": the code as given passes them too. "no fault":
@@ -423,14 +445,14 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> t
         return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
     if wrong := _not_given(prompt, setup, web, setup=True):
         return "failed", kept, "setup changes code from the message. Copy this exactly as it is written there: " + wrong[:200]
-    if len(re.findall(r"\bexpectSame\(" if web else r"^assert ", tests, re.M)) < 3:  # inside a Python function they might never run
+    if len(re.findall(r"\bexpectSame\(", tests)) < 3 if web else not re.search(r"^\s*(?:assert|try)\b", tests, re.M):
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines, outside any function."
     def run(code: str) -> tuple[bool, str]:
         if web:
             return _run_web("\n".join((setup, code, tests)))
         said = re.sub(r"^(\s*)assert ((?:[^,=\n#]|\([^()\n]*\))+?) == ([^,\n#]+)$",
                       lambda m: f"{m[0]}, ({(m[2] + ' == ' + m[3])!r}, 'got', {m[2]})", tests, flags=re.M)  # or it only learns that some line failed
-        return _run_code("\n".join((setup, code, said, "print('All checks passed.')")), prompt)
+        return _run_code("\n".join((setup, code, _counted(said), "print('All checks passed.')")), prompt)
     passed, output = run(fixed)
     if not passed:
         if _code_lines(fixed, web) != _code_lines(original, web):

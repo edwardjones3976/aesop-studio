@@ -376,6 +376,10 @@ class LocalBrain(unittest.TestCase):
                 self.assertIn(why, answer)
                 self.assertIn("so double-check it.]\n\n" + handed, answer)
 
+        for tests in ("for level, want in ((2, 4), (0, 0), (3, 9)):\n    assert rank(level) == want",
+                      "assert rank(2) == 4\nassert rank(0) == 0\ntry:\n    rank(None)\n    assert False\nexcept TypeError:\n    pass"):
+            self.assertIn("passes the same tests.]", tried({**right, "tests": tests})[0], tests)
+
         log = tried(prompt="[user]\nWrite a function that counts how many ranks are odd: 1, 2, 3.", FAKE_CODE="assert 1 == 1")[1]
         self.assertEqual(log, [*start, "write", "run:js"])  # new code has no fault to show, and it is no counting question
         self.assertNotIn(handed, self.ask("[user]\nWho wrote Dune?")[0])
