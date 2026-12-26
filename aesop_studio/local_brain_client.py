@@ -31,7 +31,7 @@ from pathlib import Path
 
 CONTEXT = 12_288          # tokens for question, program and answer together; Local Brain's own setting is 6,144
 MAX_ANSWER_TOKENS = 2048
-CODER_REPAIR_WITHIN = 185     # a third and last try with the tests in view may start up to here; Studio waits 300
+CODER_DONE_WITHIN = 280       # the coding agent starts no further answer that would end after this many seconds; Studio waits 300
 MAX_TEST_TOKENS = 1600     # the tests of an answer that it thought through; more than this and it repeats itself
 MAX_PROGRAM_TOKENS = 3072  # the program that works out or tests an answer
 MAX_PROMPT = 12_000       # characters; refused before the model is loaded
@@ -751,58 +751,72 @@ def _against(output: str) -> int:
 def _said(output: str) -> dict[str, str]:
     """What an answer gave in each test that spoke against it."""
     output = output.split("\n\nThe same tests on the code from the message:", 1)[0]
-    return {what: gave for what, gave in re.findall(r"^FAILED ([^\n]*?): (got .*?(?=, wanted )|it [^\n]*)", output, re.S | re.M)}
+    return {what: gave for what, gave in re.findall(r"^FAILED ([^\n]*?): (got .*?(?=, wanted )|it [^\n]*)", output, re.S | re.M)} \
+        | dict(re.findall(r"^AssertionError: \((.*), ('got', .*)\)$", output, re.M))
 
 
 def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began: float) -> tuple[dict, str, str, str]:
     """(the answer to give, verdict, its tests, what they printed). When a test speaks against the answer, the coding agent
-    works out a second one without seeing the first or the tests, and the same tests judge both. Tests are written without
-    thinking and are often wrong; shown one, the model bends a right answer until it fits. So the first answer stays,
-    unless the second does better. An answer without code also gets a second one, which counts only if it passes. If both fail and never give the same wrong result, the tests are probably right: then
-    it sees them and corrects its answer, and that one counts only if it passes them all."""
-    verdict, tests, output = "", "", ""
-    def spent() -> float:
-        return time.monotonic() - began
+    works out others, and the same tests judge them all. Tests are written without thinking and are often wrong; shown one,
+    the model bends a right answer until it fits. So the next answer sees neither the first nor the tests, and two answers
+    with the same results outvote them. While no two agree on anything, the tests are probably right: then every other try
+    corrects the best answer so far with the tests in view. In the end the one with the fewest tests against it is given.
+    An answer without code also gets a second one, which counts only if it passes."""
+    slowest = 0.0
+    def time_left() -> bool:  # for one more answer like the slowest so far
+        return time.monotonic() - began + 1.3 * slowest < CODER_DONE_WITHIN
+    def answer(asked: str, seed: int) -> dict | None:
+        nonlocal slowest
+        start = time.monotonic()
+        reply = _think(engine, asked, room, not fault, seed=seed)
+        slowest = max(slowest, time.monotonic() - start)
+        return reply if _code_of(reply) else None
+    def shown(reply: dict) -> str:
+        return f"\n\n<your_answer>\n{reply['content'][:6000]}\n</your_answer>"
     if not _code_of(draft):  # something is missing, impossible or right already, or so it says
-        second = _think(engine, prompt, room, not fault, seed=1)
-        if _code_of(second):
-            shown = f"\n\n<your_answer>\n{second['content'][:6000]}\n</your_answer>"
+        if second := answer(prompt, 1):
             for again in range(2):
-                tried = _prove(engine, prompt, shown, {"temperature": 0.4, "seed": again} if again else None, _code_of(second), fault)
+                tried = _prove(engine, prompt, shown(second), {"temperature": 0.4, "seed": again} if again else None, _code_of(second), fault)
                 if tried[0] in ("shown", "passed"):
                     return second, *tried
                 if tried[0] != "failed":
                     break
         return draft, "", "", ""
+    verdict, tests, output = "", "", ""
     for again in range(4):
-        if verdict in ("shown", "passed", "no fault") or again and spent() >= CODER_RETRY_WITHIN:
+        if verdict in ("shown", "passed", "no fault", "refuted") or again and time.monotonic() - began >= CODER_RETRY_WITHIN:
             break
-        failed, held = f"\n\n<your_answer>\n{draft['content'][:6000]}\n</your_answer>", {}
+        failed, held = shown(draft), {}
         if again:
             failed += "\n\n[" + ("Your tests pass on the code as it was given, so they do not show the fault. Test the reported case itself."
                                  if verdict == "not shown" else "Your last tests did not work. Do not send the same again.") + f"]\n{tests[:6000]}\n{output}"
         verdict, tests, output = _prove(engine, prompt, failed, {"temperature": 0.4, "seed": again} if again else None, _code_of(draft), fault, held)
-        if verdict == "refuted":
-            best = (draft, verdict, tests, output)
-            second = _think(engine, prompt, room, not fault, seed=1) if spent() < CODER_RETRY_WITHIN else None
-            if not _code_of(second) or _code_lines(_code_of(second), False) == _code_lines(_code_of(draft), False):
-                return best
-            other = (second, *_prove(engine, prompt, "", None, _code_of(second), fault, held))
-            if other[1] in ("shown", "passed"):
-                return other
-            one, two = _said(output), _said(other[3])
-            if other[1] == "refuted" and _against(other[3]) < _against(output):
-                best = other
-            if one and two and not any(two.get(what) == gave for what, gave in one.items()) and spent() < CODER_REPAIR_WITHIN:
-                third = _think(engine, prompt + f"\n\n<your_answer>\n{best[0]['content'][:6000]}\n</your_answer>\n\n[These tests did not pass on that "
-                               f"answer:]\n{best[2][:4000]}\n\n{best[3][:1500]}\n\n[Go through the rules of the message again, correct your answer "
-                               "and answer the message again in full.]", room, not fault)
-                if _code_of(third):
-                    last = (third, *_prove(engine, prompt, "", None, _code_of(third), fault, held))
-                    if last[1] in ("shown", "passed"):
-                        return last
-            return best
-    return draft, verdict, tests, output
+    best = (draft, verdict, tests, output)
+    if verdict != "refuted":
+        return best
+    slowest, earlier, agree = max(slowest, 20.0), [best], False
+    for seed in range(1, 7):
+        if not time_left():
+            break
+        corrects = not agree and seed % 2 == 0
+        asked = prompt if not corrects else (
+            prompt + shown(best[0]) + f"\n\n[These tests did not pass on that answer:]\n{best[2][:4000]}\n\n{best[3][:1500]}\n\n[Go through the rules of the "
+            "message again, correct your answer and answer the message again in full. A test can be wrong: then follow the rules.]")
+        if not (other := answer(asked, seed)):
+            continue
+        tried = (other, *_prove(engine, prompt, "", None, _code_of(other), fault, held))
+        if tried[1] in ("shown", "passed"):
+            return tried
+        said = _said(tried[3])
+        if tried[1] == "refuted" and not corrects:
+            for one in earlier:  # the same results from two answers that did not know of each other
+                if _said(one[3]) == said and said or _code_lines(_code_of(one[0]), False) == _code_lines(_code_of(other), False):
+                    return one
+                agree = agree or any(said.get(what) == gave for what, gave in _said(one[3]).items())
+            earlier.append(tried)
+        if tried[1] == "refuted" and _against(tried[3]) < _against(best[3]):
+            best = tried
+    return best
 
 
 def _hand_over(engine, spec: dict):

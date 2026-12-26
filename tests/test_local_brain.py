@@ -410,7 +410,7 @@ class LocalBrain(unittest.TestCase):
                 if more.get("json_schema"):
                     return {"content": json.dumps({"rules": [], "tests": tests})}
                 seen.append(messages[1]["content"])
-                return left.pop(0)
+                return left.pop(0) if left else {"content": "", "finish_reason": "stop"}
             with mock.patch.object(local_brain_client, "_run_web", self.node):
                 got = local_brain_client._test_answer(SimpleNamespace(chat=chat), "[user]\nWrite a TypeScript function top(list: number[]): number for the highest.\n```ts\n```",
                                                       first, False, 100, local_brain_client.time.monotonic())
@@ -420,9 +420,11 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual((got, verdict, len(seen)), (right, "passed", 2))
         self.assertNotIn("did not pass", seen[0])
         self.assertIn("got -8, wanted 2", seen[1])
-        self.assertEqual(tried(last, last)[:2], (first, "refuted"))  # its correction did not pass either
+        better = answer("return list[list.length - 1];")
+        self.assertEqual(tried(last, last)[:2], (first, "refuted"))  # no better either
+        self.assertEqual(tried(last, better)[:2], (better, "refuted"))  # one test against it instead of three
         same = answer("return list[0] - 9 + 0;")
-        self.assertEqual((tried(same)[0], len(tried(same)[2])), (first, 1))  # two answers say the test is wrong
+        self.assertEqual((tried(same, right)[0], len(tried(same, right)[2])), (first, 1))  # two answers say the test is wrong
         quoted = [{**test, "want": "'throws'"} for test in tests]
         self.assertEqual(tried(answer("return 'throws';"), tests=quoted)[1], "passed")
 
@@ -567,7 +569,7 @@ class LocalBrain(unittest.TestCase):
         self.assertTrue(answer.startswith(worked_out + "\n\n[The coding agent tested the code you gave and could not"), answer)
         wrong_test = {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 0\nassert rank(3) == 9"}
         answer, log = tried(wrong_test, right, FAKE_ANSWER=worked_out)
-        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think"])  # a second answer comes out the same
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think", "run:js", "run:js"])  # a second answer comes out the same
         self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
         first = worked_out.replace("level * level", "level * 4")  # this one was wrong, and its tests said so
         answer, log = tried(right, FAKE_ANSWER=first, FAKE_SECOND_THOUGHT=worked_out)
