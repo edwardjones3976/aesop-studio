@@ -62,7 +62,7 @@ class DualGpuBrainEngine:
             if "kind" in json_schema["properties"]:
                 log("sort")
                 return {"content": json.dumps({"kind": os.environ.get("FAKE_KIND", "other")})}
-            if "original" in json_schema["properties"]:
+            if "tests" in json_schema["properties"]:
                 log("prove")
                 LOG.with_name("proof.txt").write_text(text, encoding="utf-8")
                 proofs = json.loads(os.environ["FAKE_PROOFS"])
@@ -75,7 +75,8 @@ class DualGpuBrainEngine:
         if enable_thinking:
             log("think")
             if os.environ.get("FAKE_THOUGHT_TOO_LONG"): return {"content": "", "finish_reason": "length"}
-        return {"content": os.environ.get("FAKE_ANSWER") or "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
+        second = "These tests did not pass" in messages[1]["content"] and os.environ.get("FAKE_SECOND_THOUGHT")
+        return {"content": second or os.environ.get("FAKE_ANSWER") or "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
                 "finish_reason": os.environ.get("FAKE_FINISH", "stop")}
 """,
     # Runs the command's Python program here, so the test covers the quoting and what the program is given.
@@ -411,30 +412,35 @@ class LocalBrain(unittest.TestCase):
         settings = self.brain / "coding_agent.json"
         plain = settings.read_text()
         settings.write_text(json.dumps({**json.loads(plain), "think": 4500}))
-        answer, log = tried(right, FAKE_ANSWER="THOUGHT")
-        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js"])
-        self.assertIn("<your_answer>\nTHOUGHT\n", (self.brain / "proof.txt").read_text(encoding="utf-8"))
-        self.assertIn("passes the same tests.]", answer)
-        answer = tried({**right, "tests": ""}, FAKE_ANSWER="THOUGHT")[0]  # no test worked, so its own answer it is
-        self.assertTrue(answer.startswith("THOUGHT\n\n[Brain could not run"), answer)
+        answer, log = tried(right, FAKE_ANSWER="It is missing.")  # no code in it, so nothing to test
+        self.assertEqual(log, [*start, "think"])
+        self.assertTrue(answer.startswith("It is missing.\n\n[Brain could not run"), answer)
         worked_out = f"Here:\n```python\n{right['fixed']}\n```"
-        other = {**right, "fixed": "def rank(level):\n    return level ** 2"}  # passes the tests, but is not what it worked out
-        answer, log = tried(other, right, FAKE_ANSWER=worked_out)
-        self.assertEqual(log, [*start, "think", "prove", "prove", "run:js", "run:js"])
-        self.assertIn("fixed is not the code from your answer", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        answer, log = tried(right, FAKE_ANSWER=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js"])
+        self.assertIn("<your_answer>\nHere:\n", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        self.assertIn("passes the same tests.]", answer)
+        answer = tried({**right, "tests": ""}, FAKE_ANSWER=worked_out)[0]  # no test worked, so its own answer it is
+        self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
         wrong_test = {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 0\nassert rank(3) == 9"}
         answer, log = tried(wrong_test, right, FAKE_ANSWER=worked_out)
-        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think", "prove", "run:js", "run:js"])  # a test failed: it thinks again
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think"])  # it thinks again, and stands by its code
+        self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
+        first = worked_out.replace("level * level", "level * 4")  # this one was wrong, and its tests said so
+        answer, log = tried({**right, "fixed": right["fixed"].replace("level * level", "level * 4")}, right, FAKE_ANSWER=first, FAKE_SECOND_THOUGHT=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think", "prove", "run:js", "run:js"])
         self.assertIn("passes the same tests.]", answer)
-        self.assertIn("so nothing here is tested", tried(wrong_test, FAKE_ANSWER="")[0])
-        tried({**right, "setup": ",", "tests": "def rank(level): return 4\n" + right["tests"]})
+        self.assertIn("so nothing here is tested", tried(wrong_test, FAKE_THOUGHT_TOO_LONG="1")[0])
+        tried({**right, "setup": ",", "tests": "def rank(level): return 4\n" + right["tests"]}, FAKE_ANSWER=worked_out)
         self.assertIn("tests define rank again", (self.brain / "proof.txt").read_text(encoding="utf-8"))
         new = "[user]\nWrite a Python function that squares a rank."
-        log = tried(prompt=new, FAKE_ANSWER=worked_out, FAKE_CODE=right["fixed"] + "\n" + right["tests"])[1]
-        self.assertEqual(log, [*start, "think", "write", "run:js"])
-        log = tried(prompt=new, FAKE_ANSWER=worked_out, FAKE_CODE=other["fixed"] + "\n" + right["tests"])[1]
-        self.assertEqual(log, [*start, "think", "write", "write", "run:js"])  # the second try may differ
-        self.assertIn("It does not test the code from your answer", (self.brain / "asked.txt").read_text(encoding="utf-8"))
+        answer, log = tried(right, prompt=new, FAKE_ANSWER=worked_out)  # its code is tested as it is, and is not written again
+        self.assertEqual(log, [*start, "think", "prove", "run:js"])
+        self.assertTrue(answer.startswith(worked_out + "\n\n[The coding agent wrote tests for this code"), answer)
+        answer, log = tried({**right, "tests": "assert rank(two) == 4\nassert rank(0) == 0\nassert rank(3) == 9"}, right, prompt=new, FAKE_ANSWER=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "prove", "run:js"])  # a mistake in a test says nothing about the code
+        lost = worked_out.replace("level * level", "level * levels")
+        self.assertEqual(tried(right, prompt=new, FAKE_ANSWER=lost, FAKE_SECOND_THOUGHT=worked_out)[1], [*start, "think", "prove", "run:js", "think", "prove", "run:js"])
         self.assertIn("passes the same tests.]", tried(right, FAKE_THOUGHT_TOO_LONG="1")[0])
         self.assertNotIn("<your_answer>", (self.brain / "proof.txt").read_text(encoding="utf-8"))
         settings.write_text(plain)
