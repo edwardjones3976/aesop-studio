@@ -440,6 +440,10 @@ class LocalBrain(unittest.TestCase):
         engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
         with mock.patch.object(local_brain_client, "_run_web", self.node):
             self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite a TypeScript class Counter.", answer=answer, fault=False)[0], "passed")
+            answer = "let total = 0;\nclass Counter {\n  next() { return ++total; }\n}"  # two counters with one count, used in turns
+            tests = [{"what": str(n), "given": given, "call": f"{name}.next()", "want": str(n)} for n, name, given in (
+                (1, "a", "const a = new Counter()"), (2, "b", "const b = new Counter()"), (3, "a", ""), (4, "b", ""), (5, "c", "const c = new Counter()"), (6, "a", ""))]
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite a TypeScript class Counter.", answer=answer, fault=False)[0], "passed")
 
     def test_a_failed_assert_says_what_it_got(self):
         for line, said in (("assert 'a == b' == fmt('ab')", None), ("assert fmt('ab', (1, 2)) == 'c'", "\"fmt('ab', (1, 2)) == 'c'\", 'got', 'a == b'")):
@@ -479,7 +483,8 @@ class LocalBrain(unittest.TestCase):
         engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
         prompt = "[user]\nbase is wrong. Fix it.\n```ts\nimport { posix } from \"node:path\";\nimport { x } from './x';\n" + code % "dirname" + "\n```"
         with mock.patch.object(local_brain_client, "_run_web", self.node):
-            self.assertEqual(local_brain_client._prove(engine, prompt, answer=code % "basename")[0], "shown")
+            for brought in ("", "import { posix } from \"node:path\";\n", "import { posix, win32 } from 'node:path';\n"):
+                self.assertEqual(local_brain_client._prove(engine, prompt, answer=brought + code % "basename")[0], "shown", brought)
 
     def test_the_definitions_in_a_message_are_found_whole(self):
         code = ["interface Loan { book: string; back: number | null }", "const FINE = 20;", "/** It's the last day. */", "const open = (all: Loan[]): Loan[] =>\n  all.filter((one) => one.back === null);",

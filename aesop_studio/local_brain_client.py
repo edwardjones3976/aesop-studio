@@ -543,9 +543,10 @@ def _still_open(line: str) -> dict[str, int]:
 
 
 def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
-    """Web tests from their forms, each in its own block, so that one that stops does not hide the others. known are the
-    names that the code beside them holds. A form that cannot be read, or that has its own copy of the code it tests, is left out."""
-    ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []  # made: [given, what guards it, its checks]
+    """Web tests from their forms, each in its own block, so that one that stops does not hide the others. What stands
+    between a value and the last test that uses it goes in that value's block, so that everything runs in the order it was
+    written. known are the names that the code beside them holds. A form that cannot be read, or that has its own copy of the code it tests, is left out."""
+    ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []  # made: [given, its check, what guards both, the last one that must stay in its block]
     later = re.search(r"\basync\b|\bPromise\b", code)  # its results come later, and so do its refusals
     def broken(part: str) -> bool:
         return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
@@ -554,7 +555,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
     def declared(part: str) -> set[str]:
         return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)}
-    seen: dict[str, list] = {}
+    seen: dict[str, int] = {}  # which test made the first value with this name
     for test in tests:
         what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
         if not call or not want or any(broken(part) for part in (given, call, want)) or any(";" in _bare(part) and "{" not in part for part in (call, want)):
@@ -567,27 +568,36 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
             given = f"const {unknown[0]} = {given}"
         if ours & declared(given):
             continue
-        shared = next((seen[name] for name in unknown if name in seen and name not in declared(given)), None)  # an earlier test made it
-        before = shared[0] if shared else ""
-        if "=>" not in call and any(name not in declared(given) | declared(before) for name in unknown):
+        uses = {name for name in unknown + names(given) if name in seen and name not in declared(given)}  # earlier tests made these
+        if "=>" not in call and any(name not in declared(given) | uses for name in unknown):
             continue
         what = json.dumps(what or call)
         if re.match(r"throws?\b", want):  # in quotes it is a text that the code should give
             check = f"await __rejects(async () => {call}, {what});" if later else f"expectThrows(() => {call}, {what});"
         else:
             if re.fullmatch(r"(?!(?:null|undefined|true|false|NaN|Infinity)$)[A-Za-z][a-z]*(?:[ ,-].*)?|\d+(?:,\d.*|.*[^\d\s_.+*/()-].*)", want, re.S) and not re.match(r"new |\w+ [-+*/]|(?:0[xob][\da-f_]+|[\d_.]+(?:e[-+]?\d+)?n?)$", want, re.I) \
-                    and re.match(r"\w*", want)[0] not in known | declared(given + before):
+                    and re.match(r"\w*", want)[0] not in known | declared(given) | uses:
                 want = json.dumps(want)  # a text without its quotes
             check = f"expectSame({'await ' if later and not call.startswith('await ') else ''}{call}, {want}, {what});"
-        def guarded(body: str) -> str:
+        def guarded(body: str, what: str = what) -> str:
             return f"try {{\n{body}\n}} catch (e: any) {{ __stopped(e, {what}); }}"
-        if shared:  # after the earlier ones and on the same value, which they may have changed
-            shared[2].append(guarded(f"{given};\n{check}" if given else check))
-            continue
-        made.append([given, guarded, [guarded(check)]])
+        for name in uses:
+            made[seen[name]][3] = len(made)
         for name in declared(given):
-            seen.setdefault(name, made[-1])
-    return [guarded("\n".join([given + ";" if given else "", *checks])) for given, guarded, checks in made]
+            seen.setdefault(name, len(made))
+        made.append([given + ";" if given else "", guarded(check), guarded, len(made)])
+    for one in reversed(made):  # a block inside another one ends before it
+        one[3] = max(one[3], *(last for *_, last in made[made.index(one):one[3] + 1]))
+    def block(at: int) -> str:
+        given, check, guarded, last = made[at]
+        return guarded("\n".join([given, check, *blocks(at + 1, last)]))
+    def blocks(at: int, last: int) -> list[str]:
+        found = []
+        while at <= last:
+            found.append(block(at))
+            at = made[at][3] + 1
+        return found
+    return blocks(0, len(made) - 1)
 
 
 def _whole(lines: list[str]) -> list[str]:
@@ -623,7 +633,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     one = {"type": "string"} if not forms else {"type": "object", "additionalProperties": False, "required": list(FORM), "properties": {f: {"type": "string"} for f in FORM}}
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
               "properties": {f: {"type": "array", "items": one if f == "tests" else {"type": "string"}, "minItems": 3 if f == "tests" else 0, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
-    held, after = {} if held is None else held, ""
+    held, after, imports = {} if held is None else held, "", []
     reply = held.get("reply") or engine.chat([{"role": "system", "content": system},
                          {"role": "user", "content": prompt + failed + ("\n\n[Reply with the JSON that tests your answer.]" if answer else "\n\n[Reply with the JSON that tests the reported fault.]")}],
                         json_schema=schema, **{"max_tokens": MAX_TEST_TOKENS if forms else MAX_PROGRAM_TOKENS, **(more or {})})
@@ -642,7 +652,6 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
             part["setup"], after = ("\n".join(given[name] for name in some if name not in own) for some in (names_given[:at], names_given[at:]))
             part["original"] = "\n".join(code for name, code in given.items() if name in own)
             imports = re.findall(r"""^import\b[^\n]*['"]node:[^\n]*""", prompt, re.M)  # the project's own files are not here
-            part["setup"] = "\n".join([*(line.strip() for line in dict.fromkeys(imports) if line.strip() not in answer), part["setup"]])
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         if forms:
             part["tests"] = _from_forms(part["tests"], fixed, set(given) | own)
@@ -679,7 +688,9 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines, outside any function."
     def run(code: str) -> tuple[bool, str]:
         if web:
-            return _run_web("\n".join((without(code), code, after, tests)))
+            brought = {name for line in re.findall(r"^\s*import\b[^'\"]*", code, re.M) for name in re.findall(r"\w+", line)} - {"import", "from", "type", "as"}
+            more = [line.strip() for line in dict.fromkeys(imports) if not brought & set(re.findall(r"\w+", re.split("['\"]", line)[0]))]
+            return _run_web("\n".join((*more, without(code), code, after, tests)))
         return _run_code("\n".join((without(code), code, _counted(tests), "print('All checks passed.')")), prompt)
     passed, output = run(fixed)
     if not passed:
