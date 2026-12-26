@@ -394,6 +394,43 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(proved(*good, fault=False)[0], "passed")
         self.assertEqual(proved(*good[:2])[0], "failed")
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_an_answer_is_corrected_from_its_tests_only_when_two_answers_disagree(self):
+        def answer(body):
+            return {"content": f"```ts\nfunction top(list: number[]): number {{ {body} }}\n```", "finish_reason": "stop"}
+        tests = [{"what": what, "given": "", "call": f"top({what})", "want": want} for what, want in (("[1, 2]", "2"), ("[3, 1]", "3"), ("[5]", "5"))]
+        right, first, last = answer("return Math.max(...list);"), answer("return list[0] - 9;"), answer("return list.length + 70;")
+        def tried(*answers, tests=tests):
+            left, seen = list(answers), []
+            def chat(messages, **more):
+                if more.get("json_schema"):
+                    return {"content": json.dumps({"rules": [], "tests": tests})}
+                seen.append(messages[1]["content"])
+                return left.pop(0)
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                got = local_brain_client._test_answer(SimpleNamespace(chat=chat), "[user]\nWrite a TypeScript function top(list: number[]): number for the highest.\n```ts\n```",
+                                                      first, False, 100, local_brain_client.time.monotonic())
+            return got[0], got[1], seen
+        self.assertEqual(tried(right)[:2], (right, "passed"))
+        got, verdict, seen = tried(last, right)
+        self.assertEqual((got, verdict, len(seen)), (right, "passed", 2))
+        self.assertNotIn("did not pass", seen[0])
+        self.assertIn("got -8, wanted 2", seen[1])
+        self.assertEqual(tried(last, last)[:2], (first, "refuted"))  # its correction did not pass either
+        same = answer("return list[0] - 9 + 0;")
+        self.assertEqual((tried(same)[0], len(tried(same)[2])), (first, 1))  # two answers say the test is wrong
+        quoted = [{**test, "want": "'throws'"} for test in tests]
+        self.assertEqual(tried(answer("return 'throws';"), tests=quoted)[1], "passed")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_an_import_from_the_message_reaches_the_tests(self):
+        code = "function base(path: string) {\n  return posix.%s(path);\n}"
+        tests = [{"what": path, "given": "", "call": f"base('{path}')", "want": "'b'"} for path in ("a/b", "/b", "x/y/b")]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        prompt = "[user]\nbase is wrong. Fix it.\n```ts\nimport { posix } from \"node:path\";\nimport { x } from './x';\n" + code % "dirname" + "\n```"
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, prompt, answer=code % "basename")[0], "shown")
+
     def test_the_definitions_in_a_message_are_found_whole(self):
         code = ["interface Loan { book: string; back: number | null }", "const FINE = 20;", "/** It's the last day. */", "const open = (all: Loan[]): Loan[] =>\n  all.filter((one) => one.back === null);",
                 "type Kind =\n  | 'a'\n  | 'b';", "export function add(\n  a: number, // don't\n): number {\n  if (a) {\n\n    return 1;\n  }\n  return 2;\n}", "class Gone extends Error {}"]

@@ -31,6 +31,7 @@ from pathlib import Path
 
 CONTEXT = 12_288          # tokens for question, program and answer together; Local Brain's own setting is 6,144
 MAX_ANSWER_TOKENS = 2048
+CODER_REPAIR_WITHIN = 185     # a third and last try with the tests in view may start up to here; Studio waits 300
 MAX_TEST_TOKENS = 1600     # the tests of an answer that it thought through; more than this and it repeats itself
 MAX_PROGRAM_TOKENS = 3072  # the program that works out or tests an answer
 MAX_PROMPT = 12_000       # characters; refused before the model is loaded
@@ -543,7 +544,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         for name in declared(given):
             seen.setdefault(name, given)
         what = json.dumps(what or call)
-        if re.match(r"\W*throws?\b", want):
+        if re.match(r"throws?\b", want):  # in quotes it is a text that the code should give
             check = f"expectThrows(() => {call}, {what});"
         else:
             if re.fullmatch(r"(?!(?:null|undefined|true|false|NaN|Infinity)$)[A-Za-z][a-z]*(?:[ ,-].*)?|\d+(?:,\d.*|.*[^\d\s_.+*/()-].*)", want, re.S) and not re.match(r"new |\w+ [-+*/]", want) \
@@ -603,6 +604,8 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
         if forms:
             given, own = _pieces(prompt), {m[2] for line in answer.split("\n") if (m := PIECE.match(line))}
             part["setup"], part["original"] = ("\n".join(code for name, code in given.items() if (name in own) == mine) for mine in (False, True))
+            imports = re.findall(r"""^import\b[^\n]*['"]node:[^\n]*""", prompt, re.M)  # the project's own files are not here
+            part["setup"] = "\n".join([*(line.strip() for line in dict.fromkeys(imports) if line.strip() not in answer), part["setup"]])
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         if forms:
             part["tests"] = _from_forms(part["tests"], fixed, set(given) | own)
@@ -710,14 +713,23 @@ def _against(output: str) -> int:
     return int(counted[0]) if counted else 99
 
 
+def _said(output: str) -> dict[str, str]:
+    """What an answer gave in each test that spoke against it."""
+    output = output.split("\n\nThe same tests on the code from the message:", 1)[0]
+    return {what: gave for what, gave in re.findall(r"^FAILED ([^\n]*?): (got .*?(?=, wanted )|it [^\n]*)", output, re.S | re.M)}
+
+
 def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began: float) -> tuple[dict, str, str, str]:
     """(the answer to give, verdict, its tests, what they printed). When a test speaks against the answer, the coding agent
     works out a second one without seeing the first or the tests, and the same tests judge both. Tests are written without
     thinking and are often wrong; shown one, the model bends a right answer until it fits. So the first answer stays,
-    unless the second does better."""
+    unless the second does better. If both fail and never give the same wrong result, the tests are probably right: then
+    it sees them and corrects its answer, and that one counts only if it passes them all."""
     verdict, tests, output = "", "", ""
+    def spent() -> float:
+        return time.monotonic() - began
     for again in range(4):
-        if verdict in ("shown", "passed", "no fault") or again and time.monotonic() - began >= CODER_RETRY_WITHIN:
+        if verdict in ("shown", "passed", "no fault") or again and spent() >= CODER_RETRY_WITHIN:
             break
         failed, held = f"\n\n<your_answer>\n{draft['content'][:6000]}\n</your_answer>", {}
         if again:
@@ -725,12 +737,25 @@ def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began
                                  if verdict == "not shown" else "Your last tests did not work. Do not send the same again.") + f"]\n{tests[:6000]}\n{output}"
         verdict, tests, output = _prove(engine, prompt, failed, {"temperature": 0.4, "seed": again} if again else None, _code_of(draft), fault, held)
         if verdict == "refuted":
-            second = _think(engine, prompt, room, not fault, seed=1) if time.monotonic() - began < CODER_RETRY_WITHIN else None
-            if _code_of(second) and _code_lines(_code_of(second), False) != _code_lines(_code_of(draft), False):
-                other = _prove(engine, prompt, "", None, _code_of(second), fault, held)
-                if other[0] in ("shown", "passed") or other[0] == "refuted" and _against(other[2]) < _against(output):
-                    return second, *other
-            break
+            best = (draft, verdict, tests, output)
+            second = _think(engine, prompt, room, not fault, seed=1) if spent() < CODER_RETRY_WITHIN else None
+            if not _code_of(second) or _code_lines(_code_of(second), False) == _code_lines(_code_of(draft), False):
+                return best
+            other = (second, *_prove(engine, prompt, "", None, _code_of(second), fault, held))
+            if other[1] in ("shown", "passed"):
+                return other
+            one, two = _said(output), _said(other[3])
+            if other[1] == "refuted" and _against(other[3]) < _against(output):
+                best = other
+            if one and two and not any(two.get(what) == gave for what, gave in one.items()) and spent() < CODER_REPAIR_WITHIN:
+                third = _think(engine, prompt + f"\n\n<your_answer>\n{best[0]['content'][:6000]}\n</your_answer>\n\n[These tests did not pass on that "
+                               f"answer:]\n{best[2][:4000]}\n\n{best[3][:1500]}\n\n[Go through the rules of the message again, correct your answer "
+                               "and answer the message again in full.]", room, not fault)
+                if _code_of(third):
+                    last = (third, *_prove(engine, prompt, "", None, _code_of(third), fault, held))
+                    if last[1] in ("shown", "passed"):
+                        return last
+            return best
     return draft, verdict, tests, output
 
 
