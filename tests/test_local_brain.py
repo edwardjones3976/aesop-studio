@@ -315,6 +315,12 @@ class LocalBrain(unittest.TestCase):
         long = "[user]\nFix saveRoom.\nclass Rooms {\n  async saveRoom(\n    room: Room,\n    done: () => void,\n  ): Promise<void> {\n  }\n}"
         self.assertEqual(local_brain_client._missing(long), [])
         self.assertEqual(local_brain_client._missing("[user]\nPlease fix this.\nThe function saveRoom() is slow.\nfunction store() {}"), ["saveRoom"])
+        for named in ("I need to fix `saveRoom`.", "Please fix a function `saveRoom`.", "Make sure to fix saveRoom."):
+            self.assertEqual(local_brain_client._missing("[user]\n" + named), ["saveRoom"], named)
+        for fine in ("Do not change the function `logEvent`.", "Don't touch the function logEvent.", "Leave the function logEvent alone.", "Never edit `logEvent`."):
+            self.assertEqual(local_brain_client._missing(f"[user]\nFix `saveRoom`. {fine}\nfunction saveRoom(room) {{}}"), [], fine)
+        self.assertEqual(local_brain_client._missing("[user]\nFix the method saveRoom.\nconst store = {\n  saveRoom: room => room,\n};"), [])
+        self.assertEqual(local_brain_client._missing("[user]\nWrite a function to update userName."), [])
         earlier = "[assistant]\nfunction lowestBid(a) { return a; }\n\n[user]\nNow change lowestBid() so that it skips passes."
         self.assertEqual(local_brain_client._missing(earlier), [])
         for fine in ("Fix the function below.", "Write a function lowestBid and fix nothing else.", "Add a function called lowestBid, then update rank.",

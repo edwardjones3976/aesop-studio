@@ -119,6 +119,8 @@ NAME = r"(?:`([A-Za-z_]\w*)(?:\(\))?`|([A-Za-z_]\w*)(?=\(\))|(?<![\w./-])(?!i(?:
 CHANGES = r"\b(?:correct|fix|repair|change|edit|update|rewrite|refactor|simplify|improve|debug|extend)\b"
 CODE_NAMED = re.compile(rf"(?i:\b(?:function|method|class|helper|hook)\s+|{CHANGES}\s+(?:the\s+|my\s+|our\s+)?){NAME}")
 MADE_NEW = re.compile(r"\b(?:(?:write|add|create|make|build|implement|introduce)\s+(?:(?!(?:for|to|of|in|on|from|that|which|so)\b)[\w-]+\s+){0,6}|(?:named|called|into|to|new|a|an)\s+(?:(?:the|a|an|new|small|helper)\s+)*)$", re.I)
+NEW_TO_CHANGE = re.compile(r"\b(?:write|add|create|make(?! sure)|build|implement|introduce)\b[^.\n]*\bto\s+$", re.I)  # "Write a function to update userName"
+LEFT_ALONE = re.compile(rf"\b(?:do not|don['’]t|never|without|leave)\s+(?:(?:{CHANGES[2:-2]}|touch|alter|modify|touching|changing|altering|modifying|editing)\s+)?(?:(?:the|my|our|any)\s+)*$", re.I)
 CODE_LINE = re.compile(r"^(?:\s{2,}|\t|\s*(?://|/\*|\*|#|[)}\]]|import |from \w+ import|@\w)).*$|^.*(?:[{};]|=>|\w = .*)\s*$", re.M)
 CODE_SETUP = r'''
 import os, re
@@ -318,9 +320,11 @@ def _missing(prompt: str) -> list[str]:
     for found in CODE_NAMED.finditer(said):
         name = next(group for group in found.groups() if group)
         defined = (rf"\b(?:function\*?|const|let|var|class|interface|type|enum|def|fn|func|sub)\s+{name}(?!\s*\(\)(?!\s*[:{{-]))\s*(?:[(<=:{{]|extends\b|implements\b)"
-                   rf"|^\s*(?:(?:public|private|protected|static|async|export|get|set)\s+)*{name}\s*(?:(?:<[^>\n]*>)?\((?:[^()]|\([^()]*\))*\)\s*(?::[^;{{}}]{{0,200}})?\{{|[:=]\s*(?:async\b|function\b|\())"
+                   rf"|^\s*(?:(?:public|private|protected|static|async|export|get|set)\s+)*{name}\s*(?:(?:<[^>\n]*>)?\((?:[^()]|\([^()]*\))*\)\s*(?::[^;{{}}]{{0,200}})?\{{|[:=]\s*(?:async\b|function\b|\(|\w+\s*=>))"
                    rf"|\bimport\b[^\n]*\b{name}\b")
-        if name not in names and not MADE_NEW.search(said[:found.start()]) and not re.search(defined, prompt, re.M):
+        before, change = said[:found.start()], re.match(CHANGES, found[0], re.I)
+        new = NEW_TO_CHANGE.search(before) if change else MADE_NEW.search(before) and not re.search(CHANGES + r"\s+an?\s+$", before, re.I)
+        if name not in names and not new and not LEFT_ALONE.search(before) and not re.search(defined, prompt, re.M):
             names.append(name)
     return names
 
