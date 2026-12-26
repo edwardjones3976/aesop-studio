@@ -357,6 +357,15 @@ class LocalBrain(unittest.TestCase):
             self.assertIn("FAILED " + wrong, said)
         self.assertIn("level is not defined", tried("expectThrows(() => level(5), 'c');").stderr)
 
+    def test_tests_with_a_lost_bracket_and_code_in_two_blocks_are_put_together(self):
+        whole = local_brain_client._whole(['const m = 1; expectThrows(() => f(m, "x"),;', "four (is refused);", "expectSame(f(1), 2, 'two'\n  ], // NOTE;",
+                               '{ const s = { a: 1 }; expectSame(f(s), [1], "it\'s"); };'])
+        self.assertEqual(whole, ['const m = 1; expectThrows(() => f(m, "x"), "four (is refused)");', "expectSame(f(1), 2, 'two');",
+                                 '{ const s = { a: 1 }; expectSame(f(s), [1], "it\'s"); };'])
+        text = "Wrong:\n```python\nimport math\ndef root(x):\n    return x\n@cache\ndef two():\n    return 2\nprint(root(4))\n```\nRight:\n```python\ndef root(x):\n    return math.sqrt(x)\n```"
+        self.assertEqual(local_brain_client._code_of({"content": text}), "import math\n@cache\ndef two():\n    return 2\ndef root(x):\n    return math.sqrt(x)")
+        self.assertEqual(local_brain_client._code_of({"content": "Nothing to correct."}), "")
+
     def test_code_goes_to_the_coding_agent_and_a_fault_is_shown_first(self):
         (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "args": ["--cache-ram", "0"]}))
         given = "def rank(level):\n    return level * 3"

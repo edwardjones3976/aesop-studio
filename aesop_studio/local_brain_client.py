@@ -468,6 +468,24 @@ def _defined(prompt: str, name: str) -> bool:
     return bool(re.search(rf"^.*\bimport\b[^\n]*\b{name}\b|\b(?:def|class|const|let|var|function\*?|enum)\s+{name}\b|^{name}\s*(?::[^=\n]+)?=(?!=)", prompt, re.M))
 
 
+def _whole(lines: list[str]) -> list[str]:
+    """Web tests with their brackets closed. A test's description that became an entry of its own goes back into its test."""
+    def still_open(line: str) -> dict[str, int]:
+        bare = re.sub(r"""(['"`])(?:\\.|(?!\1).)*\1""", "", line, flags=re.S)
+        return {pair: bare.count(pair[0]) - bare.count(pair[1]) for pair in ("()", "[]", "{}")}
+    joined: list[str] = []
+    for line in lines:
+        if joined and "expect" not in line and still_open(joined[-1])["()"] == 1 and re.search(r"\bexpect(?:Same|Throws)\(", joined[-1]):
+            joined[-1] = f"{joined[-1].rstrip(' ,;')}, {json.dumps(line.rstrip(';'))});"
+        else:
+            joined.append(line)
+    for i, line in enumerate(joined):
+        end = re.match(r".*\bexpect(?:Same|Throws)\(.*['\"`)]", line, re.S) if any(still_open(line).values()) else None
+        if end:
+            joined[i] = end[0] + ")" * still_open(end[0])["()"] + ";"
+    return joined
+
+
 def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answer: str = "", fault: bool = True) -> tuple[str, str, str]:
     """(verdict, the tests and the corrected code, what they printed) for a reported fault. "shown": the tests fail on
     the code as it was given and pass on the corrected code. "not shown": the code as given passes them too. "no fault":
@@ -489,8 +507,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         lines = [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
         if web:  # the model often drops the last bracket of a test, or starts to close the list inside its text
-            ends = [re.match(r"expect(?:Same|Throws)\(.*(['\"`)])", line, re.S) for line in lines]
-            lines = [line if not end else end[0] + (";" if end[1] == ")" else ");") for line, end in zip(lines, ends)]
+            lines = _whole(lines)
         made = [name for line in lines for name in set(re.findall(r"\b(?:const|let)\s+(\w+)", line))]
         if web and len(set(made)) < len(made):  # two entries use the same name for their own values
             lines = [f"{{ {line} }}" for line in lines]
@@ -563,8 +580,23 @@ def _think(engine, prompt: str, room: int) -> dict | None:
 
 
 def _code_of(answer: dict | None) -> str:
-    """The code an answer ends with, or "" when it holds none: something is missing, impossible or right already."""
-    return "" if answer is None else (re.findall(r"```\w*\n(.*?)```", answer["content"], re.S) or [""])[-1].strip("\n")
+    """The code an answer ends with, with the imports and definitions of its earlier blocks that the last one leaves out,
+    or "" when it holds none: something is missing, impossible or right already."""
+    blocks = [] if answer is None else re.findall(r"```\w*\n(.*?)```", answer["content"], re.S)
+    code = blocks[-1].strip("\n") if blocks else ""
+    for block in reversed(blocks[:-1]):
+        held = {m[2] or m[3] for line in code.split("\n") if (m := STARTS.match(line))}
+        kept, marks = [], ""
+        for piece in re.split(r"^(?=[\w@])", block, flags=re.M):
+            start = STARTS.match(piece)
+            if piece.startswith("@"):
+                marks += piece
+                continue
+            if re.match(r"(?:import|from)\s", piece) or start and (start[2] or start[3]) not in held:
+                kept.append(marks + piece)
+            marks = ""
+        code = "".join([*kept, code]) if not kept or kept[-1].endswith("\n") else "".join(kept) + "\n" + code
+    return code
 
 
 def _test_answer(engine, prompt: str, draft: dict, fault: bool, room: int, began: float) -> tuple[dict, str, str, str]:
@@ -629,7 +661,9 @@ def _run_web(code: str, least: int = 3) -> tuple[bool, str]:
         if re.search(r"ERR_ACCESS_DENIED|(__dirname|__filename|require) is not defined", problem):
             return False, "It tried to open a file or start a program. Neither is possible here; test the code itself."
         problem = "\n".join(line for line in problem.split("\n") if line.strip() and not re.match(r"\s+at |file:|/tmp/|Node\.js v|node:internal|\s+triggerUncaught", line))
-        return False, (printed[-900:] + "\n" + problem[:600]).strip() or "It printed nothing."
+        said = re.search(r"^\w*Error\b.*", problem, re.M)  # a long line of code before it would push it out
+        problem = (said[0][:300] + "\n" if said and said.start() > 300 else "") + problem[:600]
+        return False, (printed[-900:] + "\n" + problem).strip() or "It printed nothing."
     except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:  # Desk Code is off, or refused the program
         return False, f"Desk Code did not run it ({type(exc).__name__})"
 
