@@ -477,6 +477,25 @@ class LocalBrain(unittest.TestCase):
             got = local_brain_client._test_answer(None, "[user]\nWrite same(n) in TypeScript.\n```ts\n```", first, False, 100, local_brain_client.time.monotonic())
         self.assertEqual(got[0], better)
 
+    def test_a_refusal_stands_only_when_most_answers_refuse(self):
+        def reply(text):
+            return {"content": text, "finish_reason": "stop"}
+        def code(n):
+            return reply(f"```ts\nexport function same(n: number) {{ return {n}; }}\n```")
+        def given(draft, *answers, verdict="passed"):
+            left = list(answers)
+            with mock.patch.object(local_brain_client, "_think", lambda *a, **k: left.pop(0) if left else None), mock.patch.object(
+                    local_brain_client, "_prove", lambda *a: (verdict, "tests", "FAILED a: got 1, wanted 2\n1 of 3 checks failed.")):
+                got = local_brain_client._test_answer(None, "[user]\nCorrect same. The report: wrong number.\n```ts\nexport function same(n: number) { return 0; }\n```",
+                                                      draft, True, 100, local_brain_client.time.monotonic())
+            return got[0], len(left)
+        no, line = reply("This cannot be done."), reply("Change it to:\n```ts\n  return n;\n```")
+        self.assertEqual(given(no, no, no, code("n")), (no, 1))  # three refusals settle it
+        self.assertEqual(given(no, code("n"), no), (code("n"), 1))
+        self.assertEqual(given(no, no, code("n"), code("n"), verdict="refuted"), (code("n"), 0))  # two against two, and the two agree
+        self.assertEqual(given(line, code("n"), verdict="shown"), (code("n"), 0))  # one line of a function is no correction
+        self.assertEqual(given(code("n"), code("n + 1 - 1"), code("n"), verdict="failed"), (code("n"), 0))  # no test works: the same code twice
+
     def test_a_failed_assert_says_what_it_got(self):
         for line, said in (("assert 'a == b' == fmt('ab')", None), ("assert fmt('ab', (1, 2)) == 'c'", "\"fmt('ab', (1, 2)) == 'c'\", 'got', 'a == b'")):
             code = "def fmt(*_): return 'a == b'\n" + local_brain_client._counted("\n".join([line] * 3))
@@ -589,7 +608,7 @@ class LocalBrain(unittest.TestCase):
         plain = settings.read_text()
         settings.write_text(json.dumps({**json.loads(plain), "think": 4500}))
         answer, log = tried(right, FAKE_ANSWER="It is missing.")  # no code in it, so nothing to test
-        self.assertEqual(log, [*start, "think", "think"])  # and a second answer says the same
+        self.assertEqual(log, [*start, "think", "think", "think"])  # and two more answers say the same
         self.assertTrue(answer.startswith("It is missing.\n\n[Brain could not run"), answer)
         refused = "These rules cannot hold together."
         self.assertTrue(tried(wrong_code := {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 1\nassert rank(3) == 9"}, FAKE_ANSWER=refused,
