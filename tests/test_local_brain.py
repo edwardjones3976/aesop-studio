@@ -423,6 +423,15 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(tried(answer("return 'throws';"), tests=quoted)[1], "passed")
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_refusal_that_comes_later_is_waited_for(self):
+        right = "async function half(n: number): Promise<number> {\n  if (n < 0) throw new RangeError('no');\n  return n / 2;\n}"
+        tests = [{"what": call, "given": "", "call": call, "want": want} for call, want in (("half(4)", "2"), ("await half(-1)", "throws"), ("half(-2)", "throws"))]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            for answer, verdict in ((right, "passed"), (right.replace("n < 0", "n < -1"), "refuted"), (right.replace("async ", "").replace("Promise<number>", "number"), "passed" )):
+                self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite half(n) in TypeScript.", answer=answer, fault=False)[0], verdict, answer)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_an_import_from_the_message_reaches_the_tests(self):
         code = "function base(path: string) {\n  return posix.%s(path);\n}"
         tests = [{"what": path, "given": "", "call": f"base('{path}')", "want": "'b'"} for path in ("a/b", "/b", "x/y/b")]
@@ -433,9 +442,10 @@ class LocalBrain(unittest.TestCase):
 
     def test_the_definitions_in_a_message_are_found_whole(self):
         code = ["interface Loan { book: string; back: number | null }", "const FINE = 20;", "/** It's the last day. */", "const open = (all: Loan[]): Loan[] =>\n  all.filter((one) => one.back === null);",
-                "type Kind =\n  | 'a'\n  | 'b';", "export function add(\n  a: number, // don't\n): number {\n  if (a) {\n\n    return 1;\n  }\n  return 2;\n}", "class Gone extends Error {}"]
+                "type Kind =\n  | 'a'\n  | 'b';", "export function add(\n  a: number, // don't\n): number {\n  if (a) {\n\n    return 1;\n  }\n  return 2;\n}", "class Gone extends Error {}",
+                "const strip = (line: string) => line.split('//')[0]; // it's cut"]
         found = local_brain_client._pieces("[user]\nFix this. A type is wrong, let us see.\n```ts\n" + "\n".join(code) + "\n```\nThanks\nconst FINE = 30;")
-        self.assertEqual(list(found), ["Loan", "FINE", "open", "Kind", "add", "Gone"])
+        self.assertEqual(list(found), ["Loan", "FINE", "open", "Kind", "add", "Gone", "strip"])
         self.assertEqual([found[name] for name in ("open", "Kind", "add")], [code[3], code[4], code[5]])
         self.assertEqual(found["FINE"], "const FINE = 30;")
 

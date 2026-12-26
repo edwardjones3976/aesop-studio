@@ -107,6 +107,11 @@ let __n = 0; const __bad: string[] = [];
   }
   __bad.push(`FAILED ${what}: it threw no error`);
 };
+(globalThis as any).__rejects = async (call: () => Promise<unknown>, what: string) => {
+  let problem: unknown, failed = false;
+  try { await call(); } catch (e) { problem = e; failed = true; }
+  (globalThis as any).expectThrows(() => { if (failed) throw problem; }, what);
+};
 (globalThis as any).__stopped = (e: any, what: string) => {
   if (e instanceof ReferenceError) throw e;
   __n++; __bad.push(`FAILED ${what}: it stopped with ${__show(e).split("\n")[0].slice(0, 200)}`);
@@ -499,7 +504,7 @@ def _pieces(prompt: str) -> dict[str, str]:
     name, lines = "", []
     for line in [*prompt.replace("\r", "").split("\n"), "end"]:
         if name:
-            code = re.sub(r"/\*.*?\*/|(?<!:)//[^\n]*", "", "\n".join(lines), flags=re.S)
+            code = re.sub(r"""((['"`])(?:\\.|(?!\2).)*\2)|/\*.*?\*/|//[^\n]*""", lambda part: part[1] or "", "\n".join(lines), flags=re.S)  # comments out, texts kept
             if any(count > 0 for count in _still_open(code).values()) or re.search(r"(?:=>|[=|&,?:+])\s*$", code) or re.match(r"\s+\S|[|&.?:})\]]", line):
                 lines.append(line)
                 continue
@@ -519,6 +524,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
     """Web tests from their forms, each in its own block, so that one that stops does not hide the others. known are the
     names that the code beside them holds. A form that cannot be read, or that has its own copy of the code it tests, is left out."""
     ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []
+    later = re.search(r"\basync\b|\bPromise\b", code)  # its results come later, and so do its refusals
     def broken(part: str) -> bool:
         return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
     def names(part: str) -> list[str]:
@@ -531,6 +537,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
         if not call or not want or any(broken(part) for part in (given, call, want)):
             continue
+        call = call if later else re.sub(r"^await\s+", "", call)
         unknown = [name for name in names(call) if name not in known and name not in WEB_NAMES]
         if re.match(r"\w+\s*=(?![=>])", given) and given.split("=")[0].strip() not in known:
             given = "let " + given
@@ -545,12 +552,12 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
             seen.setdefault(name, given)
         what = json.dumps(what or call)
         if re.match(r"throws?\b", want):  # in quotes it is a text that the code should give
-            check = f"expectThrows(() => {call}, {what});"
+            check = f"await __rejects(async () => {call}, {what});" if later else f"expectThrows(() => {call}, {what});"
         else:
             if re.fullmatch(r"(?!(?:null|undefined|true|false|NaN|Infinity)$)[A-Za-z][a-z]*(?:[ ,-].*)?|\d+(?:,\d.*|.*[^\d\s_.+*/()-].*)", want, re.S) and not re.match(r"new |\w+ [-+*/]", want) \
                     and re.match(r"\w*", want)[0] not in known | declared(given + before):
                 want = json.dumps(want)  # a text without its quotes
-            check = f"expectSame({call}, {want}, {what});"
+            check = f"expectSame({'await ' if later and not call.startswith('await ') else ''}{call}, {want}, {what});"
         block = f"{{\n{given}{';' if given else ''}\n{check}\n}}"
         made.append(f"try {{\n{before + ';' if before else ''}\n{block}\n}} catch (e: any) {{ __stopped(e, {what}); }}")
     return made
@@ -628,7 +635,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
         return "".join(block for block in blocks if not (m := STARTS.match(block)) or (m[2] or m[3]) not in held)
     if forms and fault and not original:
         return "not given", kept, "The message does not hold this code."
-    if forms and not re.search(r"\bexpect(?:Same|Throws)\(", tests):
+    if forms and not re.search(r"\b(?:expect(?:Same|Throws)|__rejects)\(", tests):
         return "failed", kept, "None of the tests could be used. Each needs given, call and want as they are described."
     setup = without(original) if not forms else setup
     if not forms and fault and (wrong := _not_given(prompt, original, web)):
@@ -638,7 +645,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     for line in tests.split("\n"):
         if (m := STARTS.match(line.strip())) and (m[2] or m[3]) in ours:
             return "failed", kept, f"tests define {m[2] or m[3]} again, so they would test themselves. Leave that out; the code beside them holds it."
-    if len(re.findall(r"\bexpect(?:Same|Throws)\(", tests)) < 3 if web else not re.search(r"^\s*(?:assert|try)\b", tests, re.M):
+    if len(re.findall(r"\b(?:expect(?:Same|Throws)|__rejects)\(", tests)) < 3 if web else not re.search(r"^\s*(?:assert|try)\b", tests, re.M):
         return "failed", kept, "It tested too little. Write at least three " + ("expectSame(got, want, 'what it tests')" if web else "assert") + " lines, outside any function."
     def run(code: str) -> tuple[bool, str]:
         if web:
