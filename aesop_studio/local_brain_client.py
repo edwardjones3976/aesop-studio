@@ -474,6 +474,9 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None) -> t
         return "no fault" if unchanged else "not shown", f"{tests}\n\n{original}", "The code from the message, unchanged:\n" + printed
     if "Desk Code did not run it" in printed:
         return "failed", kept, printed
+    for name in re.findall(r"\b(\w+)'? is not defined", printed):  # failing without what the message gave it shows no fault
+        if re.search(rf"^.*\bimport\b[^\n]*\b{name}\b|\b(?:def|class|const|let|var|function\*?|enum)\s+{name}\b|^{name}\s*(?::[^=\n]+)?=(?!=)", prompt, re.M):
+            return "failed", kept, f"setup leaves out {name}, which the message gives. Copy it to setup exactly as it is written there."
     return "shown", kept, f"The code from the message:\n{printed[:900]}\n\nThe corrected code:\n{output[:900]}"
 
 

@@ -383,6 +383,13 @@ class LocalBrain(unittest.TestCase):
                       "assert rank(2) == 4\nassert rank(0) == 0\ntry:\n    rank(None)\n    assert False\nexcept TypeError:\n    pass"):
             self.assertIn("passes the same tests.]", tried({**right, "tests": tests})[0], tests)
 
+        root = "def root(level):\n    return math.sqrt(level)"
+        faulty = {**right, "original": root, "tests": "assert root(4) == 2\nassert root(9) == 3\nassert root(0) == 0", "fixed": "def root(level):\n    return level ** 0.5"}
+        asked = "[user]\nroot is broken. Fix it.\nimport math\n" + root
+        self.assertIn("setup leaves out math", tried(faulty, prompt=asked)[0])
+        self.assertIn("could not make the reported fault happen.]", tried({**faulty, "setup": "import math", "fixed": root}, prompt=asked)[0])
+        self.assertIn("passes the same tests.]", tried(faulty, prompt="[user]\nroot is broken. Fix it.\n" + root)[0])  # the missing import is the fault
+
         settings = self.brain / "coding_agent.json"
         plain = settings.read_text()
         settings.write_text(json.dumps({**json.loads(plain), "think": 4500}))
