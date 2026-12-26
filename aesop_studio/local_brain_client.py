@@ -98,8 +98,8 @@ let __n = 0; const __bad: string[] = [];
 (globalThis as any).expectThrows = (call: () => unknown, ...more: unknown[]) => {
   __n++; const what = typeof more.at(-1) === "string" ? more.at(-1) : "check " + __n, kind = more[0] as any;
   try { call(); } catch (e: any) {
-    if (e instanceof ReferenceError) __bad.push(`FAILED ${what}: ${e.message}`);  // code left out, not a refusal
-    else if (typeof kind === "function" && !(e instanceof kind)) __bad.push(`FAILED ${what}: got ${__show(e).slice(0, 200)}, wanted ${kind.name}`);
+    if (e instanceof ReferenceError && kind !== ReferenceError) throw e;  // something was left out; the code refused nothing
+    if (typeof kind === "function" && !(e instanceof kind)) __bad.push(`FAILED ${what}: got ${__show(e).slice(0, 200)}, wanted ${kind.name}`);
     return;
   }
   __bad.push(`FAILED ${what}: it threw no error`);
@@ -466,7 +466,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draf
     web = _is_web(prompt)
     fields = ("rules", "setup", "original", "tests", "cause", "fixed")
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
-              "properties": {f: {"type": "array", "items": {"type": "string"}, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
+              "properties": {f: {"type": "array", "items": {"type": "string"}, "minItems": 3 if f == "tests" else 0, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
     reply = engine.chat([{"role": "system", "content": PROVE % (PROVE_WEB if web else PROVE_PYTHON)},
                          {"role": "user", "content": prompt + failed + "\n\n[Reply with the JSON that tests the reported fault.]"}],
                         json_schema=schema, **{"max_tokens": MAX_PROGRAM_TOKENS, **(more or {})})

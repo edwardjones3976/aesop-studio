@@ -349,11 +349,12 @@ class LocalBrain(unittest.TestCase):
         def tried(tests):
             program = self.brain / "program.mts"
             program.write_text("const __least = 3;" + local_brain_client.WEB_SETUP + code + tests, encoding="utf-8")
-            return subprocess.run(["node", "--no-warnings", "--experimental-transform-types", str(program)], capture_output=True, text=True).stdout
-        self.assertIn("All 3 checks", tried("expectSame(rank(1), 1, 'a'); expectThrows(() => rank(4), Refused, 'b'); expectThrows(() => rank(5), 'c');"))
-        said = tried("expectThrows(() => rank(1), 'a'); expectThrows(() => rank(4), TypeError, 'b'); expectThrows(() => level(5), 'c');")
-        for wrong in ("a: it threw no error", "b: got Refused", "c: level is not defined"):
+            return subprocess.run(["node", "--no-warnings", "--experimental-transform-types", str(program)], capture_output=True, text=True)
+        self.assertIn("All 3 checks", tried("expectSame(rank(1), 1, 'a'); expectThrows(() => rank(4), Refused, 'b'); expectThrows(() => rank(5), 'c');").stdout)
+        said = tried("expectThrows(() => rank(1), 'a'); expectThrows(() => rank(4), TypeError, 'b');").stdout
+        for wrong in ("a: it threw no error", "b: got Refused"):
             self.assertIn("FAILED " + wrong, said)
+        self.assertIn("level is not defined", tried("expectThrows(() => level(5), 'c');").stderr)
 
     def test_code_goes_to_the_coding_agent_and_a_fault_is_shown_first(self):
         (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "args": ["--cache-ram", "0"]}))
