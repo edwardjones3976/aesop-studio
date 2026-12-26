@@ -118,7 +118,8 @@ try {
 NAME = r"(?:`([A-Za-z_]\w*)(?:\(\))?`|([A-Za-z_]\w*)(?=\(\))|(?<![\w./-])(?!i(?:Phone|Pad|Mac|Cloud|OS)|macOS|eBay)([a-z]+(?:[A-Z]\w*|_\w+))(?![\w/-]|\.\w))"
 CHANGES = r"\b(?:correct|fix|repair|change|edit|update|rewrite|refactor|simplify|improve|debug|extend)\b"
 CODE_NAMED = re.compile(rf"(?i:\b(?:function|method|class|helper|hook)\s+|{CHANGES}\s+(?:the\s+|my\s+|our\s+)?){NAME}")
-MADE_NEW = re.compile(r"\b(?:write|add|create|make|build|implement|introduce|named|called|into|to|new|a|an)\s+(?:(?:the|a|an|new|small|helper)\s+)*$", re.I)
+MADE_NEW = re.compile(r"\b(?:(?:write|add|create|make|build|implement|introduce)\s+(?:(?!(?:for|to|of|in|on|from|that|which|so)\b)[\w-]+\s+){0,6}|(?:named|called|into|to|new|a|an)\s+(?:(?:the|a|an|new|small|helper)\s+)*)$", re.I)
+CODE_LINE = re.compile(r"^(?:\s{2,}|\t|\s*(?://|/\*|\*|#|[)}\]]|import |from \w+ import|@\w)).*$|^.*(?:[{};]|=>|\w = .*)\s*$", re.M)
 CODE_SETUP = r'''
 import os, re
 QUESTION = TEXT.rsplit("[user]\n", 1)[-1]
@@ -313,13 +314,13 @@ def _missing(prompt: str) -> list[str]:
     question = prompt.rsplit("[user]\n", 1)[-1]
     if not re.search(CHANGES, question, re.I):
         return []
-    names = []
-    for found in CODE_NAMED.finditer(question):
+    names, said = [], CODE_LINE.sub("", re.sub(r"```.*?(?:```|\Z)", "", question, flags=re.S))  # a comment in the code asks for nothing
+    for found in CODE_NAMED.finditer(said):
         name = next(group for group in found.groups() if group)
-        defined = (rf"\b(?:function\*?|const|let|var|class|interface|type|enum|def|fn|func|sub)\s+{name}\s*(?:[(<=:{{]|extends\b|implements\b)"
-                   rf"|^\s*(?:(?:public|private|protected|static|async|export|get|set)\s+)*{name}\s*(?:[(<][^\n]*\{{|[:=]\s*(?:async\b|function\b|\())"
+        defined = (rf"\b(?:function\*?|const|let|var|class|interface|type|enum|def|fn|func|sub)\s+{name}(?!\s*\(\)(?!\s*[:{{-]))\s*(?:[(<=:{{]|extends\b|implements\b)"
+                   rf"|^\s*(?:(?:public|private|protected|static|async|export|get|set)\s+)*{name}\s*(?:(?:<[^>\n]*>)?\((?:[^()]|\([^()]*\))*\)\s*(?::[^;{{}}]{{0,200}})?\{{|[:=]\s*(?:async\b|function\b|\())"
                    rf"|\bimport\b[^\n]*\b{name}\b")
-        if name not in names and not MADE_NEW.search(question[:found.start()]) and not re.search(defined, prompt, re.M):
+        if name not in names and not MADE_NEW.search(said[:found.start()]) and not re.search(defined, prompt, re.M):
             names.append(name)
     return names
 

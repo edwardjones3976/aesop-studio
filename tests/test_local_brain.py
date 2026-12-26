@@ -310,12 +310,18 @@ class LocalBrain(unittest.TestCase):
                      'import { lowestBid } from "./x";'):
             name = "lowest_bid" if "_" in line else "lowestBid"
             self.assertEqual(local_brain_client._missing(f"[user]\nFix the function {name}.\n{line}"), [], line)
+        long = "[user]\nFix saveRoom.\nclass Rooms {\n  async saveRoom(\n    room: Room,\n    done: () => void,\n  ): Promise<void> {\n  }\n}"
+        self.assertEqual(local_brain_client._missing(long), [])
+        self.assertEqual(local_brain_client._missing("[user]\nPlease fix this.\nThe function saveRoom() is slow.\nfunction store() {}"), ["saveRoom"])
         earlier = "[assistant]\nfunction lowestBid(a) { return a; }\n\n[user]\nNow change lowestBid() so that it skips passes."
         self.assertEqual(local_brain_client._missing(earlier), [])
         for fine in ("Fix the function below.", "Write a function lowestBid and fix nothing else.", "Add a function called lowestBid, then update rank.",
                      "Change rank so that it calls lowestBid().", "Change the function rank to use setTimeout.", "What does the function lowestBid do?",
                      "Fix the typo in room-notes.md and update src/lowestBid.ts.", "Rename rank to lowestBid.", "Fix my iPhone reminders.",
-                     "Update the README for GitHub and JavaScript."):
+                     "Update the README for GitHub and JavaScript.", "Write an async function `saveRoom` to fix the save race.",
+                     "Create a Python function `parse_date` to fix malformed dates.",
+                     "Fix the bug in this code:\n// Call the function saveRoom after validation.\nfunction store() {}",
+                     "Fix the bug in this code:\n```ts\n// Call the function saveRoom after validation.\n```"):
             self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
 
     def test_a_larger_context_is_loaded_for_this_answer_only(self):
