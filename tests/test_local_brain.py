@@ -383,7 +383,7 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(log, [*start, "prove", "run:js"])
         self.assertIn("could not make the reported fault happen.]", answer)
 
-        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"), ({"setup": "def rank(level):\n    return 1"}, "setup changes code"),
+        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
                            ({"tests": "def test():\n    " + right["tests"].replace("\n", "\n    ")}, "tested too little"),
                            ({"fixed": "def rank(level):\n    return 7"}, "'rank(2) == 4', 'got', 7")):
             with self.subTest(why=why):
@@ -395,6 +395,8 @@ class LocalBrain(unittest.TestCase):
         for tests in ("for level, want in ((2, 4), (0, 0), (3, 9)):\n    assert rank(level) == want",
                       "assert rank(2) == 4\nassert rank(0) == 0\ntry:\n    rank(None)\n    assert False\nexcept TypeError:\n    pass"):
             self.assertIn("passes the same tests.]", tried({**right, "tests": tests})[0], tests)
+        self.assertIn("passes the same tests.]", tried({**right, "setup": given})[0])  # original holds it already
+        self.assertIn("setup changes code", tried({**right, "setup": "def top(level):\n    return 1"}, prompt=ask + "\ndef top(level):\n    return 9")[0])
         silent = "\n".join(["try:\n    rank(None)\nexcept TypeError:\n    pass"] * 3)  # it never notices that no error came
         self.assertIn("tested too little", tried({**right, "tests": silent})[0])
 

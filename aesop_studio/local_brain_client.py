@@ -474,16 +474,21 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, draf
         part = json.loads(reply["content"])
         setup, original, fixed = (part[f].strip("\n") for f in ("setup", "original", "fixed"))
         lines = [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
+        made = [name for line in lines for name in set(re.findall(r"\b(?:const|let)\s+(\w+)", line))]
+        if web and len(set(made)) < len(made):  # two entries use the same name for their own values
+            lines = [f"{{ {line} }}" for line in lines]
         tests = "\n".join(lines)
     except (ValueError, KeyError, TypeError, AttributeError):
         return "failed", "", "It was too long. Copy in less and write fewer tests."
     setup = setup if re.search(r"\w", setup) else ""  # a lone comma for "nothing"
     kept = f"{tests}\n\n{fixed}"
+    ours = {m[2] or m[3] for line in original.split("\n") if (m := STARTS.match(line))}
+    blocks = re.split(rf"^(?={STARTS.pattern})", setup, flags=re.M)[::STARTS.groups + 1]
+    setup = "".join(block for block in blocks if not (m := STARTS.match(block)) or m[1] is None or m[2] not in ours)  # it is run with original already
     if wrong := _not_given(prompt, original, web):
         return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
     if wrong := _not_given(prompt, setup, web, setup=True):
         return "failed", kept, "setup changes code from the message. Copy this exactly as it is written there: " + wrong[:200]
-    ours = {m[2] or m[3] for line in original.split("\n") if (m := STARTS.match(line))}
     for line in tests.split("\n"):
         if (m := STARTS.match(line.strip())) and (m[2] or m[3]) in ours - {None}:
             return "failed", kept, f"tests define {m[2] or m[3]} again, so they would test themselves. Leave that out; original and fixed hold it."
