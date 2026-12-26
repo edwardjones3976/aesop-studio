@@ -385,7 +385,13 @@ class LocalBrain(unittest.TestCase):
         good = [form("rank(level)", "low, 1", "const level = 1"), form("rank(3)", "'top'"), form("rank(10);", "throws")]
         self.assertEqual(proved(*good)[0], "shown")
         self.assertEqual(proved(*good, form("rank(4)", "'top'"), cut=30)[0], "shown")  # it ran on; the finished ones count
-        self.assertEqual(proved(*good, form("rank(4", "'top'"), form("rank(5)", "1", "const rank = () => 1;"))[0], "shown")  # neither can be used
+        self.assertEqual(proved(*good, form("rank(4", "'top'"), form("rank(5)", "'top'", "const rank = () => { const a = 1; return a; };"))[0], "shown")  # one can't be used, the other's own copy is left out
+        made = local_brain_client._from_forms([form("f(x)", 12, "const f = (d) => { return d; };\nconst x = 3;"), form("f(1)", [1, None])], "function f(d) {}", {"f"})
+        self.assertEqual((made[0].count("const"), "f(x), 12," in made[0], "f(1), [1, null]," in made[1]), (1, True, True))
+        same = "/** Twice. */\nexport function two(n) {\n  return n * 2; // even\n}"
+        self.assertEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n    return n * 2\n}"))
+        self.assertNotEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n  return n + 2;\n}"))
+        self.assertNotEqual(local_brain_client._plain("def f(a):\n    return a // 2"), local_brain_client._plain("def f(a):\n    return a // 3"))
         self.assertEqual(proved(*good, form("rank(level)", "'low, 1'"), form("rank(a.b)", "'top'", "a={b:7},c=1"), form("rank(list.length)", "low, 1", "[7]"),
                                 form("rank(5)", "},{"))[0], "shown")  # what it forgets around a value is added
         self.assertEqual(proved(*good, form("rank(levels)", "1"))[0], "shown")  # nothing says what levels is

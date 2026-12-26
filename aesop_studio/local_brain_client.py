@@ -557,10 +557,21 @@ def _still_open(line: str) -> dict[str, int]:
     return {pair: bare.count(pair[0]) - bare.count(pair[1]) for pair in ("()", "[]", "{}")}
 
 
+def _statements(code: str) -> list[str]:
+    """Web code cut into its top-level statements, at the ends of lines and after semicolons outside brackets and texts."""
+    found, held = [], ""
+    for part in re.split(r"(?<=;)|\n", code):
+        held = f"{held}\n{part}" if held and not held.endswith(";") else held + part
+        if part.strip() and not any(count > 0 for count in _still_open(held).values()) and len(re.findall(r"['\"`]", TEXTS.sub("", held))) == 0:
+            found.append(held.strip())
+            held = ""
+    return [*found, held.strip()] if held.strip() else found
+
+
 def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
     """Web tests from their forms, each in its own block, so that one that stops does not hide the others. What stands
     between a value and the last test that uses it goes in that value's block, so that everything runs in the order it was
-    written. known are the names that the code beside them holds. A form that cannot be read, or that has its own copy of the code it tests, is left out."""
+    written. known are the names that the code beside them holds. A form that cannot be read is left out, and so is a copy of the code that a form tests."""
     ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []  # made: [given, its check, what guards both, the last one that must stay in its block]
     later = re.search(r"\basync\b|\bPromise\b", code)  # its results come later, and so do its refusals
     def broken(part: str) -> bool:
@@ -572,7 +583,8 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)} | _unpacked(part)
     seen: dict[str, int] = {}  # which test made the first value with this name
     for test in tests:
-        what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
+        what, given, call, want = ((value if isinstance(value := test[part], str) else json.dumps(value)).strip().rstrip(";,").strip() for part in FORM)
+        given = "\n".join(part for part in _statements(given) if not ((m := PIECE.match(part)) and m[2] in ours)).rstrip(";")  # its own copy of the code it tests
         if not call or not want or any(broken(part) for part in (given, call, want)) or any(";" in _bare(part) and "{" not in part for part in (call, want)):
             continue
         call = call if later else re.sub(r"^await\s+", "", call)
@@ -581,7 +593,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
             given = "let " + given
         elif given[:1] in ("{", "[") and unknown and not declared(given):  # the value alone, without its name
             given = f"const {unknown[0]} = {given}"
-        if ours & declared(given):
+        if ours & declared(given):  # inside another statement
             continue
         wanted = [] if re.match(r"throws?\b", want) or re.match(r"[A-Za-z]\w*(?!\w|[.\[(]|\s*$|\s+[-+*/]\s)", want) else names(want)  # a text without quotes names nothing
         uses = {name for name in unknown + names(given) + wanted if name in seen and name not in declared(given)}  # earlier tests made these
@@ -646,7 +658,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     lang, about = PROVE_WEB if web else PROVE_PYTHON
     system = PROVE % (lang, about) if not answer else TEST_ANSWER % (
         "" if forms else SETUP + (ORIGINAL if fault else ""), TEST_FORMS if web else TEST_LINES, "One must be the case that was reported, and one a case that the code in the message gets right already. " if fault else "", "beside them, with the rest of the code from the message," if forms else "between setup and tests", FORMS_WEB if web else about)
-    one = {"type": "string"} if not forms else {"type": "object", "additionalProperties": False, "required": list(FORM), "properties": {f: {"type": "string"} for f in FORM}}
+    one = {"type": "string"} if not forms else {"type": "object", "additionalProperties": False, "required": list(FORM), "properties": {f: {"type": ["string", "number", "boolean", "null", "array", "object"]} if f == "want" else {"type": "string"} for f in FORM}}  # made to put quotes around a number, the model writes nonsense
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
               "properties": {f: {"type": "array", "items": one if f == "tests" else {"type": "string"}, "minItems": 3 if f == "tests" else 0, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
     held, after, imports = {} if held is None else held, "", []
@@ -794,10 +806,18 @@ def _said(output: str) -> dict[str, str]:
         | dict(re.findall(r"^AssertionError: \((.*), ('got', .*)\)$", output, re.M))
 
 
+def _plain(code: str) -> str:
+    """Code without its comments, spaces, exports and last semicolons: what is the same here gives the same results."""
+    if re.search(r"^\s*(?:async )?(?:def|class)\b.*:\s*(?:#.*)?$", code, re.M):  # Python
+        return "\n".join(_code_lines(code, False))
+    code = TEXTS.sub(lambda part: part[0] if part[1] or part[2] is not None else " ", code)
+    return re.sub(r"\bexport\s+|;(?=\s*(?:\n|$|\}))", "", re.sub(r"[ \t]+", " ", "\n".join(line.strip() for line in code.split("\n") if line.strip())))
+
+
 def _apart(one: tuple, other: tuple) -> int:
     """In how many tests two answers gave something else. An answer that stopped before its end differs in all of them."""
     a, b = _said(one[3]), _said(other[3])
-    if one[1] == other[1] and _code_lines(_code_of(one[0]), False) == _code_lines(_code_of(other[0]), False):
+    if one[1] == other[1] and _plain(_code_of(one[0])) == _plain(_code_of(other[0])):
         return 0
     ran = [entry[1] in ("shown", "passed", "not shown") or entry[1] == "refuted" and _against(entry[3]) < 99 for entry in (one, other)]
     return sum(a.get(what) != b.get(what) for what in a.keys() | b.keys()) if all(ran) else 99
@@ -837,7 +857,7 @@ def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int,
                 break
         return reply, verdict, tests, output
     def alike(one: tuple, other: tuple) -> bool:  # the same code, or the same results in tests that speak against both
-        return _code_lines(_code_of(one[0]), False) == _code_lines(_code_of(other[0]), False) or bool(
+        return _plain(_code_of(one[0])) == _plain(_code_of(other[0])) or bool(
             one[1] == other[1] == "refuted" and _said(one[3]) and _said(one[3]) == _said(other[3]) and _against(one[3]) == _against(other[3]))
     def agreed() -> bool:  # on anything at all that the tests say is wrong
         return any(_said(a[3]).get(what) == gave for i, a in enumerate(fresh) for b in fresh[:i] for what, gave in _said(b[3]).items())
