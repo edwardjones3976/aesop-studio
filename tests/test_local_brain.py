@@ -425,6 +425,21 @@ class LocalBrain(unittest.TestCase):
         quoted = [{**test, "want": "'throws'"} for test in tests]
         self.assertEqual(tried(answer("return 'throws';"), tests=quoted)[1], "passed")
 
+    def test_a_request_for_new_code_reports_no_fault(self):
+        given = "\n```ts\ninterface Item { label: string }\nfunction old() {}\n```"
+        for text, fault in (("Write a TypeScript function repair(x: Item) to fix broken labels.", False), ("Write repair(x: Item): Item, which fixes the broken label.", False),
+                            ("Write the function old again; it is broken.", True), ("There is a bug in old. Write a function that works.", True), ("Fix old().", True)):
+            self.assertEqual(local_brain_client._reports_fault("[user]\n" + text + given), fault, text)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_code_below_the_answer_stays_below_it(self):
+        def proved(answer, tests):
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                return local_brain_client._prove(engine, "[user]\ntwice is broken. Fix it.\n```ts\nconst twice = (n: number) => n * 2;\nconst first = twice(1);\n```", answer=answer)[0]
+        tests = [{"what": str(n), "given": "", "call": f"twice(new Uint8Array([{n}])[0]) + first", "want": str(2 * n + 2)} for n in (1, 2, 3)]
+        self.assertEqual(proved("function twice(n: number) { return 2 * n; }", tests), "not shown")
+
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_a_refusal_that_comes_later_is_waited_for(self):
         right = "async function half(n: number): Promise<number> {\n  if (n < 0) throw new RangeError('no');\n  return n / 2;\n}"
@@ -514,8 +529,12 @@ class LocalBrain(unittest.TestCase):
         plain = settings.read_text()
         settings.write_text(json.dumps({**json.loads(plain), "think": 4500}))
         answer, log = tried(right, FAKE_ANSWER="It is missing.")  # no code in it, so nothing to test
-        self.assertEqual(log, [*start, "think"])
+        self.assertEqual(log, [*start, "think", "think"])  # and a second answer says the same
         self.assertTrue(answer.startswith("It is missing.\n\n[Brain could not run"), answer)
+        refused = "These rules cannot hold together."
+        self.assertTrue(tried(wrong_code := {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 1\nassert rank(3) == 9"}, FAKE_ANSWER=refused,
+                              FAKE_SECOND_THOUGHT=f"```python\n{right['fixed']}\n```")[0].startswith(refused), wrong_code)
+        self.assertIn("return level * level", tried(right, FAKE_ANSWER=refused, FAKE_SECOND_THOUGHT=f"```python\n{right['fixed']}\n```")[0])
         worked_out = f"Here:\n```python\n{right['fixed']}\n```"
         answer, log = tried(right, FAKE_ANSWER=worked_out)
         self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js"])
