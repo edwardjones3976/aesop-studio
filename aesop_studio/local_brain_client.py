@@ -154,13 +154,13 @@ GIVEN_CODE = re.compile(HAS_CODE.pattern + r"|^\s*(?:async )?def \w+\s*\(", re.M
 TEST_ANSWER = (
     "Your answer to the latest user message stands in <your_answer>. Write the tests that show whether its code is right. Reply with JSON:\n"
     "rules: the sentences of the message that say how the code should behave, word for word.\n"
-    "setup: the types, constants and other functions that the tests need, copied from the message exactly. Leave out every "
-    "function that your answer holds, and leave setup empty if the message holds no code.\n"
     "%stests: a list of three to eight %s. Work "
     "out each expected value from rules alone, step by step, never from what your code does. %sFor every limit or number in the "
     "rules, test the value just below it, the value itself and the value just above it. Test the empty case if the rules settle it, "
     "and no case that they do not settle.\n"
-    "The code of your answer is put between setup and tests by itself, so never write it again. %s Never import the project's own files.")
+    "The code of your answer is put %s by itself, so never write it again. %s Never import the project's own files.")
+SETUP = ("setup: the types, constants and other functions that the tests need, copied from the message exactly. Leave out every "
+         "function that your answer holds, and leave setup empty if the message holds no code.\n")
 ORIGINAL = ("original: the function or functions at fault, copied from the message exactly, line by line, with nothing corrected. Leave it "
             "empty if the message does not hold that function. The tests run on this one too.\n")
 PROVE = (
@@ -199,12 +199,15 @@ PROVE_WEB = ("expectSame(got, want, 'what it tests')", "They run in Node 22 with
              "file. expectSame already exists, so don't write it; it compares whole objects and lists. Where the code must refuse "
              "something by throwing, write expectThrows(() => call, 'what it tests') instead; that exists too.")
 TEST_LINES = "assert lines, with the lines that make a value they need, one whole statement in each entry"
-TEST_FORMS = ("short tests. Each one has what: the case it tests, in a few words; given: the lines that make the values it needs, or empty; "
+TEST_FORMS = ("short tests. Each one has what: the case it tests, in a few words; given: the lines that make the values it needs, like const "
+              "x = 1;, or empty; "
               "call: one expression that calls the code; want: the expected value as one expression, with a text in quotes, or the word "
               "throws if the code must refuse")
 FORMS_WEB = ("They run in Node 22 with the types removed; there is no internet, no package and no file. Whole objects and lists are compared, "
-             "so to look at one field only, name it in call, like f(x).total.")
+             "so to look at one field only, name it in call, like f(x).total. An entry that the code never makes is undefined, not 0.")
 FORM = ("what", "given", "call", "want")
+WEB_NAMES = {"new", "null", "undefined", "true", "false", "typeof", "Object", "Array", "Math", "JSON", "String", "Number", "Boolean", "Map", "Set",
+             "Date", "structuredClone", "as", "any", "in", "of", "void", "await", "Infinity", "NaN", "BigInt", "Symbol", "RegExp", "Error", "TypeError"}
 PROVE_PYTHON = ("assert", "They run in Python 3.12 with the standard library only.")
 CODE_SETUP = r'''
 import os, re
@@ -486,30 +489,69 @@ def _defined(prompt: str, name: str) -> bool:
     return bool(re.search(rf"^.*\bimport\b[^\n]*\b{name}\b|\b(?:def|class|const|let|var|function\*?|enum)\s+{name}\b|^{name}\s*(?::[^=\n]+)?=(?!=)", prompt, re.M))
 
 
+PIECE = re.compile(r"(?:export |default |declare |async |abstract )*(function\*?|const|let|var|class|interface|enum|type)\s+(\w+)\s*(?:[<(:={;]|extends\b|implements\b)")
+
+
+def _pieces(prompt: str) -> dict[str, str]:
+    """Every top-level definition of the web code in the prompt, by its name. The last one with a name counts."""
+    found: dict[str, str] = {}
+    name, lines = "", []
+    for line in [*prompt.replace("\r", "").split("\n"), "end"]:
+        if name:
+            code = re.sub(r"/\*.*?\*/|(?<!:)//[^\n]*", "", "\n".join(lines), flags=re.S)
+            if any(count > 0 for count in _still_open(code).values()) or re.search(r"(?:=>|[=|&,?:+])\s*$", code) or re.match(r"\s+\S|[|&.?:})\]]", line):
+                lines.append(line)
+                continue
+            found[name], name = "\n".join(lines), ""
+        if start := PIECE.match(line):
+            name, lines = start[2], [line]
+    return found
+
+
 def _still_open(line: str) -> dict[str, int]:
     """How many brackets of each kind a line opens and does not close, texts left out."""
     bare = re.sub(r"""(['"`])(?:\\.|(?!\1).)*\1""", "", line, flags=re.S)
     return {pair: bare.count(pair[0]) - bare.count(pair[1]) for pair in ("()", "[]", "{}")}
 
 
-def _from_forms(tests: list[dict], code: str) -> list[str]:
-    """Web tests from their forms, each in its own block, so that one that stops does not hide the others. A form with a
-    bracket too few, or with its own copy of something in code, is left out."""
-    ours, made = set(re.findall(r"^(?:export |async )*(?:function\*?|const|let|class)\s+(\w+)", code, re.M)), []
+def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
+    """Web tests from their forms, each in its own block, so that one that stops does not hide the others. known are the
+    names that the code beside them holds. A form that cannot be read, or that has its own copy of the code it tests, is left out."""
+    ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []
+    def broken(part: str) -> bool:
+        return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
+    def names(part: str) -> list[str]:
+        bare = re.sub(r"""(['"`])(?:\\.|(?!\1).)*\1""", "''", part, flags=re.S)
+        return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
+    def declared(part: str) -> set[str]:
+        return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)}
+    seen: dict[str, str] = {}
     for test in tests:
         what, given, call, want = (str(test[part]).strip().rstrip(";,").strip() for part in FORM)
-        if not call or any(any(_still_open(part).values()) for part in (given, call, want)) or ours & set(
-                re.findall(r"\b(?:function\*?|const|let|class)\s+(\w+)", given)):
+        if not call or not want or any(broken(part) for part in (given, call, want)):
             continue
+        unknown = [name for name in names(call) if name not in known and name not in WEB_NAMES]
+        if re.match(r"\w+\s*=(?![=>])", given) and given.split("=")[0].strip() not in known:
+            given = "let " + given
+        elif given[:1] in ("{", "[") and unknown and not declared(given):  # the value alone, without its name
+            given = f"const {unknown[0]} = {given}"
+        if ours & declared(given):
+            continue
+        before = next((seen[name] for name in unknown if name in seen and name not in declared(given)), "")  # an earlier test made it
+        if "=>" not in call and any(name not in declared(given) | declared(before) for name in unknown):
+            continue
+        for name in declared(given):
+            seen.setdefault(name, given)
         what = json.dumps(what or call)
         if re.match(r"\W*throws?\b", want):
             check = f"expectThrows(() => {call}, {what});"
         else:
             if re.fullmatch(r"(?!(?:null|undefined|true|false|NaN|Infinity)$)[A-Za-z][a-z]*(?:[ ,-].*)?|\d+(?:,\d.*|.*[^\d\s_.+*/()-].*)", want, re.S) and not re.match(r"new |\w+ [-+*/]", want) \
-                    and not re.search(rf"\b{re.match(r'\w*', want)[0]}\b", given):
+                    and re.match(r"\w*", want)[0] not in known | declared(given + before):
                 want = json.dumps(want)  # a text without its quotes
             check = f"expectSame({call}, {want}, {what});"
-        made.append(f"try {{\n{given}{';' if given else ''}\n{check}\n}} catch (e: any) {{ __stopped(e, {what}); }}")
+        block = f"{{\n{given}{';' if given else ''}\n{check}\n}}"
+        made.append(f"try {{\n{before + ';' if before else ''}\n{block}\n}} catch (e: any) {{ __stopped(e, {what}); }}")
     return made
 
 
@@ -537,11 +579,12 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     speak against that code, and "passed" that they agree with it where no fault was reported (fault is False). held keeps
     the tests, so that another answer can be put to the same ones."""
     web = _is_web(prompt)
-    fields = ("rules", "setup", "original", "tests", "cause", "fixed") if not answer else ("rules", "setup", *(["original"] if fault else []), "tests")
-    lang, about = PROVE_WEB if web else PROVE_PYTHON
     forms = bool(web and answer)
+    fields = (("rules", "setup", "original", "tests", "cause", "fixed") if not answer else ("rules", "tests") if forms else
+              ("rules", "setup", *(["original"] if fault else []), "tests"))
+    lang, about = PROVE_WEB if web else PROVE_PYTHON
     system = PROVE % (lang, about) if not answer else TEST_ANSWER % (
-        ORIGINAL if fault else "", TEST_FORMS if web else TEST_LINES, "One must be the case that was reported, and one a case that the code in the message gets right already. " if fault else "", FORMS_WEB if web else about)
+        "" if forms else SETUP + (ORIGINAL if fault else ""), TEST_FORMS if web else TEST_LINES, "One must be the case that was reported, and one a case that the code in the message gets right already. " if fault else "", "beside them, with the rest of the code from the message," if forms else "between setup and tests", FORMS_WEB if web else about)
     one = {"type": "string"} if not forms else {"type": "object", "additionalProperties": False, "required": list(FORM), "properties": {f: {"type": "string"} for f in FORM}}
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
               "properties": {f: {"type": "array", "items": one if f == "tests" else {"type": "string"}, "minItems": 3 if f == "tests" else 0, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
@@ -557,9 +600,12 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
             if not forms:
                 raise
             part = json.loads(reply["content"][:reply["content"].rindex('"}') + 2] + "]}")
+        if forms:
+            given, own = _pieces(prompt), {m[2] for line in answer.split("\n") if (m := PIECE.match(line))}
+            part["setup"], part["original"] = ("\n".join(code for name, code in given.items() if (name in own) == mine) for mine in (False, True))
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         if forms:
-            part["tests"] = _from_forms(part["tests"], fixed)
+            part["tests"] = _from_forms(part["tests"], fixed, set(given) | own)
         lines = part["tests"] if forms else [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
         if web and not forms:  # the model often drops the last bracket of a test, or starts to close the list inside its text
             lines = _whole(lines)
@@ -577,10 +623,14 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     def without(code: str) -> str:  # setup, less what the code beside it holds already
         blocks, held = re.split(rf"^(?={STARTS.pattern})", setup, flags=re.M)[::STARTS.groups + 1], names(code)
         return "".join(block for block in blocks if not (m := STARTS.match(block)) or (m[2] or m[3]) not in held)
-    setup = without(original)
-    if fault and (wrong := _not_given(prompt, original, web)):
+    if forms and fault and not original:
+        return "not given", kept, "The message does not hold this code."
+    if forms and not re.search(r"\bexpect(?:Same|Throws)\(", tests):
+        return "failed", kept, "None of the tests could be used. Each needs given, call and want as they are described."
+    setup = without(original) if not forms else setup
+    if not forms and fault and (wrong := _not_given(prompt, original, web)):
         return "not given", kept, "original is not the code from the message. Copy the whole function exactly, line by line. Not in the message like this: " + wrong[:200]
-    if wrong := _not_given(prompt, without(fixed), web, setup=True):
+    if not forms and (wrong := _not_given(prompt, without(fixed), web, setup=True)):
         return "failed", kept, "setup changes code from the message. Copy this exactly as it is written there: " + wrong[:200]
     for line in tests.split("\n"):
         if (m := STARTS.match(line.strip())) and (m[2] or m[3]) in ours:
@@ -859,7 +909,7 @@ def _chat(prompt: str, began: float | None = None) -> str:
             system = system.replace("You are lb-brain, the front door of", "You are lb-coder, the coding agent of", 1)
             note += CODER
         messages = [{"role": "system", "content": system}, {"role": "user", "content": asked}]
-        reply = draft if verdict not in ("not shown", "no fault") else None  # what it thought through beats a new answer without thinking
+        reply = draft if verdict != "no fault" else None  # what it thought through beats a new answer without thinking
         if how == "think" and len(prompt) <= MAX_THINKING_PROMPT:
             reply = engine.chat(messages, max_tokens=MAX_THINKING_TOKENS, enable_thinking=True)
         if not reply or not reply["content"]:  # it thought until its room ran out: a plain answer beats none

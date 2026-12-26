@@ -374,7 +374,7 @@ class LocalBrain(unittest.TestCase):
         def form(call, want, given=""):
             return {"what": call, "given": given, "call": call, "want": want}
         def proved(*tests, answer=fixed, cut=0, fault=True):
-            text = json.dumps({"rules": [], "setup": "const LAST = 3;", "original": given.split("\n", 1)[1], "tests": tests})
+            text = json.dumps({"rules": [], "tests": tests})
             engine = SimpleNamespace(chat=lambda *a, **k: {"content": text[:len(text) - cut]})
             with mock.patch.object(local_brain_client, "_run_web", self.node):
                 return local_brain_client._prove(engine, prompt, answer=answer, fault=fault)
@@ -382,6 +382,10 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(proved(*good)[0], "shown")
         self.assertEqual(proved(*good, form("rank(4)", "'top'"), cut=30)[0], "shown")  # it ran on; the finished ones count
         self.assertEqual(proved(*good, form("rank(4", "'top'"), form("rank(5)", "1", "const rank = () => 1;"))[0], "shown")  # neither can be used
+        self.assertEqual(proved(*good, form("rank(level)", "'low, 1'"), form("rank(a.b)", "'top'", "a={b:7},c=1"), form("rank(list.length)", "low, 1", "[7]"),
+                                form("rank(5)", "},{"))[0], "shown")  # what it forgets around a value is added
+        self.assertEqual(proved(*good, form("rank(levels)", "1"))[0], "shown")  # nothing says what levels is
+        self.assertEqual(proved(*good, answer="function other() {}")[0], "not given")
         verdict, _, output = proved(*good, form("rank(11)", "top"), form("rank(2)", "2"))
         self.assertEqual((verdict, local_brain_client._against(output)), ("refuted", 2), output)
         self.assertIn("it stopped with Error: no", output)
@@ -389,6 +393,14 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual((verdict, local_brain_client._against(output)), ("refuted", 99), output)
         self.assertEqual(proved(*good, fault=False)[0], "passed")
         self.assertEqual(proved(*good[:2])[0], "failed")
+
+    def test_the_definitions_in_a_message_are_found_whole(self):
+        code = ["interface Loan { book: string; back: number | null }", "const FINE = 20;", "/** It's the last day. */", "const open = (all: Loan[]): Loan[] =>\n  all.filter((one) => one.back === null);",
+                "type Kind =\n  | 'a'\n  | 'b';", "export function add(\n  a: number, // don't\n): number {\n  if (a) {\n\n    return 1;\n  }\n  return 2;\n}", "class Gone extends Error {}"]
+        found = local_brain_client._pieces("[user]\nFix this. A type is wrong, let us see.\n```ts\n" + "\n".join(code) + "\n```\nThanks\nconst FINE = 30;")
+        self.assertEqual(list(found), ["Loan", "FINE", "open", "Kind", "add", "Gone"])
+        self.assertEqual([found[name] for name in ("open", "Kind", "add")], [code[3], code[4], code[5]])
+        self.assertEqual(found["FINE"], "const FINE = 30;")
 
     def node(self, code, least=3):
         program = self.brain / "program.mts"
@@ -461,6 +473,8 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("passes the same tests.]", answer)
         answer = tried({**right, "tests": ""}, FAKE_ANSWER=worked_out)[0]  # no test worked, so its own answer it is
         self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
+        answer = tried(fine, FAKE_ANSWER=worked_out)[0]  # weak tests take nothing away from it, and the owner hears of them
+        self.assertTrue(answer.startswith(worked_out + "\n\n[The coding agent tested the code you gave and could not"), answer)
         wrong_test = {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 0\nassert rank(3) == 9"}
         answer, log = tried(wrong_test, right, FAKE_ANSWER=worked_out)
         self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think"])  # a second answer comes out the same
