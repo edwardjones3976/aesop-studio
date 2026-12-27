@@ -206,6 +206,44 @@ class TestAcceptSavesWork(TestTeam):
         self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
         self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "1")
 
+    def test_refuses_changes_inside_another_git_project(self):
+        other = self.tmp / "other"
+        shutil.copytree(self.root, other)
+        self.git_out("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(other), "module")
+        self.git_out("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "module")
+        shutil.copytree(other, self.root / "copied")  # a git folder that this project does not know as a submodule
+        count = self.git_out("rev-list", "--count", "HEAD")
+        for folder in ("module", "copied"):
+            for name in ("app.py", "gone.py"):  # a changed file, and one that the build removed
+                with self.subTest(folder=folder, name=name):
+                    if name == "app.py":
+                        (self.root / folder / name).write_text("print('v2')\n", encoding="utf-8")
+                    tid = self.reviewed()
+                    rec = team.get(self.store, tid)
+                    rec["reviewed"]["files"] = team._fingerprints(str(self.root), [f"{folder}/{name}"])
+                    team._put(self.store, tid, rec)
+                    with self.assertRaisesRegex(ValueError, f"is in {folder}, which has a git history of its own"):
+                        self.accept(tid)
+                    self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD"), count)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no executable permission")
+    def test_refuses_a_permission_or_link_changed_after_the_review(self):
+        app = self.root / "app.py"
+        app.chmod(0o755)
+        tid = self.reviewed()
+        app.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "changed since the review: app.py"):
+            self.accept(tid)
+        app.chmod(0o755)
+        self.assertEqual(self.accept(tid)["saved"]["state"], "SAVED")
+        app.write_text("elsewhere")
+        app.chmod(0o644)
+        as_file = team._fingerprints(str(self.root), ["app.py"])
+        app.unlink()
+        app.symlink_to("elsewhere")  # git stores the same bytes for both
+        self.assertNotEqual(team._fingerprints(str(self.root), ["app.py"]), as_file)
+
     def test_refuses_when_earlier_accepted_work_is_on_another_line(self):
         start = self.git_out("branch", "--show-current").strip()
         self.accept(self.reviewed())

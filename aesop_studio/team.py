@@ -318,16 +318,19 @@ def _chain_files(store, sup, build_tid: str) -> tuple[list[str], bool]:
 
 
 def _fingerprints(root: str, files: list[str]) -> dict:
-    """{file: sha256, "missing" or "unreadable"}."""
+    """{file: sha256, "missing" or "unreadable"}. A link or a program is marked, because git records that too."""
     out = {}
     for f in files:
         p = Path(root) / f
         try:
             if p.is_symlink():
-                out[f] = hashlib.sha256(os.readlink(p).encode()).hexdigest()
+                out[f] = "link:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()
             else:
                 with p.open("rb") as fh:
-                    out[f] = hashlib.file_digest(fh, "sha256").hexdigest()  # in small pieces, so size does not matter
+                    # Windows has no such permission: Python makes one up from the file's extension there.
+                    program = os.name != "nt" and os.fstat(fh.fileno()).st_mode & 0o100
+                    # in small pieces, so size does not matter
+                    out[f] = ("program:" if program else "") + hashlib.file_digest(fh, "sha256").hexdigest()
         except FileNotFoundError:
             out[f] = "missing"
         except OSError:
@@ -379,6 +382,18 @@ def _use_save_branch(root: str) -> None:
                          f"switch the project to {SAVE_BRANCH} or merge that branch, then accept again")
 
 
+def _refuse_nested(root: str, files: list[str]) -> None:
+    """Refuse files that belong to a git project inside this one (a submodule, for example): this project's git does
+    not report them, so they would be left out without a word."""
+    links = {item.split("\t", 1)[1] for item in _git_ok(root, "ls-files", "--stage", "-z").split("\0")
+             if item.startswith("160000 ")}
+    for f in files:
+        for folder in [f, *(p.as_posix() for p in Path(f).parents if p.parts)]:
+            if folder in links or folder != f and os.path.lexists(Path(root) / folder / ".git"):
+                raise ValueError(f"{f} is in {folder}, which has a git history of its own; Studio can't save it, so "
+                                 "commit that change yourself")
+
+
 def _save(root: str, rec: dict, build: dict) -> dict:
     """Commit the reviewed files, and only those, on SAVE_BRANCH in the project's own folder. Never pushes."""
     try:
@@ -407,6 +422,7 @@ def _save(root: str, rec: dict, build: dict) -> dict:
                          "press Review again, or accept the newer task")
     if _git(root, "rev-parse", "--verify", "-q", "HEAD").returncode != 0:
         raise ValueError("this git project has no first commit yet; make one, then accept again")
+    _refuse_nested(root, list(reviewed["files"]))
     names = "\0".join(reviewed["files"])
     ignored = set(_git(root, "check-ignore", "-z", "--stdin", stdin=names).stdout.split("\0")) if names else set()
     files = [f for f in reviewed["files"] if f not in ignored]
