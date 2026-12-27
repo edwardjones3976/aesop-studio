@@ -1,4 +1,5 @@
 """Build + review: one automatic review per build, owner-gated fixes, bounded rounds (simulated routes)."""
+import json
 import os
 import shutil
 import subprocess
@@ -85,7 +86,9 @@ class TestTeam(unittest.TestCase):
         team._put(self.store, fix, r2)
         with self.assertRaises(ValueError):  # bounded: no endless model-to-model loop
             team.send_fixes(self.store, self.sup, self.svc, fix, [0])
-        self.assertTrue(team.accept(self.store, fix)["accepted_at"])
+        accepted = team.accept(self.store, self.sup, self.svc, fix)
+        self.assertTrue(accepted["accepted_at"])
+        self.assertEqual(accepted["saved"]["state"], "SAVED" if self.git else "NOT_GIT")
 
     def test_failed_build_is_not_reviewed_and_resume_after_restart(self):
         self.svc.update_project(self.p["id"], {"transfer_policy": {"simulated": True}})
@@ -143,3 +146,120 @@ class TestBuildTests(TestTeam):
     def test_no_tests_found(self):
         from aesop_studio import testrun
         self.assertEqual(testrun.run(str(self.tmp / "d"))["state"], "NO_TESTS")
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestAcceptSavesWork(TestTeam):
+    """Accept commits exactly the reviewed files, locally, and refuses anything it cannot vouch for."""
+
+    def git_out(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True).stdout
+
+    def reviewed(self, name="new [1].txt", text="hello\n"):
+        """A finished, reviewed build that changed app.py and added one file (set directly: no model run needed)."""
+        tid = self.sup.create(self.p, "simulated", "nothing", mode="agent", timeout=30)
+        end = time.time() + 30
+        while self.sup.get(tid)["state"] != "COMPLETED" and time.time() < end:
+            time.sleep(0.1)
+        (self.root / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        (self.root / name).write_text(text, encoding="utf-8")
+        self.store.x("UPDATE tasks SET changed_files=? WHERE id=?",
+                     (json.dumps({"added": [name], "modified": ["app.py"], "removed": []}), tid))
+        rec = team.plan(self.store, tid, "simulated")
+        files, complete = team._chain_files(self.store, self.sup, tid)
+        rec.update(state="DONE", verdict="approve",
+                   reviewed={"files": team._fingerprints(str(self.root), files), "complete": complete})
+        team._put(self.store, tid, rec)
+        return tid
+
+    def accept(self, tid):
+        return team.accept(self.store, self.sup, self.svc, tid)
+
+    def test_only_reviewed_files_are_saved_and_the_owners_own_work_is_left_alone(self):
+        before = self.git_out("rev-parse", "HEAD").strip()
+        start = self.git_out("branch", "--show-current").strip()
+        (self.root / "mine.txt").write_text("draft", encoding="utf-8")
+        (self.root / "staged.txt").write_text("staged", encoding="utf-8")
+        self.git_out("add", "staged.txt")
+        saved = self.accept(self.reviewed())["saved"]
+        self.assertEqual((saved["state"], saved["files"], saved["branch"]), ("SAVED", 2, team.SAVE_BRANCH))
+        self.assertEqual(self.git_out("show", "--format=", "--name-only", "HEAD").split("\n")[:2],
+                         ["app.py", "new [1].txt"])
+        self.assertEqual(self.git_out("rev-parse", start).strip(), before)  # the owner's branch did not move
+        self.assertEqual(self.git_out("status", "--porcelain"), "A  staged.txt\n?? mine.txt\n")
+        self.assertIn("Aesop Studio", self.git_out("log", "-1", "--format=%an"))
+
+    def test_second_accept_adds_a_commit_and_repeating_one_does_not(self):
+        first = self.reviewed()
+        a = self.accept(first)
+        self.assertEqual(self.accept(first)["saved"], a["saved"])
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "2")
+        self.accept(self.reviewed("second.txt"))
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "3")
+
+    def test_refuses_a_file_changed_after_the_review(self):
+        tid = self.reviewed()
+        (self.root / "app.py").write_text("print('later')\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed since the review: app.py"):
+            self.accept(tid)
+        self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "1")
+
+    def test_refuses_when_earlier_accepted_work_is_on_another_line(self):
+        start = self.git_out("branch", "--show-current").strip()
+        self.accept(self.reviewed())
+        self.git_out("switch", "-q", start)
+        with self.assertRaisesRegex(ValueError, "earlier accepted work"):
+            self.accept(self.reviewed("third.txt"))
+        self.assertEqual(self.git_out("branch", "--show-current").strip(), start)
+
+    def test_refuses_an_incomplete_file_list_and_a_working_builder(self):
+        tid = self.reviewed()
+        rec = team.get(self.store, tid)
+        rec["reviewed"]["complete"] = False
+        team._put(self.store, tid, rec)
+        with self.assertRaisesRegex(ValueError, "could not list every file"):
+            self.accept(tid)
+        rec["reviewed"]["complete"] = True
+        team._put(self.store, tid, rec)
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,created,checkpoint) VALUES(?,?,?,?,?,?,?)",
+                     ("task_busy", self.p["id"], "simulated", "x", "RUNNING", time.time(), json.dumps({"mode": "agent"})))
+        with self.assertRaisesRegex(ValueError, "still working"):
+            self.accept(tid)
+
+    def test_fix_rounds_save_the_first_rounds_files_too(self):
+        first = self.reviewed()
+        fix = self.reviewed("fixed.txt")
+        rec = team.get(self.store, fix)
+        rec["parent"] = first
+        team._put(self.store, fix, rec)
+        files, _ = team._chain_files(self.store, self.sup, fix)
+        self.assertEqual(files, ["app.py", "fixed.txt", "new [1].txt"])
+
+    def test_a_file_in_a_folder_is_saved(self):
+        (self.root / "src").mkdir()
+        self.accept(self.reviewed(os.path.join("src", "a.txt")))  # Windows records this with a backslash
+        self.assertIn("src/a.txt", self.git_out("ls-files"))
+
+    def test_deleted_file_is_saved_as_deleted_and_hooks_do_not_run(self):
+        hook = self.root / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        tid = self.reviewed()
+        (self.root / "app.py").unlink()
+        rec = team.get(self.store, tid)
+        rec["reviewed"]["files"] = team._fingerprints(str(self.root), ["app.py"])
+        team._put(self.store, tid, rec)
+        self.accept(tid)
+        self.assertEqual(self.git_out("ls-files"), "")
+
+    def test_folder_without_git_records_the_yes_only(self):
+        shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+        rec = self.accept(self.reviewed())
+        self.assertEqual(rec["saved"]["state"], "NOT_GIT")
+        self.assertTrue(rec["accepted_at"])
+
+
+# Each subclass above would otherwise repeat every test it inherits.
+for _name in [n for n in vars(TestTeam) if n.startswith("test_")]:
+    setattr(TestAcceptSavesWork, _name, None)

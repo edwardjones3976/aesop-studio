@@ -3169,7 +3169,9 @@ function reviewPanel(tid, box, openTask, rv) {
         banner(`Sent ${picked.length} issue${picked.length === 1 ? "" : "s"} to ${builder} as task ${out.task.id}.`, "ok"); openTask(out.task.id); }
       catch (e) { banner(e.message, "bad"); }
     }, "primary sm", "send");
-    const acceptBtn = abtn(r.accepted_at ? "Accepted" : "Accept", async () => { await api("POST", `/api/tasks/${tid}/accept`); sig = ""; tick(); }, "sm", "check");
+    const acceptBtn = abtn(r.accepted_at ? "Accepted" : "Accept", async () => {
+      try { await api("POST", `/api/tasks/${tid}/accept`); sig = ""; tick(); } catch (e) { banner(e.message, "bad"); }
+    }, "sm", "check");
     acceptBtn.disabled = !!r.accepted_at;
     put(head, tv,
       h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`)),
@@ -3178,7 +3180,9 @@ function reviewPanel(tid, box, openTask, rv) {
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
       !r.fix_task && !last && r.verdict !== "approve" ? note : null,
       h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, acceptBtn,
-        last && !r.fix_task ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null));
+        r.saved ? h("span", { class: "faint" }, r.saved.state === "SAVED"
+          ? `Saved ${r.saved.files} file${r.saved.files === 1 ? "" : "s"} on this PC, branch ${r.saved.branch} (${r.saved.commit.slice(0, 7)}). Nothing was uploaded.` : `Accepted: ${r.saved.note}.`) : null,
+        last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null));
   };
   tick();
 }

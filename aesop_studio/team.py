@@ -5,12 +5,16 @@ change in a read-only chat turn and returns a verdict with specific issues. That
 - at most one automatic review per build task;
 - the reviewer never edits files and never starts anything;
 - sending the issues back to the builder is always the owner's click ("Send fixes"), and a chain of fix rounds
-  stops after MAX_ROUNDS so two models can never loop on each other.
+  stops after MAX_ROUNDS so two models can never loop on each other;
+- accepting is always the owner's click ("Accept"). In a git project it commits exactly the reviewed files to the
+  local branch SAVE_BRANCH. Nothing is pushed or merged.
 State lives in kv (team:<build task id>), so a review planned before a restart still happens after it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
@@ -25,6 +29,8 @@ DIFF_CHARS = 40_000
 MAX_ROUNDS = 3
 REVIEW_TIMEOUT = 300
 NOT_REVIEWERS = {"firecrawl"}
+SAVE_BRANCH = "studio/accepted"
+_accept_lock = threading.Lock()
 
 
 def _key(tid: str) -> str:
@@ -160,6 +166,9 @@ def run_review(store, sup, svc, build_tid: str) -> dict:
         changed = json.loads(build.get("changed_files") or "null")
     except ValueError:
         changed = None
+    files, complete = _chain_files(store, sup, build_tid)
+    # Taken before the reviewer sees the change: Accept later refuses if a file is no longer what was reviewed.
+    reviewed = {"files": _fingerprints(project["root"], files), "complete": complete}
     kind, change = _change_text(project["root"], changed)
     if not change.strip():
         rec.update(state="SKIPPED", note="the build changed no readable files")
@@ -167,7 +176,7 @@ def run_review(store, sup, svc, build_tid: str) -> dict:
         return rec
     cp = json.loads(build["checkpoint"] or "{}")
     report = cp.get("result") or sup.output(build["id"])[0][-4000:]
-    rec.update(state="REVIEWING", started=time.time(), change_kind=kind, change_chars=len(change))
+    rec.update(state="REVIEWING", started=time.time(), change_kind=kind, change_chars=len(change), reviewed=reviewed)
     _put(store, build_tid, rec)
     tid = sup.create(project, reviewer, redact(_prompt(project, build, kind, change, report, rec.get("tests"))),
                      mode="chat", timeout=REVIEW_TIMEOUT)
@@ -289,10 +298,138 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
     return {"task": sup.get(tid), "review_plan": nxt}
 
 
-def accept(store, build_tid: str) -> dict:
-    rec = get(store, build_tid)
-    if not rec:
-        raise KeyError("no review for this task")
-    rec["accepted_at"] = time.time()
-    _put(store, build_tid, rec)
-    return rec
+def _chain_files(store, sup, build_tid: str) -> tuple[list[str], bool]:
+    """(files, complete): every file this build changed, together with the earlier rounds it fixes."""
+    files, complete, tid = set(), True, build_tid
+    for _ in range(MAX_ROUNDS):
+        try:
+            changed = json.loads(sup.final(tid).get("changed_files") or "null")
+        except ValueError:
+            changed = None
+        if not changed or changed.get("incomplete"):
+            complete = False
+        for key in ("added", "modified", "removed"):
+            files.update(f.replace(os.sep, "/") for f in (changed or {}).get(key) or [])  # git's own spelling
+        tid = (get(store, tid) or {}).get("parent")
+        if not tid:
+            break
+    return sorted(files), complete
+
+
+def _fingerprints(root: str, files: list[str]) -> dict:
+    """{file: sha256, "missing" or "unreadable"}."""
+    out = {}
+    for f in files:
+        p = Path(root) / f
+        try:
+            data = os.readlink(p).encode() if p.is_symlink() else p.read_bytes()
+            out[f] = hashlib.sha256(data).hexdigest()
+        except FileNotFoundError:
+            out[f] = "missing"
+        except OSError:
+            out[f] = "unreadable"
+    return out
+
+
+def _git(root: str, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+    """git in the project, with file names taken literally and none of the project's hooks (a builder can write them)."""
+    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1", "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        return subprocess.run(["git", "-C", root, "-c", f"core.hooksPath={os.devnull}", *args], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=60, env=env, input=stdin,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"git could not run, so nothing was accepted: {type(e).__name__}") from e
+
+
+def _git_ok(root: str, *args: str, stdin: str | None = None) -> str:
+    r = _git(root, *args, stdin=stdin)
+    if r.returncode != 0:
+        raise ValueError("git could not save the change, so it is not accepted: "
+                         + redact((r.stderr or r.stdout).strip())[:300])
+    return r.stdout
+
+
+def _use_save_branch(root: str) -> None:
+    """Put the project on SAVE_BRANCH without touching its files, or explain why that is not possible."""
+    if _git(root, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() == SAVE_BRANCH:
+        return
+    if _git(root, "rev-parse", "--verify", "-q", f"refs/heads/{SAVE_BRANCH}").returncode != 0:
+        _git_ok(root, "switch", "-c", SAVE_BRANCH)
+    elif _git(root, "merge-base", "--is-ancestor", SAVE_BRANCH, "HEAD").returncode == 0:
+        _git_ok(root, "switch", "-C", SAVE_BRANCH)  # everything saved there is already in the current branch
+    else:
+        raise ValueError(f"earlier accepted work is on the branch {SAVE_BRANCH}, but the project is on another one; "
+                         f"switch the project to {SAVE_BRANCH} or merge that branch, then accept again")
+
+
+def _save(root: str, rec: dict, build: dict) -> dict:
+    """Commit the reviewed files, and only those, on SAVE_BRANCH in the project's own folder. Never pushes."""
+    try:
+        top = _git(root, "rev-parse", "--show-toplevel")
+    except ValueError:  # no git on this PC
+        top = None
+    if not top or top.returncode != 0 or not top.stdout.strip() \
+            or Path(top.stdout.strip()).resolve() != Path(root).resolve():
+        return {"state": "NOT_GIT", "note": "this folder has no git history of its own, so only your yes was recorded"}
+    reviewed = rec.get("reviewed")
+    if not reviewed:
+        raise ValueError("this review is from before Accept could save work; press Review again first")
+    if not reviewed["complete"]:
+        raise ValueError("Studio could not list every file this build changed, so it can't save them safely; "
+                         "commit the change yourself")
+    if "unreadable" in reviewed["files"].values():
+        raise ValueError("Studio can't read every file this build changed; commit the change yourself")
+    now = _fingerprints(root, list(reviewed["files"]))
+    moved = sorted(f for f, v in reviewed["files"].items() if now[f] != v)
+    if moved:
+        raise ValueError(f"changed since the review: {', '.join(moved[:5])}{' and more' if len(moved) > 5 else ''}; "
+                         "press Review again, or accept the newer task")
+    if _git(root, "rev-parse", "--verify", "-q", "HEAD").returncode != 0:
+        raise ValueError("this git project has no first commit yet; make one, then accept again")
+    names = "\0".join(reviewed["files"])
+    ignored = set(_git(root, "check-ignore", "-z", "--stdin", stdin=names).stdout.split("\0")) if names else set()
+    files = [f for f in reviewed["files"] if f not in ignored]
+    # Asked in one go and matched here: a long list of names would not fit on a Windows command line.
+    dirty = set(_git_ok(root, "diff", "--name-only", "--no-renames", "--relative", "-z", "HEAD").split("\0"))
+    dirty |= set(_git_ok(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
+    files = [f for f in files if f in dirty]
+    if not files:
+        return {"state": "NOTHING", "note": "these files are already saved in the project's git history"}
+    _use_save_branch(root)
+    names = "\0".join(files)
+    _git_ok(root, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=names)
+    title = " ".join(redact(build["prompt"]).split())[:60]
+    tests = rec.get("tests") or {}
+    message = (f"Accepted in Studio: {title}\n\nTask: {build['id']}\nBuilt by: {build['provider']}\n"
+               f"Reviewed by: {rec.get('reviewer')} ({rec.get('verdict')})\n"
+               f"Tests: {tests.get('state')}{' - ' + str(tests['summary']) if tests.get('summary') else ''}\n")
+    _git_ok(root, "-c", "user.name=Aesop Studio", "-c", "user.email=studio@localhost", "-c", "commit.gpgsign=false",
+            "commit", "-q", "--only", "-m", message, "--pathspec-from-file=-", "--pathspec-file-nul", stdin=names)
+    return {"state": "SAVED", "branch": SAVE_BRANCH, "commit": _git_ok(root, "rev-parse", "HEAD").strip(),
+            "files": len(files)}
+
+
+def accept(store, sup, svc, build_tid: str) -> dict:
+    """Owner: keep this change. In a git project the reviewed files are committed locally; a problem there raises,
+    and the change stays unaccepted so the owner can try again."""
+    with _accept_lock:
+        rec = get(store, build_tid)
+        if not rec:
+            raise KeyError("no review for this task")
+        if rec.get("accepted_at"):
+            return rec
+        if rec.get("state") != "DONE":
+            raise ValueError("there is no finished review to accept")
+        build = sup.get(build_tid)
+        project = svc.project(build["project_id"])
+        with store.tx() as c:
+            busy = sup._busy(c, project["id"])
+        if busy:
+            raise ValueError(f"{busy[0]} is still working in this project; accept when it has finished")
+        saved = _save(project["root"], rec, build)
+        rec.update(accepted_at=time.time(), saved=saved)
+        _put(store, build_tid, rec)
+        store.event("build_accepted", project["id"], build_task=build_tid, state=saved["state"],
+                    commit=saved.get("commit"))
+        return rec
