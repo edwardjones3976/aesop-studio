@@ -351,6 +351,7 @@ class Supervisor:
         self.jobs: dict[str, object] = {}
         self.api_cancel: dict[str, threading.Event] = {}
         self.cancel_flags: set[str] = set()
+        self.saving: set[str] = set()  # projects whose accepted work is being committed; changed inside store.tx()
         self.retry_successors: dict[str, str] = {}  # original task id -> its automatic retry, so Stop reaches both
         self.lock = threading.Lock()
 
@@ -490,7 +491,8 @@ class Supervisor:
         now = time.time()
         out_path = str(self.store.data_dir / "task-output" / f"{tid}.log")
         with self.store.tx() as c:  # busy check + insert are atomic
-            busy = mode == "agent" and self._busy(c, project["id"])
+            busy = mode == "agent" and (self._busy(c, project["id"])
+                                        or project["id"] in self.saving and ("saving accepted work",))
             c.execute("INSERT INTO tasks(id,project_id,provider,prompt,state,cwd,output_path,created,checkpoint) "
                       "VALUES(?,?,?,?,?,?,?,?,?)",
                       (tid, project["id"], route_id, prompt, "CREATED", project["root"] if mode == "agent" else None,

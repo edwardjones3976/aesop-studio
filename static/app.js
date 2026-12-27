@@ -3173,13 +3173,14 @@ function reviewPanel(tid, box, openTask, rv) {
       try { await api("POST", `/api/tasks/${tid}/accept`); sig = ""; tick(); } catch (e) { banner(e.message, "bad"); }
     }, "sm", "check");
     acceptBtn.disabled = !!r.accepted_at;
+    const resel = r.accepted_at ? null : reviewerPick(r.reviewer);
     put(head, tv,
       h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`)),
       r.summary ? h("p", {}, r.summary) : null,
       checks.length ? h("ul", { class: "rvissues" }, ...checks.map((c) => c.li)) : h("p", { class: "muted" }, "No issues listed."),
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
       !r.fix_task && !last && r.verdict !== "approve" ? note : null,
-      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, acceptBtn,
+      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
         r.saved ? h("span", { class: "faint" }, r.saved.state === "SAVED"
           ? `Saved ${r.saved.files} file${r.saved.files === 1 ? "" : "s"} on this PC, branch ${r.saved.branch} (${r.saved.commit.slice(0, 7)}). Nothing was uploaded.` : `Accepted: ${r.saved.note}.`) : null,
         last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null));

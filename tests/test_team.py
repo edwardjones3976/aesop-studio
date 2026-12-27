@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
@@ -226,6 +227,35 @@ class TestAcceptSavesWork(TestTeam):
                      ("task_busy", self.p["id"], "simulated", "x", "RUNNING", time.time(), json.dumps({"mode": "agent"})))
         with self.assertRaisesRegex(ValueError, "still working"):
             self.accept(tid)
+
+    def test_no_builder_can_start_while_accepted_work_is_being_saved(self):
+        tid, real, started = self.reviewed(), team._git_ok, []
+
+        def racing(root, *args, **kw):
+            if args[0] == "add":
+                started.append(self.sup.create(self.p, "simulated", "WRITE a new file", mode="agent", timeout=30))
+            return real(root, *args, **kw)
+        with patch.object(team, "_git_ok", racing):
+            self.accept(tid)
+        self.assertEqual(self.sup.get(started[0])["state"], "BLOCKED_OWNER")
+        after = self.sup.create(self.p, "simulated", "nothing", mode="agent", timeout=30)
+        self.assertNotEqual(self.sup.get(after)["state"], "BLOCKED_OWNER")
+        end = time.time() + 30
+        while self.sup.get(after)["state"] != "COMPLETED" and time.time() < end:
+            time.sleep(0.1)
+
+    def test_a_changed_file_can_be_reviewed_again_and_then_accepted(self):
+        self.svc.update_project(self.p["id"], {"transfer_policy": {"simulated": True}})
+        tid = self.reviewed()
+        (self.root / "app.py").write_text("print('later')\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed since the review"):
+            self.accept(tid)
+        self.assertEqual(team.retry(self.store, self.sup, self.svc, tid)["tests"]["state"], "WAITING")
+        self.assertEqual(self.wait_review(tid)["state"], "DONE")
+        self.assertEqual(self.accept(tid)["saved"]["state"], "SAVED")
+        self.assertEqual(self.git_out("show", "HEAD:app.py"), "print('later')\n")
+        with self.assertRaisesRegex(ValueError, "already accepted"):
+            team.retry(self.store, self.sup, self.svc, tid)
 
     def test_fix_rounds_save_the_first_rounds_files_too(self):
         first = self.reviewed()

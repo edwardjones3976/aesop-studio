@@ -262,6 +262,10 @@ def retry(store, sup, svc, build_tid: str, reviewer: str | None = None) -> dict:
     rec = get(store, build_tid) or plan(store, build_tid, reviewer)
     if rec.get("state") == "REVIEWING":
         raise ValueError("a review is already running")
+    if rec.get("accepted_at"):
+        raise ValueError("this change is already accepted")
+    if rec.get("state") == "DONE":  # the files may have changed since, so the old test result no longer counts
+        rec["tests"] = {"state": "WAITING"}
     rec.update(state="WAITING_FOR_BUILD", reviewer=reviewer or rec.get("reviewer"), note=None, verdict=None,
                summary=None, issues=None)
     if not rec["reviewer"]:
@@ -425,9 +429,13 @@ def accept(store, sup, svc, build_tid: str) -> dict:
         project = svc.project(build["project_id"])
         with store.tx() as c:
             busy = sup._busy(c, project["id"])
-        if busy:
-            raise ValueError(f"{busy[0]} is still working in this project; accept when it has finished")
-        saved = _save(project["root"], rec, build)
+            if busy:
+                raise ValueError(f"{busy[0]} is still working in this project; accept when it has finished")
+            sup.saving.add(project["id"])  # no builder may start until the commit is made
+        try:
+            saved = _save(project["root"], rec, build)
+        finally:
+            sup.saving.discard(project["id"])
         rec.update(accepted_at=time.time(), saved=saved)
         _put(store, build_tid, rec)
         store.event("build_accepted", project["id"], build_task=build_tid, state=saved["state"],
