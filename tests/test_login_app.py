@@ -86,7 +86,18 @@ class TestLoginApp(unittest.TestCase):
         self.assertFalse(login_app.studio_answers(closed, timeout=0.5))
 
     def test_stale_pid_file_is_not_running(self):
-        self.assertFalse(login_app._pid_alive(1))  # System Idle is PID 0; 1 is unused on Windows
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        self.assertFalse(login_app._pid_alive(ended.pid))
+
+    def test_a_start_keeps_the_last_five_logs(self):
+        tmp = self._patch_data()
+        for run in range(1, 8):
+            (tmp / "server.log.err").write_text(f"run {run}", encoding="utf-8")
+            (tmp / "server.log").write_text("", encoding="utf-8")  # an empty log is not worth a slot
+            login_app.keep_old_logs()
+        kept = {p.name: p.read_text(encoding="utf-8") for p in tmp.glob("server.log*") if p.stat().st_size}
+        self.assertEqual(kept, {f"server.log.err.{i}": f"run {8 - i}" for i in range(1, 6)})
 
     def test_studio_pid_cleans_stale_files_and_preserves_owner_data(self):
         tmp = self._patch_data()

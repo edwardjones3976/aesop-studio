@@ -44,6 +44,7 @@ if os.name == "nt":
     _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
 
 
 def process_running(pid: int) -> bool | None:
@@ -54,6 +55,30 @@ def process_running(pid: int) -> bool | None:
     try:
         state = _k32.WaitForSingleObject(handle, 0)
         return {0: False, 258: True}.get(state)  # WAIT_OBJECT_0 or WAIT_TIMEOUT
+    finally:
+        _k32.CloseHandle(handle)
+
+
+def process_identity(pid: int) -> str | None:
+    """When this process started. The PID and this value together name one process; a PID alone gets reused.
+
+    None means it could not be read, which proves nothing."""
+    if os.name != "nt":
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+                boot = f.read().strip()
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                return f"{boot}:{f.read().rpartition(')')[2].split()[19]}"  # starttime, field 22
+        except (OSError, IndexError):
+            return None
+    handle = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not _k32.GetProcessTimes(handle, *(ctypes.byref(x) for x in t)):
+            return None
+        return str(t[0].dwHighDateTime << 32 | t[0].dwLowDateTime)
     finally:
         _k32.CloseHandle(handle)
 

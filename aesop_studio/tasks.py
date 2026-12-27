@@ -277,6 +277,14 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def _same_process(pid: int, identity: str | None) -> bool:
+    """False only when the PID is free or provably belongs to a process that started at another time."""
+    if not pid_alive(pid):
+        return False
+    now = winjob.process_identity(pid) if identity else None
+    return not now or now == identity
+
+
 def _remove_chat_dir(cwd: str | None) -> None:
     """Delete a per-request chat sandbox — only ever a directory we created under the temp dir."""
     if not cwd:
@@ -812,7 +820,9 @@ class Supervisor:
 
                 wt = threading.Thread(target=writer, daemon=True)
                 wt.start()
-                self._set(tid, "RUNNING", pid=proc.pid)
+                running_cp = json.loads(self.get(tid)["checkpoint"] or "{}")
+                running_cp["process_identity"] = winjob.process_identity(proc.pid)  # reconcile(): PIDs get reused
+                self._set(tid, "RUNNING", pid=proc.pid, checkpoint=json.dumps(running_cp))
                 code = proc.wait()
                 timer.cancel()
                 wt.join(5)
@@ -1041,13 +1051,13 @@ class Supervisor:
         outcomes = []
         for t in self.store.q("SELECT * FROM tasks WHERE state NOT IN (%s)" % ",".join("?" * len(TERMINAL)),
                               tuple(TERMINAL)):
+            cp = json.loads(t["checkpoint"] or "{}")
             if t["state"] in ("CREATED", "RESERVED"):
                 new_state, note = "INTERRUPTED", "no process was started; safe to resubmit manually"
-            elif t["pid"] and pid_alive(t["pid"]):
+            elif t["pid"] and _same_process(t["pid"], cp.get("process_identity")):
                 new_state, note = "EFFECT_UNKNOWN", "a process with the recorded PID is alive but ownership is unproven"
             else:
                 new_state, note = "INTERRUPTED", "process ended while Studio was down; effects need review"
-            cp = json.loads(t["checkpoint"] or "{}")
             metered_started = bool(cp.get("reservation_usd")) and t["state"] in ("STARTING", "RUNNING")
             billed = None if (metered_started or new_state == "EFFECT_UNKNOWN") else 0
             self._end(t["id"], new_state, cp.get("ledger_id"), billed, error=note)

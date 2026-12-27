@@ -1,4 +1,4 @@
-param([int]$Port = 8765, [string]$Data = (Join-Path $env:LOCALAPPDATA "AesopStudio"))
+param([int]$Port = 8765, [string]$Data = $(if ($env:AESOP_DATA) { $env:AESOP_DATA } else { Join-Path $env:LOCALAPPDATA "AesopStudio" }))
 # One-click open + sign-in. If Studio is running, ask it (via a file only this Windows user can write) for a fresh
 # one-time sign-in link and open it; otherwise start Studio, which opens its own link.
 $ErrorActionPreference = "Stop"
