@@ -65,17 +65,14 @@ def plan(store, build_tid: str, reviewer: str | None, round_no: int = 1, parent:
 def _change_text(root: str, changed: dict | None) -> tuple[str, str]:
     """(kind, text): a real git diff when the project is a git repo, else the current text of changed files."""
     try:
-        inside = subprocess.run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"], capture_output=True,
-                                text=True, timeout=20).stdout.strip() == "true"
-    except (OSError, subprocess.TimeoutExpired):
+        inside = _git(root, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true" and not _own_programs(root)
+    except ValueError:
         inside = False
     if inside:
         try:
-            diff = subprocess.run(["git", "-C", root, "diff", "--no-color", "--no-ext-diff", "HEAD"], capture_output=True,
-                                  text=True, timeout=60, encoding="utf-8", errors="replace").stdout
-            new = subprocess.run(["git", "-C", root, "ls-files", "--others", "--exclude-standard"], capture_output=True,
-                                 text=True, timeout=30).stdout.split()
-        except (OSError, subprocess.TimeoutExpired):
+            diff = _git(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "HEAD").stdout
+            new = _git(root, "ls-files", "--others", "--exclude-standard").stdout.split()
+        except ValueError:
             diff, new = "", []
         parts = [diff]
         for f in new[:20]:
@@ -326,8 +323,11 @@ def _fingerprints(root: str, files: list[str]) -> dict:
     for f in files:
         p = Path(root) / f
         try:
-            data = os.readlink(p).encode() if p.is_symlink() else p.read_bytes()
-            out[f] = hashlib.sha256(data).hexdigest()
+            if p.is_symlink():
+                out[f] = hashlib.sha256(os.readlink(p).encode()).hexdigest()
+            else:
+                with p.open("rb") as fh:
+                    out[f] = hashlib.file_digest(fh, "sha256").hexdigest()  # in small pieces, so size does not matter
         except FileNotFoundError:
             out[f] = "missing"
         except OSError:
@@ -336,14 +336,26 @@ def _fingerprints(root: str, files: list[str]) -> dict:
 
 
 def _git(root: str, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-    """git in the project, with file names taken literally and none of the project's hooks (a builder can write them)."""
-    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1", "GIT_TERMINAL_PROMPT": "0"}
+    """git in the project, with file names taken literally, no network and no provider keys. A builder can write the
+    project's .git folder, so its hooks and file watcher are off; _own_programs finds the ones that can't be turned off."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in providers.BILLING_ENV}
+    env.update(GIT_LITERAL_PATHSPECS="1", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="none")
     try:
-        return subprocess.run(["git", "-C", root, "-c", f"core.hooksPath={os.devnull}", *args], capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=60, env=env, input=stdin,
+        return subprocess.run(["git", "-C", root, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
+                               "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
+                              input=stdin,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ValueError(f"git could not run, so nothing was accepted: {type(e).__name__}") from e
+
+
+def _own_programs(root: str) -> list[str]:
+    """Settings in the project's own git config that make git run a program on its files. The owner's personal git
+    settings (such as Git LFS) are not in the project folder and stay in use."""
+    items = _git_ok(root, "config", "--show-scope", "--list", "-z").split("\0")
+    keys = [item.split("\n", 1)[0] for scope, item in zip(items[::2], items[1::2]) if scope in ("local", "worktree")]
+    return sorted({k for k in keys if re.fullmatch(r"(filter|lfs\.extension)\..*\.(clean|smudge|process)", k, re.S)})
 
 
 def _git_ok(root: str, *args: str, stdin: str | None = None) -> str:
@@ -376,6 +388,10 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     if not top or top.returncode != 0 or not top.stdout.strip() \
             or Path(top.stdout.strip()).resolve() != Path(root).resolve():
         return {"state": "NOT_GIT", "note": "this folder has no git history of its own, so only your yes was recorded"}
+    programs = _own_programs(root)
+    if programs:
+        raise ValueError(f"this project's .git/config makes git run a program ({redact(programs[0])[:80]}); if you did "
+                         "not set that up, remove it. Otherwise commit the change yourself")
     reviewed = rec.get("reviewed")
     if not reviewed:
         raise ValueError("this review is from before Accept could save work; press Review again first")
@@ -395,7 +411,8 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     ignored = set(_git(root, "check-ignore", "-z", "--stdin", stdin=names).stdout.split("\0")) if names else set()
     files = [f for f in reviewed["files"] if f not in ignored]
     # Asked in one go and matched here: a long list of names would not fit on a Windows command line.
-    dirty = set(_git_ok(root, "diff", "--name-only", "--no-renames", "--relative", "-z", "HEAD").split("\0"))
+    dirty = set(_git_ok(root, "diff", "--name-only", "--no-renames", "--relative", "--ignore-submodules=dirty",
+                            "-z", "HEAD").split("\0"))
     dirty |= set(_git_ok(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
     files = [f for f in files if f in dirty]
     if not files:

@@ -283,6 +283,35 @@ class TestAcceptSavesWork(TestTeam):
         self.accept(tid)
         self.assertEqual(self.git_out("ls-files"), "")
 
+    def test_git_runs_no_program_from_the_project_and_sees_no_keys(self):
+        ran = self.tmp / "ran.txt"
+        program = self.tmp / "program.sh"
+        program.write_text(f'#!/bin/sh\nenv >> "{ran.as_posix()}"\ncat "$@"\n', encoding="utf-8")
+        program.chmod(0o755)
+        run = f'sh "{program.as_posix()}"'
+        self.git_out("config", "core.fsmonitor", program.as_posix())
+        self.git_out("config", "diff.x.textconv", run)
+        (self.root / ".git" / "info" / "attributes").write_text("* filter=x diff=x\n", encoding="utf-8")
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "made-up"}):
+            tid = self.reviewed()
+            self.assertIn("print('v2')", team._change_text(str(self.root), None)[1])
+            self.git_out("config", "filter.x.clean", run)
+            changed = {"modified": ["app.py"]}
+            self.assertIn("print('v2')", team._change_text(str(self.root), changed)[1])
+            with self.assertRaisesRegex(ValueError, "filter.x.clean"):
+                self.accept(tid)
+            self.assertFalse(ran.exists())
+            self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
+            self.git_out("config", "--unset", "filter.x.clean")
+            self.assertEqual(self.accept(tid)["saved"]["state"], "SAVED")
+            self.assertFalse(ran.exists())
+            # The owner's personal filter still works, without the keys.
+            personal = self.tmp / "personal.cfg"
+            personal.write_text(f'[filter "x"]\n\tclean = sh \\"{program.as_posix()}\\"\n', encoding="utf-8")
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(personal)}):
+                self.assertEqual(self.accept(self.reviewed("second.txt"))["saved"]["state"], "SAVED")
+        self.assertNotIn("made-up", ran.read_text(encoding="utf-8"))
+
     def test_folder_without_git_records_the_yes_only(self):
         shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
         rec = self.accept(self.reviewed())
