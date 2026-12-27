@@ -99,6 +99,8 @@ def _change_text(root: str, changed: dict | None) -> tuple[str, str]:
 def _tests_text(t: dict | None) -> str:
     if not t or t.get("state") in (None, "WAITING", "RUNNING"):
         return "Tests: not run."
+    if t["state"] == "SKIPPED":
+        return f"Tests: not run ({t.get('note')})."
     if t["state"] == "NO_TESTS":
         return "Tests: the project has no tests Studio could find."
     if t["state"] == "ERROR":
@@ -224,7 +226,12 @@ def watch(store, sup, svc, build_tid: str) -> None:
             time.sleep(1.5)
         try:
             rec = get(store, build_tid) or {}
-            if (rec.get("tests") or {}).get("state") in (None, "WAITING", "RUNNING"):
+            pending = (rec.get("tests") or {}).get("state") in (None, "WAITING", "RUNNING")
+            build = sup.final(build_tid)
+            if pending and rec and build["state"] == "COMPLETED" and build["provider"] in providers.TESTS_ON_REQUEST:
+                rec["tests"] = {"state": "SKIPPED", "note": "read this change first, then press Run tests again"}
+                _put(store, build_tid, rec)
+            elif pending:
                 run_tests(store, sup, svc, build_tid)
             run_review(store, sup, svc, build_tid)
         except Exception as e:  # noqa: BLE001 - record, never crash the server

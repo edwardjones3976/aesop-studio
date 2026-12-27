@@ -627,11 +627,13 @@ def probe(store=None) -> dict[str, dict]:
         routes[rid] = r
 
     from . import local_brain_client
-    r = _base("local", "local_model", "local_brain_client.py", ["chat"], "none (loopback)", "local",
-              "The front door (lb-brain) of the seven local agents. Chat only, no file access. It can run a short program "
-              "in Desk Code's offline container to check an answer. The model is loaded for each answer and unloaded "
+    r = _base("local", "local_model", "local_brain_client.py", ["chat", "agent"], "none (loopback)", "local",
+              "The front door (lb-brain) of the seven local agents. In chat it has no file access; it can run a short program "
+              "in Desk Code's offline container to check an answer. In Build it makes one small change to the project's own "
+              "text files and runs nothing. The model is loaded for each answer and unloaded "
               "after it, so an answer takes longer to start.")
-    r.update(filesystem_scope="none (only the previewed context is sent to a loopback server)",
+    r.update(filesystem_scope="chat: none (only the previewed context is sent to a loopback server); build: text files in the "
+                              "project folder, never hidden, ignored or secret ones",
              cancellation_behavior="Aesop ends its client together with the model server it started",
              incremental_cost_status="$0 provider spend; uses this PC's graphics cards", last_verified_at=now,
              auth_status="local_loopback")
@@ -792,6 +794,9 @@ def overlay_spend(store: Store, routes: dict[str, dict]) -> dict[str, dict]:
     return routes
 
 
+# Studio runs a project's tests on this PC without a container, so code from these builders is read by a reviewer or the
+# owner first, and the owner starts the tests.
+TESTS_ON_REQUEST = {"local-brain"}
 STUDY_ROUTES = ("claude", "codex", "simulated")   # CLIs that can load a per-run MCP server and a read-only sandbox
 
 
@@ -881,6 +886,10 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
             raise RuntimeError(f"Local Brain takes up to {local_brain_client.MAX_PROMPT:,} characters per message, "
                                "earlier messages and files included")
         return local_brain_client.argv("chat", out_file)
+    if route_id == "local-brain" and mode == "agent":
+        if model:
+            raise RuntimeError("Local Brain has one model of its own; clear the model in Project settings")
+        return [sys.executable, "-I", str(Path(__file__).with_name("local_builder.py")), "build", out_file]
     if route_id == "simulated":
         return _sim_cmd() + [mode, out_file]
     raise RuntimeError(f"route {route_id} has no in-app execution path for {mode}")
