@@ -54,7 +54,7 @@ class DualGpuBrainEngine:
     def stop(self): log("stop")
     def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
         text = messages[1]["content"]
-        if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and "<ran_code>" in text):
+        if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and ("<ran_code>" in text or "<not_given>" in text)):
             raise urllib.error.HTTPError("http://127.0.0.1", 400, "Bad Request", {}, io.BytesIO())
         if json_schema:
             if "kind" in json_schema["properties"]:
@@ -295,6 +295,45 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(self.ask(asks, FAKE_ANSWER="0", FAKE_RAN='{"out": "rank 0"}', **prints)[0],
                          "0\n\n[Brain ran code in Desk Code before answering.]")  # a result of 0 is not a count that missed
         self.assertNotIn("ts", self.ask("[user]\nHow many functions are in bids.ts?\n" + TS_CODE, FAKE_KIND="compute")[1])
+
+    def test_a_function_brain_was_not_given_is_not_made_up(self):
+        given = "\n\nFrom bids.ts:\n" + TS_CODE
+        for ask in ("The function lowestBid below is off by one. Correct it.", "Fix `lowestBid`.", "Please fix lowestBid() in bids.ts.",
+                    "Update the lowest_bid so that it skips passes.", "Correct the method lowestBid, which ignores ties."):
+            with self.subTest(ask=ask):
+                answer, log = self.ask("[user]\n" + ask + given)
+                self.assertEqual(log, [])  # no program: it would only test what Brain made up
+                self.assertIn("<not_given>\nlowest", answer)
+                self.assertTrue(answer.endswith("so it could not see what you want changed.]"), answer)
+        self.assertIn("<not_given>", self.ask("[user]\nFix the function lowestBid.")[0])  # no code at all
+        proc = self.run_client("chat", str(self.tmp / "answer.txt"), prompt="[user]\nFix the function lowestBid.", FAKE_NO_ROOM="1")
+        self.assertIn("too long for Local Brain", proc.stderr)  # not an answer without the warning
+        for line in ("function lowestBid(", "const lowestBid = (", "  async lowestBid(a) {", "def lowest_bid(", "export class lowestBid {",
+                     'import { lowestBid } from "./x";'):
+            name = "lowest_bid" if "_" in line else "lowestBid"
+            self.assertEqual(local_brain_client._missing(f"[user]\nFix the function {name}.\n{line}"), [], line)
+        long = "[user]\nFix saveRoom.\nclass Rooms {\n  async saveRoom(\n    room: Room,\n    done: () => void,\n  ): Promise<void> {\n  }\n}"
+        self.assertEqual(local_brain_client._missing(long), [])
+        self.assertEqual(local_brain_client._missing("[user]\nPlease fix this.\nThe function saveRoom() is slow.\nfunction store() {}"), ["saveRoom"])
+        for named in ("I need to fix `saveRoom`.", "Please fix a function `saveRoom`.", "Make sure to fix saveRoom.", "* Fix `saveRoom`.", "# Fix `saveRoom`.", "Please:\n## Fix `saveRoom`"):
+            self.assertEqual(local_brain_client._missing("[user]\n" + named), ["saveRoom"], named)
+        for fine in ("Do not change the function `logEvent`.", "Don't touch the function logEvent.", "Leave the function logEvent alone.", "Never edit `logEvent`."):
+            self.assertEqual(local_brain_client._missing(f"[user]\nFix `saveRoom`. {fine}\nfunction saveRoom(room) {{}}"), [], fine)
+        self.assertEqual(local_brain_client._missing("[user]\nFix the method saveRoom.\nconst store = {\n  saveRoom: room => room,\n};"), [])
+        for line in ("const store = { saveRoom(room) { return room; } };", "const store = { id: 1, saveRoom: (room) => room };", "class Store { id = 1; async saveRoom(room) { return room; } }"):
+            self.assertEqual(local_brain_client._missing("[user]\nFix the method `saveRoom`.\n" + line), [], line)
+        self.assertEqual(local_brain_client._missing("[user]\nFix this:\n/**\n * Call the function saveRoom first.\n */\nfunction store() {}\n# the function saveRoom"), [])
+        self.assertEqual(local_brain_client._missing("[user]\nWrite a function to update userName."), [])
+        earlier = "[assistant]\nfunction lowestBid(a) { return a; }\n\n[user]\nNow change lowestBid() so that it skips passes."
+        self.assertEqual(local_brain_client._missing(earlier), [])
+        for fine in ("Fix the function below.", "Write a function lowestBid and fix nothing else.", "Add a function called lowestBid, then update rank.",
+                     "Change rank so that it calls lowestBid().", "Change the function rank to use setTimeout.", "What does the function lowestBid do?",
+                     "Fix the typo in room-notes.md and update src/lowestBid.ts.", "Rename rank to lowestBid.", "Fix my iPhone reminders.",
+                     "Update the README for GitHub and JavaScript.", "Write an async function `saveRoom` to fix the save race.",
+                     "Create a Python function `parse_date` to fix malformed dates.",
+                     "Fix the bug in this code:\n// Call the function saveRoom after validation.\nfunction store() {}",
+                     "Fix the bug in this code:\n```ts\n// Call the function saveRoom after validation.\n```"):
+            self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
 
     def test_a_larger_context_is_loaded_for_this_answer_only(self):
         self.ask("x")
