@@ -252,9 +252,27 @@ def merge(old: str, new: str, name: str) -> str:
     return body
 
 
+def on_load(code: str, python: bool, later: bool) -> str:
+    """The part of a function that runs as the file loads. In Python that is its default values, and its annotations
+    unless the file puts those off until later; the rest runs when the function is called."""
+    if not python:
+        return ""
+    try:
+        args, returns = next((n.args, n.returns) for n in ast.parse(code).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    except (SyntaxError, ValueError, StopIteration):
+        return code
+    every = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
+    notes = [] if later else [a.annotation for a in every if a] + [returns]
+    return "\n".join(ast.unparse(n) for n in (*args.defaults, *args.kw_defaults, *notes) if n)
+
+
 def add(parts: list[tuple[str, str]], added: list[str], python: bool) -> None:
     """Put new definitions into parts, before the loose code that ends the file and before any code that uses them as
     the file loads. A script's last lines often start it, and by then everything must be defined."""
+    gap = "\n\n" if python else "\n"
+    if not parts:
+        parts[:] = [("", gap.join(added))]
+        return
     if not parts[-1][0] and (guard := re.search(r"^if __name__\b", parts[-1][1], re.M)) and guard.start():
         loose = parts.pop()[1]
         parts += [("", loose[:guard.start()]), ("", loose[guard.start():])]
@@ -263,14 +281,14 @@ def add(parts: list[tuple[str, str]], added: list[str], python: bool) -> None:
         at -= 1
     names = [m[1] or m[2] for m in map(START.match, added) if m]
     uses = re.compile(r"\b(?:" + "|".join(names) + r")\b")
+    later = any("annotations" in x and x.startswith("from __future__") for _, code in parts for x in code.splitlines())
     at = next((i for i, (name, code) in enumerate(parts[:at])
-               if not (name and FUNCTION.match(code)) and uses.search(code)), at)
+               if uses.search(on_load(code, python, later) if name and FUNCTION.match(code) else code)), at)
     before, after = ("".join(code for _, code in some) for some in (parts[:at], parts[at:]))
     if at < len(parts) and parts[at][0]:  # its decorators and comments stand right above it, and stay there
         while before and not before.endswith("\n\n"):
             line = before.splitlines(keepends=True)[-1]
             before, after = before[:-len(line)], line + after
-    gap = "\n\n" if python else "\n"
     parts[:] = [("", (before.rstrip("\n") + "\n" + gap if before.strip() else "") + gap.join(added)
                  + (gap + after.lstrip("\n") if after.strip() else ""))]
 

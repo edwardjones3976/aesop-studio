@@ -178,6 +178,32 @@ class Builder(unittest.TestCase):
         self.assertEqual((self.root / "only.py").read_text(),
                          'import os\n\n\ndef extra():\n    return 1\n\n\nif __name__ == "__main__":\n    print(3)\n')
 
+    def test_new_helpers_stand_before_a_function_that_needs_them_as_it_is_defined(self):
+        old = "class Base:\n    pass\n\n\ndef main(value=1):\n    return value\n\n\ndef last():\n    return 2\n"
+        for answer in ("def helper():\n    return 7\n\n\ndef main(value=helper()):\n    return value",
+                       "def helper():\n    return 7\n\n\ndef main(value=7, *, more=helper()):\n    return value",
+                       "class helper(Base):\n    pass\n\n\ndef main(value: helper = 7) -> helper:\n    return value"):
+            with self.subTest(answer=answer):
+                space: dict = {}
+                exec(local_builder.merge(old, answer, "m.py"), space)
+                self.assertEqual((space["main"](), space["last"]()), (7, 2))
+        # Used only when called, or in annotations that are put off: the end of the file is the right place.
+        old = "from __future__ import annotations\n\n\ndef main(value=1):\n    return value\n\n\nclass Base:\n    pass\n"
+        merged = local_builder.merge(old, "class New(Base):\n    pass\n\n\ndef main(value: New = 7):\n    return New and value", "m.py")
+        space = {}
+        exec(merged, space)
+        self.assertEqual(space["main"](), 7)
+
+    def test_an_empty_file_gets_its_first_definition(self):
+        for old in ("", "\n", "\n\n"):
+            for name, new in (("m.py", "import math\n\n\ndef f():\n    return math.pi\n\n\ndef g():\n    return 1"),
+                              ("m.py", "def f():\n    return 1"), ("m.py", "import math"),
+                              ("m.ts", "export const A = 1;\nexport function f() {\n  return A;\n}")):
+                with self.subTest(old=old, new=new):
+                    merged = local_builder.merge(old, new, name)
+                    self.assertEqual(merged.split(), new.split())
+                    self.assertFalse(merged.startswith("\n"))
+
     def test_the_first_import_of_a_file(self):
         use = "import math\n\n\ndef root(n):\n    return math.sqrt(n)"
         old = "def root(n):\n    return n\n\n\nprint(root(4))\n"
