@@ -219,6 +219,25 @@ class TestSupervision(Base):
         t2 = wait(self.sup, self.sup.create(self.p, "simulated", "WRITE", mode="agent"))
         self.assertEqual(t2["state"], "COMPLETED")
 
+    def _crashed_build(self, tid, pid, identity):
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,pid,output_path,created,checkpoint) "
+                     "VALUES(?,?,'simulated','x','RUNNING',?,'',?,?)",
+                     (tid, self.p["id"], pid, time.time(), json.dumps({"mode": "agent", "process_identity": identity})))
+        return {o.get("task_id"): o["to"] for o in Supervisor(self.store).reconcile()}[tid]
+
+    def test_reused_pid_is_not_the_crashed_task(self):
+        from aesop_studio import winjob
+        me = winjob.process_identity(os.getpid())
+        self.assertTrue(me)
+        self.assertEqual(me, winjob.process_identity(os.getpid()))
+        self.assertEqual(self._crashed_build("task_reused", os.getpid(), "started at another time"), "INTERRUPTED")
+        t = wait(self.sup, self.sup.create(self.p, "simulated", "WRITE"))
+        self.assertEqual(t["state"], "COMPLETED")
+        self.assertTrue(json.loads(t["checkpoint"])["process_identity"])
+        # the same process, or a task saved before the start time was recorded, stays uncertain
+        self.assertEqual(self._crashed_build("task_same", os.getpid(), me), "EFFECT_UNKNOWN")
+        self.assertEqual(self._crashed_build("task_older", os.getpid(), None), "EFFECT_UNKNOWN")
+
     def test_reconcile_sweeps_orphaned_reservations(self):  # stability-04
         now = time.time()
         self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,created,checkpoint) VALUES(?,?,?,?,?,?,?)",

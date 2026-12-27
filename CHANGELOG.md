@@ -13,6 +13,9 @@ All notable changes to this repository are documented here. The server uses cale
 
 ## Unreleased
 
+- **Failures are reported, not dropped:** When a request hit an unexpected error (a busy database, a full disk, a malformed request), Studio closed the connection without an answer, so the page showed the same thing as a crashed server. It now answers with what went wrong, and the details go to the server log.
+- **A reused process number no longer blocks builds:** After a crash, Studio took any program that had been given the old task's process number for the task itself, and blocked builds in that project until a repair was resolved. It now also compares when the process started.
+- **Crash logs survive a restart:** Starting Studio erased the previous run's log. The last five are now kept next to `server.log`.
 - **Chat stays at the newest answer:** Photos in earlier messages load after the chat is drawn and pushed the newest answer below the visible part. The chat now stays at the bottom unless you scrolled up.
 - **Local Brain:** A new page shows the seven local agents, their certificates, waiting approvals and T7's conduct record (`GET /api/local-brain`), and `local-brain` is a chat provider: the front door only, model loaded for each answer and unloaded after it. For counting, math, dates and testing code it first runs a short program in Desk Code's offline container, and it thinks longer on puzzles. It never runs code for facts, this PC or whether work was done. That program sees only the question and its attached text, with no network, PC files or Desk Code tools; when no check could run, the answer says so. Local Brain's own client runs in a separate process, so its tokens never enter Studio.
 - **Local Brain counts:** The program Brain writes gets the list without the line that asks, and Studio gives Brain an exact tally of repeated words. The answer says so when a number in it did not come from the program, the tally or the request.
