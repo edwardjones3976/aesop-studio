@@ -1,4 +1,4 @@
-param([int]$Port = 0, [string]$Data = (Join-Path $env:LOCALAPPDATA "AesopStudio"))
+param([int]$Port = 0, [string]$Data = $(if ($env:AESOP_DATA) { $env:AESOP_DATA } else { Join-Path $env:LOCALAPPDATA "AesopStudio" }))
 # Stops the Studio server that owns this data directory, using the pid the server recorded itself.
 # -Port is accepted for older callers and ignored: the server records its own port.
 . (Join-Path $PSScriptRoot "scripts\studio-common.ps1")

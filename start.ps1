@@ -1,6 +1,6 @@
 param(
   [int]$Port = 8765,
-  [string]$Data = (Join-Path $env:LOCALAPPDATA "AesopStudio"),
+  [string]$Data = $(if ($env:AESOP_DATA) { $env:AESOP_DATA } else { Join-Path $env:LOCALAPPDATA "AesopStudio" }),
   [switch]$NoBrowser
 )
 # $Port is the first port tried; if it is busy the server moves to the next free one and records it in server.port.

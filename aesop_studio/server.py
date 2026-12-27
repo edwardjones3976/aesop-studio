@@ -1150,7 +1150,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         srv = make_server(a.data, a.port, a.port_tries, fallback_ephemeral=a.port_tries > 1)
-    except (InstanceLockError, PortUnavailableError) as e:
+    except (InstanceLockError, PortUnavailableError, PermissionError) as e:
         print(f"Aesop Studio not started: {e}", file=sys.stderr)
         raise SystemExit(2)
     a.port = srv.app.port

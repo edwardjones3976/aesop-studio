@@ -373,6 +373,21 @@ class TestPersistentSessions(unittest.TestCase):  # owner: sign-in must work fre
 
 
 class TestInstanceLock(unittest.TestCase):  # stability-03
+    @unittest.skipIf(os.name == "nt", "links need a permission on Windows")
+    def test_a_linked_data_folder_is_refused_with_the_way_out(self):
+        import contextlib
+        import io
+        from aesop_studio.server import main
+        d = Path(tempfile.mkdtemp(prefix="aesop-link-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "real").mkdir()
+        (d / "link").symlink_to(d / "real")
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            main(["--data", str(d / "link"), "--port", "0"])
+        self.assertIn("not started", said.getvalue())  # the login app shows the line that says this
+        self.assertIn("set AESOP_DATA to the real one", said.getvalue())
+
     def test_second_server_refused(self):
         d = tempfile.mkdtemp(prefix="aesop-lock-")
         a = App(d, 0)
