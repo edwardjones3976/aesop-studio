@@ -9,6 +9,7 @@ secret. Every file is prepared in memory first, so a bad answer changes nothing.
 """
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -148,13 +149,72 @@ def pieces(text: str, python: bool) -> list[tuple[str, str]]:
     return [(n, c) for n, c in cut if c]
 
 
+def bindings(code: str, python: bool) -> set[str]:
+    """Every name that one top-level piece defines: `const a = 1, b = 2` holds two, and so does `a = 1; b = 2`."""
+    found: set[str] = set()
+    if python:
+        try:
+            body = ast.parse(code).body
+        except (SyntaxError, ValueError):
+            return found
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                found.add(node.name)
+            for target in getattr(node, "targets", None) or [getattr(node, "target", None)]:
+                if target is not None:
+                    found |= {n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        return found
+    # Strings and comments go first, so that nothing inside them looks like code.
+    code = re.sub(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`",
+                  lambda m: " " if m[0][0] == "/" else "0", code, flags=re.S)
+    depth, start, several = 0, True, False  # several: in a const, let or var, where a comma starts the next name
+    for i, c in enumerate(code):
+        if start and not c.isspace():
+            m, start = START.match(code, i), False
+            several = bool(re.match(r"(?:export\s+|declare\s+)*(?:const|let|var)\b", code[i:]))
+            if m:
+                found.add(m[1] or m[2])
+        if c in "([{" or c == "<" and re.search(r"\w$", code[:i]):
+            depth += 1
+        elif c in ")]}" or c == ">" and depth and code[i - 1] != "=":
+            depth -= 1
+        elif not depth and c == ";":
+            start = True
+        elif not depth and several and c == "," and (m := re.match(r"\s*([\w$]+)\s*(?:[:=!,;]|$)", code[i + 1:])):
+            found.add(m[1])
+    return found
+
+
+def import_line(lines: list[str], python: bool) -> int:
+    """Where the first import of a file goes: after what has to stay at its top."""
+    text = "\n".join(lines)
+    if python:
+        try:
+            body = ast.parse(text).body
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError("the file can't be read as Python, so there is no safe place for a new import") from exc
+        top = [n for i, n in enumerate(body) if isinstance(n, ast.ImportFrom) and n.module == "__future__"
+               or not i and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)]
+        if top:
+            return top[-1].end_lineno
+        head = re.match(r"(?:#!.*\n)?(?:#.*coding[:=].*\n)?(?:(?:#.*\n)+(?=\n))?", text)
+    else:
+        comment = r"(?://[^\n]*\n|/\*(?:(?!\*/).)*\*/)"
+        head = re.match(r"(?:#![^\n]*\n)?"
+                        r"(?:\s*//\s*@ts-[^\n]*\n|\s*(?://[^\n]*\n)+(?=\n)|\s*/\*(?:(?!\*/).)*\*/[ \t]*\n(?=\n))*"  # notes on the file
+                        rf"(?:(?:\s|{comment})*(['\"])use [\w ]+\1;?[ \t]*\n)*", text, re.S)
+    return head[0].count("\n")
+
+
 def merge(old: str, new: str, name: str) -> str:
     """old with the definitions in new put in place of those with the same names, and the others added after the last
     definition, or earlier when code that runs as the file loads needs them."""
     python = name.endswith(".py")
     parts, added, imports = pieces(old, python), [], []
     names = [n for n, _ in parts]
-    for piece, code in pieces(new.rstrip("\n") + "\n", python):
+    given = pieces(new.rstrip("\n") + "\n", python)
+    present = set().union(*(bindings(code, python) for _, code in given), (n for n, _ in given))
+    for piece, code in given:
         if not piece:
             loose = [x for x in code.splitlines() if x.strip()]
             if any(not IMPORT.match(x) and not re.match(r"\s*(//|/?\*|#)", x) for x in loose):
@@ -164,6 +224,8 @@ def merge(old: str, new: str, name: str) -> str:
             raise ValueError(f"{name} defines {piece} more than once, so it is not clear which one to replace")
         elif piece in names:
             at = names.index(piece)
+            if lost := sorted(bindings(parts[at][1], python) - present):
+                raise ValueError(f"{name} defines {', '.join(lost)} in the same place as {piece}; the answer must keep them too")
             tail = re.search(r"\n*\Z", parts[at][1])[0] or "\n"  # the blank lines that stood after it stay
             parts[at] = (piece, code.rstrip("\n") + tail)
         else:
@@ -174,8 +236,18 @@ def merge(old: str, new: str, name: str) -> str:
     if imports:
         lines = body.split("\n")
         first = next((i for i, x in enumerate(lines) if IMPORT.match(x) and "__future__" not in x), None)
-        if first is None:
-            raise ValueError(f"the answer adds an import to {name}, which has none to put it next to")
+        future = [x for x in imports if "__future__" in x]
+        if first is None or future:
+            top = import_line(lines, python)
+            rest = lines[top:]
+            while rest and not rest[0].strip():
+                rest.pop(0)
+            if first is None:
+                future, imports = imports, []
+            above = [""] if top and lines[top - 1].strip() and "__future__" not in lines[top - 1] else []
+            lines = lines[:top] + above + future + ([] if rest and IMPORT.match(rest[0]) else [""] * (2 if python else 1)) + rest
+            first = next(i for i, x in enumerate(lines) if IMPORT.match(x) and (not imports or "__future__" not in x))
+            imports = [x for x in imports if x not in future]
         body = "\n".join(lines[:first] + imports + lines[first:])
     return body
 

@@ -178,6 +178,43 @@ class Builder(unittest.TestCase):
         self.assertEqual((self.root / "only.py").read_text(),
                          'import os\n\n\ndef extra():\n    return 1\n\n\nif __name__ == "__main__":\n    print(3)\n')
 
+    def test_the_first_import_of_a_file(self):
+        use = "import math\n\n\ndef root(n):\n    return math.sqrt(n)"
+        old = "def root(n):\n    return n\n\n\nprint(root(4))\n"
+        for top in ("", "#!/usr/bin/env python3\n", "# About this file.\n\n", '"""About\nthis file."""\n', '"""About."""\nfrom __future__ import annotations\n\n\n',
+                    "from __future__ import annotations\n\n"):
+            with self.subTest(top=top):
+                (self.root / "m.py").write_text(top + old)
+                local_builder.build(Engine(["m.py"], block("m.py", use)), self.root, "use sqrt")
+                text = (self.root / "m.py").read_text()
+                self.assertEqual(self.runs("m.py"), "2.0")
+                self.assertTrue(text.startswith(top.rstrip("\n")), text)
+                self.assertIn("import math\n\n\ndef root", text)
+        for top in ("", "#!/usr/bin/env node\n", "// @ts-nocheck\n", "/* License. */\n\n", "// About.\n\n'use client';\n"):
+            with self.subTest(top=top):
+                (self.root / "m.ts").write_text(top + "// Its root.\nexport function root(n) {\n  return n;\n}\n")
+                local_builder.build(Engine(["m.ts"], block("m.ts", 'import { sqrt } from "./s";\n\nexport function root(n) {\n  return sqrt(n);\n}')),
+                                    self.root, "use sqrt")
+                self.assertEqual((self.root / "m.ts").read_text(), top.rstrip("\n") + ("\n\n" if top else "")
+                                 + 'import { sqrt } from "./s";\n\n// Its root.\nexport function root(n) {\n  return sqrt(n);\n}\n')
+        future = "from __future__ import annotations"
+        self.assertEqual(local_builder.merge("import os\nA = 1\n", future + "\nA = 2", "m.py"), future + "\nimport os\nA = 2\n")
+
+    def test_names_defined_together_are_not_lost(self):
+        for name, old, bad, good in (
+                ("m.ts", "export const PRICE = 10, TAX = 2;\n", "export const PRICE = 12;", "export const PRICE = 12, TAX = 2;"),
+                ("m.ts", "const PRICE = 10; const TAX = 2;\n", "const PRICE = 12;", "const PRICE = 12;\nconst TAX = 2;"),
+                ("m.ts", "let PRICE: Map<string, number> = f(1, 2),\n  TAX = [1, 2];\n", "let PRICE = 1;", "let PRICE = 1, TAX = [];"),
+                ("m.py", "PRICE = 10; TAX = 2\n", "PRICE = 12", "PRICE = 12\nTAX = 2"),
+                ("m.py", "PRICE = TAX = 2\n", "PRICE = 12", "PRICE = TAX = 12")):
+            with self.subTest(old=old):
+                with self.assertRaisesRegex(ValueError, "defines TAX in the same place as PRICE"):
+                    local_builder.merge(old, bad, name)
+                self.assertEqual(local_builder.merge(old, good, name).split(), good.split())
+        for code in ("const a = { b: 1, c: 2 }, d = (x, y) => x;", "const a = '1, b = 2', d = 3; // e, f = 1", "const a: Map<A, B, C> = f<X, Y>(1), d = `, z = 1`;"):
+            self.assertEqual(local_builder.bindings(code, False), {"a", "d"}, code)
+        self.assertEqual(local_builder.bindings("export function a(x = 1, y = 2) {\n  const z = 1, w = 2;\n}\n", False), {"a"})
+
     def test_keys_in_files_never_reach_the_model_and_stay_in_the_file(self):
         key, other = "sk-" + "a1b2c3d4" * 3, "ghp_" + "Z9y8X7w6" * 3
         text = f'def connect():\n    token = "{key}"\n    return token\n\n\ndef size():\n    return 1\n'
