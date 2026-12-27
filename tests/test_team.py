@@ -1,4 +1,5 @@
 """Build + review: one automatic review per build, owner-gated fixes, bounded rounds (simulated routes)."""
+import json
 import os
 import shutil
 import subprocess
@@ -6,14 +7,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import providers, team  # noqa: E402
+from aesop_studio import providers, tasks, team  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, diff_snapshots, snapshot  # noqa: E402
 
 
 class TestTeam(unittest.TestCase):
@@ -85,7 +87,9 @@ class TestTeam(unittest.TestCase):
         team._put(self.store, fix, r2)
         with self.assertRaises(ValueError):  # bounded: no endless model-to-model loop
             team.send_fixes(self.store, self.sup, self.svc, fix, [0])
-        self.assertTrue(team.accept(self.store, fix)["accepted_at"])
+        accepted = team.accept(self.store, self.sup, self.svc, fix)
+        self.assertTrue(accepted["accepted_at"])
+        self.assertEqual(accepted["saved"]["state"], "SAVED" if self.git else "NOT_GIT")
 
     def test_failed_build_is_not_reviewed_and_resume_after_restart(self):
         self.svc.update_project(self.p["id"], {"transfer_policy": {"simulated": True}})
@@ -143,3 +147,263 @@ class TestBuildTests(TestTeam):
     def test_no_tests_found(self):
         from aesop_studio import testrun
         self.assertEqual(testrun.run(str(self.tmp / "d"))["state"], "NO_TESTS")
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestAcceptSavesWork(TestTeam):
+    """Accept commits exactly the reviewed files, locally, and refuses anything it cannot vouch for."""
+
+    def git_out(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True).stdout
+
+    def reviewed(self, name="new [1].txt", text="hello\n"):
+        """A finished, reviewed build that changed app.py and added one file (set directly: no model run needed)."""
+        tid = self.sup.create(self.p, "simulated", "nothing", mode="agent", timeout=30)
+        end = time.time() + 30
+        while self.sup.get(tid)["state"] != "COMPLETED" and time.time() < end:
+            time.sleep(0.1)
+        (self.root / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        (self.root / name).write_text(text, encoding="utf-8")
+        self.store.x("UPDATE tasks SET changed_files=? WHERE id=?",
+                     (json.dumps({"added": [name], "modified": ["app.py"], "removed": []}), tid))
+        rec = team.plan(self.store, tid, "simulated")
+        files, complete = team._chain_files(self.store, self.sup, tid)
+        rec.update(state="DONE", verdict="approve",
+                   reviewed={"files": team._fingerprints(str(self.root), files), "complete": complete})
+        team._put(self.store, tid, rec)
+        return tid
+
+    def accept(self, tid):
+        return team.accept(self.store, self.sup, self.svc, tid)
+
+    def test_only_reviewed_files_are_saved_and_the_owners_own_work_is_left_alone(self):
+        before = self.git_out("rev-parse", "HEAD").strip()
+        start = self.git_out("branch", "--show-current").strip()
+        (self.root / "mine.txt").write_text("draft", encoding="utf-8")
+        (self.root / "staged.txt").write_text("staged", encoding="utf-8")
+        self.git_out("add", "staged.txt")
+        saved = self.accept(self.reviewed())["saved"]
+        self.assertEqual((saved["state"], saved["files"], saved["branch"]), ("SAVED", 2, team.SAVE_BRANCH))
+        self.assertEqual(self.git_out("show", "--format=", "--name-only", "HEAD").split("\n")[:2],
+                         ["app.py", "new [1].txt"])
+        self.assertEqual(self.git_out("rev-parse", start).strip(), before)  # the owner's branch did not move
+        self.assertEqual(self.git_out("status", "--porcelain"), "A  staged.txt\n?? mine.txt\n")
+        self.assertIn("Aesop Studio", self.git_out("log", "-1", "--format=%an"))
+
+    def test_second_accept_adds_a_commit_and_repeating_one_does_not(self):
+        first = self.reviewed()
+        a = self.accept(first)
+        self.assertEqual(self.accept(first)["saved"], a["saved"])
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "2")
+        self.accept(self.reviewed("second.txt"))
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "3")
+
+    def test_refuses_a_file_changed_after_the_review(self):
+        tid = self.reviewed()
+        (self.root / "app.py").write_text("print('later')\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed since the review: app.py"):
+            self.accept(tid)
+        self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD").strip(), "1")
+
+    def test_refuses_changes_inside_another_git_project(self):
+        other = self.tmp / "other"
+        shutil.copytree(self.root, other)
+        self.git_out("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(other), "module")
+        self.git_out("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "module")
+        shutil.copytree(other, self.root / "copied")  # a git folder that this project does not know as a submodule
+        count = self.git_out("rev-list", "--count", "HEAD")
+        for folder in ("module", "copied"):
+            for name in ("app.py", "gone.py"):  # a changed file, and one that the build removed
+                with self.subTest(folder=folder, name=name):
+                    if name == "app.py":
+                        (self.root / folder / name).write_text("print('v2')\n", encoding="utf-8")
+                    tid = self.reviewed()
+                    rec = team.get(self.store, tid)
+                    rec["reviewed"]["files"] = team._fingerprints(str(self.root), [f"{folder}/{name}"])
+                    team._put(self.store, tid, rec)
+                    with self.assertRaisesRegex(ValueError, f"is in {folder}, which has a git history of its own"):
+                        self.accept(tid)
+                    self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
+        self.assertEqual(self.git_out("rev-list", "--count", "HEAD"), count)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no executable permission")
+    def test_refuses_a_permission_or_link_changed_after_the_review(self):
+        app = self.root / "app.py"
+        before, _ = snapshot(str(self.root))
+        app.chmod(0o755)
+        after, _ = snapshot(str(self.root))
+        self.assertEqual(diff_snapshots(before, after)["modified"], ["app.py"])  # so a build's chmod is listed, and saved
+        tid = self.reviewed()
+        app.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "changed since the review: app.py"):
+            self.accept(tid)
+        app.chmod(0o755)
+        self.assertEqual(self.accept(tid)["saved"]["state"], "SAVED")
+        app.write_text("elsewhere")
+        app.chmod(0o644)
+        as_file = team._fingerprints(str(self.root), ["app.py"])
+        app.unlink()
+        app.symlink_to("elsewhere")  # git stores the same bytes for both
+        self.assertNotEqual(team._fingerprints(str(self.root), ["app.py"]), as_file)
+
+    def test_refuses_when_earlier_accepted_work_is_on_another_line(self):
+        start = self.git_out("branch", "--show-current").strip()
+        self.accept(self.reviewed())
+        self.git_out("switch", "-q", start)
+        with self.assertRaisesRegex(ValueError, "earlier accepted work"):
+            self.accept(self.reviewed("third.txt"))
+        self.assertEqual(self.git_out("branch", "--show-current").strip(), start)
+
+    def test_refuses_an_incomplete_file_list_and_a_working_builder(self):
+        tid = self.reviewed()
+        rec = team.get(self.store, tid)
+        rec["reviewed"]["complete"] = False
+        team._put(self.store, tid, rec)
+        with self.assertRaisesRegex(ValueError, "could not list every file"):
+            self.accept(tid)
+        rec["reviewed"]["complete"] = True
+        team._put(self.store, tid, rec)
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,created,checkpoint) VALUES(?,?,?,?,?,?,?)",
+                     ("task_busy", self.p["id"], "simulated", "x", "RUNNING", time.time(), json.dumps({"mode": "agent"})))
+        with self.assertRaisesRegex(ValueError, "still working"):
+            self.accept(tid)
+
+    def test_no_builder_can_start_while_accepted_work_is_being_saved(self):
+        tid, real, started = self.reviewed(), team._git_ok, []
+
+        def racing(root, *args, **kw):
+            if args[0] == "add":
+                started.append(self.sup.create(self.p, "simulated", "WRITE a new file", mode="agent", timeout=30))
+            return real(root, *args, **kw)
+        with patch.object(team, "_git_ok", racing):
+            self.accept(tid)
+        self.assertEqual(self.sup.get(started[0])["state"], "BLOCKED_OWNER")
+        after = self.sup.create(self.p, "simulated", "nothing", mode="agent", timeout=30)
+        self.assertNotEqual(self.sup.get(after)["state"], "BLOCKED_OWNER")
+        end = time.time() + 30
+        while self.sup.get(after)["state"] != "COMPLETED" and time.time() < end:
+            time.sleep(0.1)
+
+    def test_a_changed_file_can_be_reviewed_again_and_then_accepted(self):
+        self.svc.update_project(self.p["id"], {"transfer_policy": {"simulated": True}})
+        tid = self.reviewed()
+        (self.root / "app.py").write_text("print('later')\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed since the review"):
+            self.accept(tid)
+        self.assertEqual(team.retry(self.store, self.sup, self.svc, tid)["tests"]["state"], "WAITING")
+        self.assertEqual(self.wait_review(tid)["state"], "DONE")
+        self.assertEqual(self.accept(tid)["saved"]["state"], "SAVED")
+        self.assertEqual(self.git_out("show", "HEAD:app.py"), "print('later')\n")
+        with self.assertRaisesRegex(ValueError, "already accepted"):
+            team.retry(self.store, self.sup, self.svc, tid)
+
+    def test_fix_rounds_save_the_first_rounds_files_too(self):
+        first = self.reviewed()
+        fix = self.reviewed("fixed.txt")
+        rec = team.get(self.store, fix)
+        rec["parent"] = first
+        team._put(self.store, fix, rec)
+        files, _ = team._chain_files(self.store, self.sup, fix)
+        self.assertEqual(files, ["app.py", "fixed.txt", "new [1].txt"])
+
+    def test_a_file_in_a_folder_is_saved(self):
+        (self.root / "src").mkdir()
+        self.accept(self.reviewed(os.path.join("src", "a.txt")))  # Windows records this with a backslash
+        self.assertIn("src/a.txt", self.git_out("ls-files"))
+
+    def test_deleted_file_is_saved_as_deleted_and_hooks_do_not_run(self):
+        hook = self.root / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        tid = self.reviewed()
+        (self.root / "app.py").unlink()
+        rec = team.get(self.store, tid)
+        rec["reviewed"]["files"] = team._fingerprints(str(self.root), ["app.py"])
+        team._put(self.store, tid, rec)
+        self.accept(tid)
+        self.assertEqual(self.git_out("ls-files"), "")
+
+    def test_git_runs_no_program_from_the_project_and_sees_no_keys(self):
+        ran = self.tmp / "ran.txt"
+        program = self.tmp / "program.sh"
+        program.write_text(f'#!/bin/sh\nenv >> "{ran.as_posix()}"\ncat "$@"\n', encoding="utf-8")
+        program.chmod(0o755)
+        run = f'sh "{program.as_posix()}"'
+        self.git_out("config", "core.fsmonitor", program.as_posix())
+        self.git_out("config", "diff.x.textconv", run)
+        (self.root / ".git" / "info" / "attributes").write_text("* filter=x diff=x\n", encoding="utf-8")
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "made-up"}):
+            tid = self.reviewed()
+            self.assertIn("print('v2')", team._change_text(str(self.root), None)[1])
+            self.git_out("config", "filter.x.clean", run)
+            changed = {"modified": ["app.py"]}
+            self.assertIn("print('v2')", team._change_text(str(self.root), changed)[1])
+            with self.assertRaisesRegex(ValueError, "filter.x.clean"):
+                self.accept(tid)
+            self.assertFalse(ran.exists())
+            self.assertIsNone(team.get(self.store, tid).get("accepted_at"))
+            self.git_out("config", "--unset", "filter.x.clean")
+            self.assertEqual(self.accept(tid)["saved"]["state"], "SAVED")
+            self.assertFalse(ran.exists())
+            # The owner's personal filter still works, without the keys.
+            personal = self.tmp / "personal.cfg"
+            personal.write_text(f'[filter "x"]\n\tclean = sh \\"{program.as_posix()}\\"\n', encoding="utf-8")
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(personal)}):
+                self.assertEqual(self.accept(self.reviewed("second.txt"))["saved"]["state"], "SAVED")
+        self.assertNotIn("made-up", ran.read_text(encoding="utf-8"))
+
+    def test_a_program_that_is_set_for_the_accepted_branch_only_does_not_run(self):
+        ran, extra = self.tmp / "ran.txt", self.tmp / "extra.cfg"
+        extra.write_text(f'[filter "x"]\n\tclean = "echo ran >> \\"{ran.as_posix()}\\"; cat"\n', encoding="utf-8")
+        (self.root / ".git" / "info" / "attributes").write_text("* filter=x\n", encoding="utf-8")
+        self.git_out("config", f"includeIf.onbranch:{team.SAVE_BRANCH}.path", extra.as_posix())
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                if detached:
+                    self.git_out("switch", "-q", "--detach")
+                before = self.git_out("rev-parse", "--symbolic-full-name", "HEAD"), self.git_out("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, "filter.x.clean"):
+                    self.accept(self.reviewed())
+                self.assertEqual((self.git_out("rev-parse", "--symbolic-full-name", "HEAD"), self.git_out("rev-parse", "HEAD")), before)
+                self.assertFalse(ran.exists())
+        self.git_out("config", "--unset", f"includeIf.onbranch:{team.SAVE_BRANCH}.path")
+        self.assertEqual(self.accept(self.reviewed())["saved"]["state"], "SAVED")
+        self.git_out("config", "hook.x.command", "echo")  # newer versions of git take hooks from the config too
+        with self.assertRaisesRegex(ValueError, "hook.x.command"):
+            self.accept(self.reviewed("second.txt"))
+
+    @unittest.skipIf(os.name == "nt", "making links on Windows needs a special permission")
+    def test_a_link_to_a_folder_is_listed_and_saved(self):
+        for folder in ("one", "two"):
+            (self.root / folder).mkdir()
+            (self.root / folder / "a.txt").write_text(folder, encoding="utf-8")
+        (self.root / "moved").symlink_to("one")
+        (self.root / "gone").symlink_to("one")
+        self.git_out("add", "-A")
+        self.git_out("commit", "-qm", "links")
+        before, _ = tasks.snapshot(str(self.root))
+        self.assertNotIn(os.path.join("moved", "a.txt"), before)
+        (self.root / "moved").unlink()
+        (self.root / "moved").symlink_to("two")
+        (self.root / "gone").unlink()
+        (self.root / "new").symlink_to("two")
+        after, _ = tasks.snapshot(str(self.root))
+        changed = tasks.diff_snapshots(before, after)
+        self.assertEqual(changed, {"added": ["new"], "removed": ["gone"], "modified": ["moved"]})
+        files = ["gone", "moved", "new"]
+        rec = {"reviewed": {"files": team._fingerprints(str(self.root), files), "complete": True}}
+        self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "links", "provider": "x"})["state"], "SAVED")
+        self.assertEqual(self.git_out("status", "--porcelain").strip(), "")
+        self.assertEqual(self.git_out("show", "HEAD:moved").strip(), "two")
+
+    def test_folder_without_git_records_the_yes_only(self):
+        shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+        rec = self.accept(self.reviewed())
+        self.assertEqual(rec["saved"]["state"], "NOT_GIT")
+        self.assertTrue(rec["accepted_at"])
+
+
+# Each subclass above would otherwise repeat every test it inherits.
+for _name in [n for n in vars(TestTeam) if n.startswith("test_")]:
+    setattr(TestAcceptSavesWork, _name, None)

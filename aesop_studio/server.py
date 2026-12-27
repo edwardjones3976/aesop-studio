@@ -853,7 +853,7 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", r"/api/tasks/(\w+)/accept")
     def task_accept(self, sess, tid):
         self._task(tid)
-        self.json(team.accept(self.app.store, tid))
+        self.json(team.accept(self.app.store, self.app.sup, self.app.svc, tid))
 
     def _task(self, tid):
         t = self.app.sup.get(tid)
