@@ -151,7 +151,15 @@ class Handler(BaseHTTPRequestHandler):
             self.app.store.close_thread()
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), redact(fmt % args).split("?")[0]))
+        self._log("%s %s\n" % (time.strftime("%H:%M:%S"), redact(fmt % args).split("?")[0]))
+
+    @staticmethod
+    def _log(text: str) -> None:
+        """The log file is on the data disk. If that is full, the page must still get its answer."""
+        try:
+            sys.stderr.write(text)
+        except (OSError, ValueError):
+            pass
 
     # ---------- plumbing ----------
     def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
@@ -230,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
         except ConnectionError:
             raise  # the browser went away: nobody is left to answer
         except Exception as e:  # noqa: BLE001 - recorded in the server log, and the page is told
-            sys.stderr.write(redact(traceback.format_exc()))
+            self._log(redact(traceback.format_exc()))
             self.close_connection = True  # an unread body must not be parsed as the next request
             if self._replied:
                 return

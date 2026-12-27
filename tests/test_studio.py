@@ -369,6 +369,10 @@ class TestHttp(unittest.TestCase):
             self.assertIn(words, json.loads(data)["error"])
             self.assertIn("Traceback", log.getvalue())
             self.assertNotIn(secret, log.getvalue() + data.decode())
+        full = mock.Mock(write=mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left on device")))
+        with mock.patch.object(self.srv.app.svc, "projects", side_effect=OSError(errno.ENOSPC, "full")), \
+                contextlib.redirect_stderr(full):  # the log is on the same full disk
+            self.assertEqual(self.req("GET", "/api/projects", headers=h)[0], 507)
         self.assertEqual(self.req("GET", "/api/projects", headers=h)[0], 200)
 
     def test_ac08_listener_loopback_only(self):
