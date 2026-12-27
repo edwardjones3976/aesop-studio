@@ -283,10 +283,17 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
     project = svc.project(build["project_id"])
     lines = [f"- [{i['severity']}] {i['file']}{':' + str(i['line']) if i.get('line') else ''}: {i['problem']}"
              + (f" Fix: {i['fix']}" if i.get("fix") else "") for i in issues]
-    prompt = (f"Follow-up to your earlier task in this project:\n{build['prompt'][:3000]}\n\n"
-              f"A reviewer ({providers.display_name(rec['reviewer'])}) checked your change and the owner asks you to fix "
+    opening = "Follow-up to your earlier task in this project:\n"
+    points = (f"\n\nA reviewer ({providers.display_name(rec['reviewer'])}) checked your change and the owner asks you to fix "
               "these points:\n" + "\n".join(lines) + (f"\n\nOwner note: {note.strip()[:2000]}" if note.strip() else "")
               + "\n\nFix only these points; keep everything else as it is. Summarize what you changed.")
+    room = 3000
+    if build["provider"] == "local-brain":  # it takes short tasks only: the points stay whole, the earlier task gives way
+        from .local_builder import MAX_TASK
+        room = min(room, MAX_TASK - len(opening) - len(points))
+        if room < min(200, len(build["prompt"])):
+            raise ValueError("these points are too long for Local Brain in one go; pick fewer, or shorten your note")
+    prompt = opening + build["prompt"][:room] + points
     tid = sup.create(project, build["provider"], prompt, mode="agent", timeout=900)
     nxt = plan(store, tid, rec["reviewer"], rec.get("round", 1) + 1, parent=build_tid)
     if sup.get(tid)["state"] not in TERMINAL:

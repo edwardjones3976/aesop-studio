@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -148,6 +149,72 @@ class Builder(unittest.TestCase):
         self.refuses("length limit", block("src/score.ts", good), block("src/score.ts", good), finish="length")
         self.refuses("already read that way", block("src/score.ts", "export const LIMIT = 7;"))
 
+    def runs(self, name):
+        done = subprocess.run([sys.executable, "-I", str(self.root / name)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr + (self.root / name).read_text())
+        return done.stdout.strip()
+
+    def test_new_helpers_are_defined_before_the_code_that_runs_them(self):
+        main = "def main():\n    print(1)\n"
+        change = "def main():\n    print(helper())\n\n\ndef helper():\n    return 2"
+        for start in ('if __name__ == "__main__":\n    main()\n', "main()\n", 'print("", end="")\nif __name__ == "__main__":\n    main()\n'):
+            with self.subTest(start=start):
+                (self.root / "m.py").write_text(f"import os\n\n\n{main}\n\n{start}")
+                local_builder.build(Engine(["m.py"], block("m.py", change)), self.root, "use a helper")
+                self.assertEqual(self.runs("m.py"), "2")
+                self.assertIn(f"def helper():\n    return 2\n\n\n{start}", (self.root / "m.py").read_text())
+        old = "import functools\n\n\n# The size.\nSIZE = 1\n\n\n@functools.total_ordering\nclass Box:\n    size = 1\n\n    def __lt__(self, o):\n        return False\n\n\nprint(SIZE, Box.size)\n"
+        for change, out in (("SIZE = double(1)\n\n\ndef double(n):\n    return n * 2", "2 1"),
+                            ("class Box:\n    size = double(1)\n\n    def __lt__(self, o):\n        return False\n\n\ndef double(n):\n    return n * 2", "1 2")):
+            with self.subTest(change=change):
+                (self.root / "m.py").write_text(old)
+                local_builder.build(Engine(["m.py"], block("m.py", change)), self.root, "double it")
+                self.assertEqual(self.runs("m.py"), out)
+                text = (self.root / "m.py").read_text()
+                self.assertIn("# The size.\nSIZE", text)
+                self.assertIn("@functools.total_ordering\nclass Box", text)
+        (self.root / "only.py").write_text('import os\n\nif __name__ == "__main__":\n    print(3)\n')
+        local_builder.build(Engine(["only.py"], block("only.py", "def extra():\n    return 1")), self.root, "add extra")
+        self.assertEqual((self.root / "only.py").read_text(),
+                         'import os\n\n\ndef extra():\n    return 1\n\n\nif __name__ == "__main__":\n    print(3)\n')
+
+    def test_keys_in_files_never_reach_the_model_and_stay_in_the_file(self):
+        key, other = "sk-" + "a1b2c3d4" * 3, "ghp_" + "Z9y8X7w6" * 3
+        text = f'def connect():\n    token = "{key}"\n    return token\n\n\ndef size():\n    return 1\n'
+        (self.root / "config.py").write_text(text)
+        (self.root / "other.py").write_text(f'KEY = "{other}"\n')
+        engine = Engine(["config.py", "other.py"], block("config.py", 'def connect():\n    token = "[REDACTED-1]"\n    return token + "!"'))
+        local_builder.build(engine, self.root, "add a mark")
+        for asked in engine.asked:
+            self.assertNotIn(key, asked)
+            self.assertNotIn(other, asked)
+        self.assertIn('token = "[REDACTED-1]"', engine.asked[1])
+        self.assertEqual((self.root / "config.py").read_text(), text.replace("return token\n", 'return token + "!"\n'))
+        # a mark may not carry one file's key into another, and an unknown one is not written
+        for mark in ("[REDACTED-2]", "[REDACTED-9]"):
+            bad = block("config.py", f'def size():\n    return "{mark}"')
+            self.refuses("does not stand for anything in that file", bad, bad, picked=("config.py", "other.py"))
+
+    def test_every_place_is_checked_before_the_first_write(self):
+        good = block("src/score.ts", "export const LIMIT = 9;")
+        for why, bad in (("because src/types.ts is a file", good + block("src/types.ts/new.ts", "export const a = 1;")),
+                         ("because src/a.ts is a file", good + block("src/a.ts", "export const a = 1;") + block("src/a.ts/b.ts", "export const a = 1;"))):
+            with self.subTest(why=why):
+                self.refuses(why, bad, bad)
+
+    def test_a_failed_write_puts_everything_back(self):
+        before, real = self.state(), Path.write_bytes
+
+        def full(path, data):
+            if path.name == "last.ts":
+                real(path, data[:3])
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+        with mock.patch.object(Path, "write_bytes", full), self.assertRaisesRegex(ValueError, "so nothing was changed"):
+            local_builder.write(self.root, {"src/score.ts": "changed\n", "new/deep/a.ts": "a\n", "new/last.ts": "long text\n"})
+        self.assertEqual(self.state(), before)
+        self.assertFalse((self.root / "new").exists())
+
     def test_a_second_try_is_told_what_was_wrong(self):
         engine = Engine(["src/score.ts"], "Done!", block("src/score.ts", "export const LIMIT = 9;"))
         local_builder.build(engine, self.root, "limit 9")
@@ -163,6 +230,36 @@ class Builder(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
         (self.root / ".gitignore").write_text("notes.md\n")
         self.assertEqual(local_builder.project_files(self.root), ["src/score.ts", "src/types.ts"])
+        (self.root / ".gitignore").write_text("generated/\n")
+        bad = block("src/score.ts", "export const LIMIT = 9;") + block("generated/new.ts", "export const a = 1;")
+        self.refuses("generated/new.ts is ignored by this project's git", bad, bad)
+        local_builder.build(Engine(["src/score.ts"], block("made/new.ts", "export const a = 1;")), self.root, "add a file")
+        self.assertTrue((self.root / "made" / "new.ts").exists())
+
+
+class FixRounds(unittest.TestCase):
+    def test_a_follow_up_fits_what_local_brain_takes(self):
+        issue = {"file": "a.py", "line": 1, "severity": "high", "problem": "p" * 240, "fix": "f" * 240}
+        build = {"id": "task_b", "project_id": "p", "provider": "local-brain", "prompt": "t" * 2970}
+        sup = mock.Mock(**{"get.return_value": {**build, "state": "COMPLETED"}, "create.return_value": "task_n"})
+        for issues, note, provider, fits in ((3, "", "local-brain", True), (20, "", "local-brain", False), (20, "n" * 2000, "codex", True)):
+            with self.subTest(issues=issues, provider=provider):
+                sup.create.reset_mock()
+                sup.get.return_value["provider"] = provider
+                rec = {"state": "DONE", "reviewer": "claude", "issues": [issue] * issues}
+                with mock.patch.object(team, "get", return_value=rec), mock.patch.object(team, "_put"), mock.patch.object(team, "plan"):
+                    if not fits:
+                        with self.assertRaisesRegex(ValueError, "pick fewer"):
+                            team.send_fixes(None, sup, mock.Mock(), "task_b", None, note)
+                        sup.create.assert_not_called()
+                        continue
+                    team.send_fixes(None, sup, mock.Mock(), "task_b", None, note)
+                prompt = sup.create.call_args[0][2]
+                self.assertEqual(prompt.count("p" * 240), issues)
+                if provider == "local-brain":
+                    self.assertLessEqual(len(prompt), local_builder.MAX_TASK)
+                else:
+                    self.assertIn("t" * 2970, prompt)
 
 
 class BuildInStudio(unittest.TestCase):
