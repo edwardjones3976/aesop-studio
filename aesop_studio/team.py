@@ -358,7 +358,14 @@ def _own_programs(root: str) -> list[str]:
     settings (such as Git LFS) are not in the project folder and stay in use."""
     items = _git_ok(root, "config", "--show-scope", "--list", "-z").split("\0")
     keys = [item.split("\n", 1)[0] for scope, item in zip(items[::2], items[1::2]) if scope in ("local", "worktree")]
-    return sorted({k for k in keys if re.fullmatch(r"(filter|lfs\.extension)\..*\.(clean|smudge|process)", k, re.S)})
+    return sorted({k for k in keys if re.fullmatch(r"(filter|lfs\.extension)\..*\.(clean|smudge|process)|hook\..*\.command", k, re.S)})
+
+
+def _refuse_programs(root: str) -> None:
+    programs = _own_programs(root)
+    if programs:
+        raise ValueError(f"this project's .git/config makes git run a program ({redact(programs[0])[:80]}); if you did "
+                         "not set that up, remove it. Otherwise commit the change yourself")
 
 
 def _git_ok(root: str, *args: str, stdin: str | None = None) -> str:
@@ -403,10 +410,7 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     if not top or top.returncode != 0 or not top.stdout.strip() \
             or Path(top.stdout.strip()).resolve() != Path(root).resolve():
         return {"state": "NOT_GIT", "note": "this folder has no git history of its own, so only your yes was recorded"}
-    programs = _own_programs(root)
-    if programs:
-        raise ValueError(f"this project's .git/config makes git run a program ({redact(programs[0])[:80]}); if you did "
-                         "not set that up, remove it. Otherwise commit the change yourself")
+    _refuse_programs(root)
     reviewed = rec.get("reviewed")
     if not reviewed:
         raise ValueError("this review is from before Accept could save work; press Review again first")
@@ -433,7 +437,14 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     files = [f for f in files if f in dirty]
     if not files:
         return {"state": "NOTHING", "note": "these files are already saved in the project's git history"}
+    branch = _git(root, "symbolic-ref", "-q", "HEAD").stdout.strip()
+    commit = _git_ok(root, "rev-parse", "HEAD").strip()
     _use_save_branch(root)
+    try:
+        _refuse_programs(root)  # again: git settings can be made to apply on one branch only
+    except ValueError:  # go back without a command that reads the files, because that would run the program
+        _git_ok(root, *(("symbolic-ref", "HEAD", branch) if branch else ("update-ref", "--no-deref", "HEAD", commit)))
+        raise
     names = "\0".join(files)
     _git_ok(root, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=names)
     title = " ".join(redact(build["prompt"]).split())[:60]

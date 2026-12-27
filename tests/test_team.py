@@ -353,6 +353,26 @@ class TestAcceptSavesWork(TestTeam):
                 self.assertEqual(self.accept(self.reviewed("second.txt"))["saved"]["state"], "SAVED")
         self.assertNotIn("made-up", ran.read_text(encoding="utf-8"))
 
+    def test_a_program_that_is_set_for_the_accepted_branch_only_does_not_run(self):
+        ran, extra = self.tmp / "ran.txt", self.tmp / "extra.cfg"
+        extra.write_text(f'[filter "x"]\n\tclean = "echo ran >> \\"{ran.as_posix()}\\"; cat"\n', encoding="utf-8")
+        (self.root / ".git" / "info" / "attributes").write_text("* filter=x\n", encoding="utf-8")
+        self.git_out("config", f"includeIf.onbranch:{team.SAVE_BRANCH}.path", extra.as_posix())
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                if detached:
+                    self.git_out("switch", "-q", "--detach")
+                before = self.git_out("rev-parse", "--symbolic-full-name", "HEAD"), self.git_out("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, "filter.x.clean"):
+                    self.accept(self.reviewed())
+                self.assertEqual((self.git_out("rev-parse", "--symbolic-full-name", "HEAD"), self.git_out("rev-parse", "HEAD")), before)
+                self.assertFalse(ran.exists())
+        self.git_out("config", "--unset", f"includeIf.onbranch:{team.SAVE_BRANCH}.path")
+        self.assertEqual(self.accept(self.reviewed())["saved"]["state"], "SAVED")
+        self.git_out("config", "hook.x.command", "echo")  # newer versions of git take hooks from the config too
+        with self.assertRaisesRegex(ValueError, "hook.x.command"):
+            self.accept(self.reviewed("second.txt"))
+
     def test_folder_without_git_records_the_yes_only(self):
         shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
         rec = self.accept(self.reviewed())
