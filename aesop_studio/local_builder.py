@@ -52,6 +52,7 @@ SHORTENED = re.compile(r"^\s*(?://|#|/\*|\{/\*|<!--)\s*(?:\.\.\.|…).*$|^\s*(?:
 START = re.compile(
     r"(?:export\s+|default\s+|declare\s+|async\s+|abstract\s+)*(?:function\*?|const|let|var|class|interface|enum|type|def)\s+(\w+)"
     r"|(\w+)\s*(?::[^=\n]+)?=(?![=>])")
+NOT_CODE = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`", re.S)  # outside Python
 MARK = re.compile(r"\[REDACTED-\d+\]")
 FUNCTION = re.compile(r"(?:export\s+|default\s+|async\s+)*(?:def|function)\b")  # its body does not run when the file loads
 IMPORT = re.compile(r"import\b|from\s+\S+\s+import\b")
@@ -121,10 +122,13 @@ def reveal(code: str, hidden: dict[str, str], old: str, name: str) -> str:
 def rank(root: Path, names: list[str], task: str) -> list[str]:
     """The files most likely to matter: those the task names, then those that hold its less common words."""
     words = {w.lower() for w in re.findall(r"[A-Za-z_]\w{3,}", task)}
-    texts = {n: (read(root, n) or "").lower() for n in names}
-    spread = {w: sum(w in t for t in texts.values()) for w in words}
+    holds = {}  # only the words found are kept: the texts of a large project would not fit in memory
+    for n in names:
+        text = (read(root, n) or "").lower()
+        holds[n] = {w for w in words if w in text}
+    spread = {w: sum(w in found for found in holds.values()) for w in words}
     def points(name: str) -> float:
-        found = sum(1 / spread[w] for w in words if spread[w] and w in texts[name])
+        found = sum(1 / spread[w] for w in holds[name])
         return found + sum(1 for w in words if w in name.lower()) + 100 * (name.lower() in task.lower())
     return sorted(names, key=lambda n: (-points(n), n))[:MAX_LISTED]
 
@@ -133,16 +137,17 @@ def pieces(text: str, python: bool) -> list[tuple[str, str]]:
     """The text cut at its top-level definitions, as (name, code) in order; "" names what stands between them.
     Joined together again they are exactly the text."""
     lines, cut, held = text.splitlines(keepends=True), [], []
-    name, quoted = "", False  # quoted: inside a text that spans lines, where nothing starts
+    name, quoted, decorated = "", False, False  # quoted: inside a text that spans lines, where nothing starts
     for line in lines:
         marks = line.count('"""') + line.count("'''") if python else len(re.findall(r"(?<!\\)`", line))
         m = None if quoted else START.match(line)
         ends = not quoted and bool(line.strip()) and not line[0].isspace() and not re.match(r"[)\]}]|(?:extends|implements)\b", line)
-        if ends:
-            if m or name:
+        if ends and not (decorated and re.match(r"@|#|//", line)):
+            if (m and not decorated) or name or line[0] == "@":
                 cut.append((name, "".join(held)))
                 held = []
             name = (m[1] or m[2]) if m else ""
+            decorated = line[0] == "@"  # what follows belongs to the same definition
         held.append(line)
         quoted ^= marks % 2 == 1
     cut.append((name, "".join(held)))
@@ -165,8 +170,7 @@ def bindings(code: str, python: bool) -> set[str]:
                     found |= {n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
         return found
     # Strings and comments go first, so that nothing inside them looks like code.
-    code = re.sub(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`",
-                  lambda m: " " if m[0][0] == "/" else "0", code, flags=re.S)
+    code = NOT_CODE.sub(lambda m: " " if m[0][0] == "/" else "0", code)
     depth, start, several = 0, True, False  # several: in a const, let or var, where a comma starts the next name
     for i, c in enumerate(code):
         if start and not c.isspace():
@@ -213,6 +217,7 @@ def merge(old: str, new: str, name: str) -> str:
     parts, added, imports = pieces(old, python), [], []
     names = [n for n, _ in parts]
     given = pieces(new.rstrip("\n") + "\n", python)
+    answered = {n for n, _ in given if n}
     present = set().union(*(bindings(code, python) for _, code in given), (n for n, _ in given))
     for piece, code in given:
         if not piece:
@@ -227,8 +232,13 @@ def merge(old: str, new: str, name: str) -> str:
             if lost := sorted(bindings(parts[at][1], python) - present):
                 raise ValueError(f"{name} defines {', '.join(lost)} in the same place as {piece}; the answer must keep them too")
             tail = re.search(r"\n*\Z", parts[at][1])[0] or "\n"  # the blank lines that stood after it stay
+            if parts[at][1][0] == "@" and code[0] != "@":  # decorators that the answer leaves out stay too
+                was = parts[at][1].splitlines(keepends=True)
+                code = "".join(was[:next(i for i, x in enumerate(was) if START.match(x))]) + code
             parts[at] = (piece, code.rstrip("\n") + tail)
         else:
+            if held := next((n or "other code" for n, c in parts if n not in answered and piece in bindings(c, python)), None):
+                raise ValueError(f"{name} defines {piece} in the same place as {held}; the answer must give all of it")
             added.append(code.strip("\n") + "\n")
     if added:
         add(parts, added, python)
@@ -253,17 +263,23 @@ def merge(old: str, new: str, name: str) -> str:
 
 
 def on_load(code: str, python: bool, later: bool) -> str:
-    """The part of a function that runs as the file loads. In Python that is its default values, and its annotations
-    unless the file puts those off until later; the rest runs when the function is called."""
+    """The part of a piece that runs as the file loads, without its comments. Of a function in Python that is its
+    decorators, its default values, and its annotations unless the file puts those off until later."""
     if not python:
-        return ""
+        return "" if FUNCTION.match(code) else NOT_CODE.sub(lambda m: " " if m[0][0] == "/" else m[0], code)
     try:
-        args, returns = next((n.args, n.returns) for n in ast.parse(code).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
-    except (SyntaxError, ValueError, StopIteration):
+        body = ast.parse(code).body
+    except (SyntaxError, ValueError):
         return code
-    every = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
-    notes = [] if later else [a.annotation for a in every if a] + [returns]
-    return "\n".join(ast.unparse(n) for n in (*args.defaults, *args.kw_defaults, *notes) if n)
+    runs: list[ast.AST | None] = []
+    for n in body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            every = [*n.args.posonlyargs, *n.args.args, n.args.vararg, *n.args.kwonlyargs, n.args.kwarg]
+            runs += [*n.decorator_list, *n.args.defaults, *n.args.kw_defaults]
+            runs += [] if later else [a.annotation for a in every if a] + [n.returns]
+        elif not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)):  # a text on its own only explains
+            runs.append(n)
+    return "\n".join(ast.unparse(n) for n in runs if n)
 
 
 def add(parts: list[tuple[str, str]], added: list[str], python: bool) -> None:
@@ -273,17 +289,25 @@ def add(parts: list[tuple[str, str]], added: list[str], python: bool) -> None:
     if not parts:
         parts[:] = [("", gap.join(added))]
         return
+    if not parts[0][0]:  # what has to stay at the top of the file is a piece of its own, with nothing to run
+        lines = parts[0][1].splitlines(keepends=True)
+        try:
+            top = import_line([x.rstrip("\n") for x in lines], python)
+        except ValueError:
+            top = 0
+        if 0 < top < len(lines):
+            parts[:1] = [("", "".join(lines[:top])), ("", "".join(lines[top:]))]
     if not parts[-1][0] and (guard := re.search(r"^if __name__\b", parts[-1][1], re.M)) and guard.start():
         loose = parts.pop()[1]
         parts += [("", loose[:guard.start()]), ("", loose[guard.start():])]
     at = len(parts)
     while at > 1 and not parts[at - 1][0]:
         at -= 1
-    names = [m[1] or m[2] for m in map(START.match, added) if m]
+    names = [n for code in added for n, _ in pieces(code, python) if n]
     uses = re.compile(r"\b(?:" + "|".join(names) + r")\b")
     later = any("annotations" in x and x.startswith("from __future__") for _, code in parts for x in code.splitlines())
-    at = next((i for i, (name, code) in enumerate(parts[:at])
-               if uses.search(on_load(code, python, later) if name and FUNCTION.match(code) else code)), at)
+    at = next((i for i, (_, code) in enumerate(parts[:at])
+               if uses.search(on_load(code, python, later))), at)
     before, after = ("".join(code for _, code in some) for some in (parts[:at], parts[at:]))
     if at < len(parts) and parts[at][0]:  # its decorators and comments stand right above it, and stay there
         while before and not before.endswith("\n\n"):

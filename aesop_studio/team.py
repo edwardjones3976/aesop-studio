@@ -337,7 +337,9 @@ def _fingerprints(root: str, files: list[str]) -> dict:
     for f in files:
         p = Path(root) / f
         try:
-            if p.is_symlink():
+            if any(up.is_symlink() for up in list(p.parents)[:len(PurePosixPath(f).parents) - 1]):
+                out[f] = "missing"  # a link took the place of its folder, and git doesn't look behind links
+            elif p.is_symlink():
                 out[f] = "link:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()
             elif p.is_dir() and not _is_link(str(p)) and any(x.startswith(f + "/") for x in files):
                 out[f] = "folder"

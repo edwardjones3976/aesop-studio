@@ -419,6 +419,20 @@ class TestAcceptSavesWork(TestTeam):
         self.assertEqual(self.git_out("status", "--porcelain").split(), ["??", "plain/late.txt"])
         self.assertEqual(self.git_out("show", "HEAD:pkg").strip(), "now a file")
 
+    @unittest.skipIf(os.name == "nt", "making links on Windows needs a special permission")
+    def test_a_folder_that_became_a_link_is_saved(self):
+        for folder in ("folder", "other"):
+            (self.root / folder).mkdir()
+            (self.root / folder / "a.txt").write_text(folder, encoding="utf-8")
+        self.git_out("add", "-A")
+        self.git_out("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "folders")
+        shutil.rmtree(self.root / "folder")
+        (self.root / "folder").symlink_to("other")
+        rec = {"reviewed": {"files": team._fingerprints(str(self.root), ["folder", "folder/a.txt"]), "complete": True}}
+        self.assertEqual(rec["reviewed"]["files"]["folder/a.txt"], "missing")
+        self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "link", "provider": "x"})["state"], "SAVED")
+        self.assertEqual(self.git_out("status", "--porcelain").strip(), "")
+
     def test_folder_without_git_records_the_yes_only(self):
         shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
         rec = self.accept(self.reviewed())
