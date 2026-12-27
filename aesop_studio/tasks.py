@@ -212,7 +212,7 @@ def _is_link(path: str) -> bool:
 
 
 def snapshot(root: str) -> tuple[dict[str, str], bool]:
-    """Bounded, deterministic mtime+size fingerprint of a project root. Returns (entries, truncated)."""
+    """Bounded, deterministic mtime+size+executable fingerprint of a project root. Returns (entries, truncated)."""
     out: dict[str, str] = {}
     deadline = time.monotonic() + SNAPSHOT_SECONDS
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -223,7 +223,9 @@ def snapshot(root: str) -> tuple[dict[str, str], bool]:
                 st = os.stat(p, follow_symlinks=False)
             except OSError:
                 continue
-            out[os.path.relpath(p, root)] = f"{st.st_mtime_ns}:{st.st_size}"
+            # git records the executable permission, and changing it leaves time and size alone; Windows has none
+            program = ":program" if os.name != "nt" and st.st_mode & 0o100 else ""
+            out[os.path.relpath(p, root)] = f"{st.st_mtime_ns}:{st.st_size}{program}"
             if len(out) >= SNAPSHOT_LIMIT:
                 return out, True
         if time.monotonic() > deadline:

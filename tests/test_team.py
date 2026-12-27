@@ -15,7 +15,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import providers, team  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, diff_snapshots, snapshot  # noqa: E402
 
 
 class TestTeam(unittest.TestCase):
@@ -230,7 +230,10 @@ class TestAcceptSavesWork(TestTeam):
     @unittest.skipIf(os.name == "nt", "Windows has no executable permission")
     def test_refuses_a_permission_or_link_changed_after_the_review(self):
         app = self.root / "app.py"
+        before, _ = snapshot(str(self.root))
         app.chmod(0o755)
+        after, _ = snapshot(str(self.root))
+        self.assertEqual(diff_snapshots(before, after)["modified"], ["app.py"])  # so a build's chmod is listed, and saved
         tid = self.reviewed()
         app.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "changed since the review: app.py"):
