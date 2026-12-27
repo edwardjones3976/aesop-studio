@@ -397,6 +397,28 @@ class TestAcceptSavesWork(TestTeam):
         self.assertEqual(self.git_out("status", "--porcelain").strip(), "")
         self.assertEqual(self.git_out("show", "HEAD:moved").strip(), "two")
 
+    def test_staged_deletions_and_files_that_trade_places_with_folders_are_saved(self):
+        for name in ("obsolete.py", "pkg/__init__.py", "plain"):
+            (self.root / name).parent.mkdir(exist_ok=True)
+            (self.root / name).write_text("1\n", encoding="utf-8")
+        self.git_out("add", "-A")
+        self.git_out("commit", "-qm", "files")
+        before, _ = snapshot(str(self.root))
+        self.git_out("rm", "-q", "obsolete.py")
+        shutil.rmtree(self.root / "pkg")
+        (self.root / "pkg").write_text("now a file\n", encoding="utf-8")
+        (self.root / "plain").unlink()
+        (self.root / "plain").mkdir()
+        (self.root / "plain" / "a.txt").write_text("now a folder\n", encoding="utf-8")
+        changed = diff_snapshots(before, snapshot(str(self.root))[0])
+        files = sorted(f.replace(os.sep, "/") for key in changed for f in changed[key])
+        self.assertEqual(files, ["obsolete.py", "pkg", "pkg/__init__.py", "plain", "plain/a.txt"])
+        rec = {"reviewed": {"files": team._fingerprints(str(self.root), files), "complete": True}}
+        (self.root / "plain" / "late.txt").write_text("not reviewed\n", encoding="utf-8")
+        self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "move", "provider": "x"})["state"], "SAVED")
+        self.assertEqual(self.git_out("status", "--porcelain").split(), ["??", "plain/late.txt"])
+        self.assertEqual(self.git_out("show", "HEAD:pkg").strip(), "now a file")
+
     def test_folder_without_git_records_the_yes_only(self):
         shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
         rec = self.accept(self.reviewed())
