@@ -20,7 +20,9 @@ class Box extends El {
   focus() {}
 }
 const h = (tag, attrs) => { const e = new El(); for (const [k, v] of Object.entries(attrs || {})) k === "onclick" ? (e.click = v) : e.setAttribute(k, v); return e; };
-const icon = () => null;
+const icon = () => null, $ = (id) => id;
+const watching = new Set();
+class MutationObserver { constructor(f) { this.f = f; } observe(el) { assert.equal(el, "view"); watching.add(this); } disconnect() { watching.delete(this); } }
 let said = null; const banner = (msg) => { said = msg; };
 let navLang = "en-US"; Object.defineProperty(globalThis, "navigator", { value: { get language() { return navLang; } }, configurable: true });
 let local = "available", installs = 0, recs = [];
@@ -64,6 +66,10 @@ const on = async (v) => { const ta = new Box(v), d = dictation(ta); d.button.cli
   assert.ok(rec.calls.includes("abort")); rec.hear(["late", true]); assert.equal(ta.value, "");
   other.ta.isConnected = false; other.rec.hear(["gone", false]); endDictation();
   assert.ok(other.rec.calls.includes("abort")); assert.equal(other.ta.value, "");
+
+  // The box can also be removed without leaving the page, as when its conversation is deleted.
+  ({ ta, d, rec } = await on("")); ta.isConnected = false; [...watching].forEach((w) => w.f());
+  assert.ok(rec.calls.includes("abort")); assert.equal(watching.size, 0);
 
   // Errors and pauses release the button, and a blocked microphone is explained.
   ({ ta, d, rec } = await on("")); rec.onerror({ error: "not-allowed" });

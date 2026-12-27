@@ -2223,7 +2223,7 @@ function insertSpoken(ta, words) {
   ta.dispatchEvent(new Event("input", { bubbles: true })); // saves the draft and grows the box, as typing does
 }
 function dictation(ta) {
-  let run = null; // { state: "preparing" | "listening" | "stopping", rec, interim, done, waiters, timer }
+  let run = null; // { state: "preparing" | "listening" | "stopping", rec, interim, waiters, timer, watch }
   const says = h("span", { role: "status" }); const heard = h("span", { class: "dict-heard", "aria-hidden": "true" });
   const line = h("div", { class: "dict-line" }, says, heard);
   const button = h("button", { type: "button", class: "iconbtn dict", "aria-pressed": "false", onclick: () => toggle() }, icon("mic"));
@@ -2238,7 +2238,7 @@ function dictation(ta) {
   const end = (text = "") => {
     const r = run; if (!r) return;
     run = null; if (dictating === self) dictating = null;
-    clearTimeout(r.timer);
+    clearTimeout(r.timer); r.watch.disconnect();
     if (r.rec) { try { r.rec.abort(); } catch { /* already ended */ } }
     if (ta.isConnected) insertSpoken(ta, r.interim);
     paint(text);
@@ -2281,6 +2281,9 @@ function dictation(ta) {
     if (!R) { banner("This browser can't turn speech into text on this PC. Use an up-to-date Chrome on Windows, macOS or Linux.", "bad"); return; }
     endDictation();
     const r = run = { state: "preparing", rec: null, interim: "", waiters: [], timer: null }; dictating = self;
+    // Whatever removes the box (a deleted chat, an error view) also turns the microphone off.
+    r.watch = new MutationObserver(() => { if (run === r && !ta.isConnected) end(); });
+    r.watch.observe($("view"), { childList: true });
     paint("Getting ready…"); ta.focus();
     try {
       const own = navigator.language || "en-US";
