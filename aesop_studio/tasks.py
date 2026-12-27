@@ -216,7 +216,14 @@ def snapshot(root: str) -> tuple[dict[str, str], bool]:
     out: dict[str, str] = {}
     deadline = time.monotonic() + SNAPSHOT_SECONDS
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not _is_link(os.path.join(dirpath, d)))
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for d in [d for d in dirnames if _is_link(os.path.join(dirpath, d))]:  # listed itself, but never followed
+            dirnames.remove(d)
+            p = os.path.join(dirpath, d)
+            try:
+                out[os.path.relpath(p, root)] = "link:" + os.readlink(p)
+            except OSError:
+                out[os.path.relpath(p, root)] = "link:"
         for f in sorted(filenames):
             p = os.path.join(dirpath, f)
             try:

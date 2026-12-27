@@ -12,7 +12,7 @@ from unittest.mock import patch
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import providers, team  # noqa: E402
+from aesop_studio import providers, tasks, team  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import Supervisor, diff_snapshots, snapshot  # noqa: E402
@@ -372,6 +372,30 @@ class TestAcceptSavesWork(TestTeam):
         self.git_out("config", "hook.x.command", "echo")  # newer versions of git take hooks from the config too
         with self.assertRaisesRegex(ValueError, "hook.x.command"):
             self.accept(self.reviewed("second.txt"))
+
+    @unittest.skipIf(os.name == "nt", "making links on Windows needs a special permission")
+    def test_a_link_to_a_folder_is_listed_and_saved(self):
+        for folder in ("one", "two"):
+            (self.root / folder).mkdir()
+            (self.root / folder / "a.txt").write_text(folder, encoding="utf-8")
+        (self.root / "moved").symlink_to("one")
+        (self.root / "gone").symlink_to("one")
+        self.git_out("add", "-A")
+        self.git_out("commit", "-qm", "links")
+        before, _ = tasks.snapshot(str(self.root))
+        self.assertNotIn(os.path.join("moved", "a.txt"), before)
+        (self.root / "moved").unlink()
+        (self.root / "moved").symlink_to("two")
+        (self.root / "gone").unlink()
+        (self.root / "new").symlink_to("two")
+        after, _ = tasks.snapshot(str(self.root))
+        changed = tasks.diff_snapshots(before, after)
+        self.assertEqual(changed, {"added": ["new"], "removed": ["gone"], "modified": ["moved"]})
+        files = ["gone", "moved", "new"]
+        rec = {"reviewed": {"files": team._fingerprints(str(self.root), files), "complete": True}}
+        self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "links", "provider": "x"})["state"], "SAVED")
+        self.assertEqual(self.git_out("status", "--porcelain").strip(), "")
+        self.assertEqual(self.git_out("show", "HEAD:moved").strip(), "two")
 
     def test_folder_without_git_records_the_yes_only(self):
         shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
