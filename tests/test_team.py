@@ -525,6 +525,7 @@ class TestLongReviews(unittest.TestCase):
                 for p in sup.turns:
                     self.assertLessEqual(providers.prompt_size(rid, p), providers.prompt_limit(rid) or team.PROMPT_CHARS)
                 self.assertIn("tool.exe (not text)", sup.turns[0])
+                self.assertTrue(all("never report a guess about a file" in p for p in sup.turns))
                 self.assertIn("judge the change as a whole", sup.turns[-1])
                 self.assertIsNone(team._load_work(self.store, "b"))
 
