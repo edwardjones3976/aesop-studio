@@ -14,8 +14,8 @@ from aesop_studio.server import Handler
 from aesop_studio.store import Store
 
 
-ARGON = "gemini-4-argon-high"
-FLASH = "gemini-3.8-flash-low"
+ARGON = "gemini-4-argon-medium"
+FLASH = "gemini-3.8-flash-medium"
 QUOTA = "RESOURCE_EXHAUSTED 429 Individual quota reached. Resets in 81h"
 
 
@@ -99,10 +99,12 @@ class ProviderGreen(unittest.TestCase):
             self.assertEqual(self.attempts, [ARGON])  # a ready route gets no message
 
     def test_new_model_names_keep_the_plan_models_first(self):
-        listing = "claude-opus-5-5-low Claude\ngemini-4-neon-high Neon\ngemini-helium-low Helium\n"
+        listing = ("claude-opus-5-5-medium Claude\ngemini-pro-orchestrator Orchestrator\ngemini-4-neon-medium Neon\n"
+                   "gemini-helium-medium Helium\n")
         self.fake_routes().side_effect = lambda argv, timeout, **k: (0, listing)
         self.assertEqual(providers.model_catalog(self.store, "antigravity"),
-                         ["gemini-4-neon-high", "gemini-helium-low", "claude-opus-5-5-low"])
+                         ["gemini-4-neon-medium", "gemini-helium-medium", "claude-opus-5-5-medium",
+                          "gemini-pro-orchestrator"])
 
     def test_all_models_quota_are_recorded_before_unavailable(self):
         self.fake_routes()

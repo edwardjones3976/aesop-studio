@@ -21,8 +21,8 @@ from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
 
-ARGON = "gemini-4-argon-high"
-FLASH = "gemini-3.8-flash-low"
+ARGON = "gemini-4-argon-medium"
+FLASH = "gemini-3.8-flash-medium"
 QUOTA = "RESOURCE_EXHAUSTED 429 Individual quota reached. Resets in 81h"
 
 

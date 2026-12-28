@@ -726,6 +726,8 @@ class Supervisor:
             # Last attempt's stdout slice (shared log stays append-only for poll offsets).
             attempt_out = ""
             env = {k: v for k, v in os.environ.items() if k.upper() not in providers.BILLING_ENV}
+            if route_id == "claude":  # Claude Code puts this above --effort, saved settings, skills and subagents
+                env["CLAUDE_CODE_EFFORT_LEVEL"] = providers.EFFORT
 
             for attempt_i, attempt_model in enumerate(models):
                 proc = job = timer = None

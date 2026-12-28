@@ -13,6 +13,7 @@ All notable changes to this repository are documented here. The server uses cale
 
 ## Unreleased
 
+- **Effort locked to medium:** Every provider that has an effort setting now runs at medium, in Chat, Build, Arena, studies and Verify, whatever is saved in that provider's own settings. Codex, Claude Code, Antigravity and the two metered APIs are locked. Cursor's effort comes with the model picked in Cursor, and Local Brain has no such setting. Each provider card shows its effort.
 - **Builds get an hour:** A build was ended after 15 minutes, even when it was still working. The limit is now 60 minutes; Cancel still ends it at once.
 - **Studio says when it went down:** If Studio crashed, was closed by force or the PC went down, the next start writes that to the log and to the events, with the time it was last seen running. When Python itself crashes, the log says where. Log lines have a date, requests with a `?` keep their status, and the last ten runs are kept instead of five.
 - **Safe when the PC goes down:** Studio checks its database at every start. If it is damaged, Studio doesn't start, changes nothing and names the newest good copy. It makes such a copy once a day in `auto-backups` in the data folder and keeps the last ten; your own backups are not touched.

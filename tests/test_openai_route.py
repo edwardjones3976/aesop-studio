@@ -104,6 +104,7 @@ class TestOpenAIRoute(unittest.TestCase):
         self.assertEqual(body["model"], openai_api.DEFAULT_MODEL)
         self.assertEqual(body["max_output_tokens"], openai_api.DEFAULT_MAX_OUTPUT)
         self.assertFalse(body["store"])
+        self.assertEqual(body["reasoning"], {"effort": "medium"})
         self.assertEqual(self.sup.output(t["id"])[0], "The CLI is ripple, due Friday.")
         row = self.store.one("SELECT * FROM ledger WHERE task_ref=?", (t["id"],))
         self.assertEqual(row["purpose"], "runtime")
