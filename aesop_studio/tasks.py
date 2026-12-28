@@ -502,8 +502,7 @@ class Supervisor:
             saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
             if not saved or Path(saved["root"]) != root:
                 raise PermissionError("This workspace does not match the project")
-        routes = providers.cached(self.store)
-        route = routes.get(route_id)
+        route = providers.recheck_sign_in(self.store, route_id)
         tid = new_id("task")
         now = time.time()
         out_path = str(self.store.data_dir / "task-output" / f"{tid}.log")
@@ -523,7 +522,9 @@ class Supervisor:
             return tid
         if not route or not providers.usable(route, mode):
             state = route["state"] if route else "UNKNOWN_ROUTE"
-            self._end(tid, "BLOCKED_OWNER", None, None, error=f"route {route_id} not usable for {mode}: {state}")
+            self._end(tid, "BLOCKED_OWNER", None, None,
+                      error=providers.CURSOR_SIGN_IN if route_id == "cursor" and state == "AUTH_REQUIRED"
+                      else f"route {route_id} not usable for {mode}: {state}")
             return tid
         if mode == "agent":
             ack = self.store.one("SELECT v FROM kv WHERE k=?", (f"agent_ack:{project['id']}",))
@@ -893,6 +894,9 @@ class Supervisor:
                     diag = _err_tail(out_path) or (attempt_out.strip().splitlines() or [""])[-1][:300]
                 if diag:
                     err += f": {diag}"
+                if providers.sign_in_fault(route_id, diag):
+                    providers.mark_signed_out(self.store, route_id)
+                    err = providers.CURSOR_SIGN_IN
                 # Quota / fault classification must not see earlier attempts' append-only bytes.
                 probe = (attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
                          + " " + (result or "") + " " + err)
@@ -927,7 +931,8 @@ class Supervisor:
                 cp.update(providers._model_state(self.store, route_id))
             # Transient-retry classification: current attempt only (not the combined poll log).
             tail = attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
-            retry = self._maybe_retry(tid, route_id, mode, state, cp, tail + " " + (err or ""))
+            retry = None if err == providers.CURSOR_SIGN_IN else self._maybe_retry(
+                tid, route_id, mode, state, cp, tail + " " + (err or ""))
             if not retry and state == "FAILED" and tid in self.cancel_flags:
                 state, err = "CANCELLED", "cancelled by owner (stopped during the automatic retry back-off)"
             if retry:  # recorded before going terminal, so readers following final() never see a dead end

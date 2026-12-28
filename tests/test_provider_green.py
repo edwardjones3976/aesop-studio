@@ -40,7 +40,6 @@ class ProviderGreen(unittest.TestCase):
         for name in ("_codex_cmd", "_claude_cmd", "_cursor_cmd"):
             self.enterContext(patch.object(providers, name, return_value=None))
         self.enterContext(patch.object(providers, "_agy_cmd", return_value=["fake-agy"]))
-        self.enterContext(patch.object(providers, "_local_models", return_value=None))
         self.enterContext(patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "0"}))
         self.enterContext(patch("aesop_studio.openai_api.key_present", return_value=False))
         self.enterContext(patch("aesop_studio.perplexity_api.key_present", return_value=False))
@@ -82,6 +81,28 @@ class ProviderGreen(unittest.TestCase):
             self.assertEqual(route["state"], "READY_INCLUDED")
             self.assertEqual(route["model_in_use"], FLASH)
             self.assertEqual(route["models_exhausted"], rec["models_exhausted"])
+
+    def test_reverify_tests_a_failed_route_again_and_a_plain_refresh_does_not(self):
+        self.fake_routes()
+        self.assertEqual(providers.reverify(self.store)["antigravity"]["state"], "UNVERIFIED")
+        self.assertEqual(self.attempts, [])  # never verified: that first message stays behind Verify
+        self.exhausted = {ARGON, FLASH}
+        providers.verify_live(self.store, "antigravity")
+        self.exhausted, self.attempts = set(), []
+        with patch.object(providers.time, "time", return_value=time.time() + 82 * 3600):  # the quota has reset
+            providers.refresh(self.store)
+            self.assertEqual(self.attempts, [])
+            self.assertEqual(providers.cached(self.store)["antigravity"]["state"], "UNVERIFIED")
+            self.assertEqual(providers.reverify(self.store)["antigravity"]["state"], "READY_INCLUDED")
+            self.assertEqual(self.attempts, [ARGON])
+            providers.reverify(self.store)
+            self.assertEqual(self.attempts, [ARGON])  # a ready route gets no message
+
+    def test_new_model_names_keep_the_plan_models_first(self):
+        listing = "claude-opus-5-5-low Claude\ngemini-4-neon-high Neon\ngemini-helium-low Helium\n"
+        self.fake_routes().side_effect = lambda argv, timeout, **k: (0, listing)
+        self.assertEqual(providers.model_catalog(self.store, "antigravity"),
+                         ["gemini-4-neon-high", "gemini-helium-low", "claude-opus-5-5-low"])
 
     def test_all_models_quota_are_recorded_before_unavailable(self):
         self.fake_routes()

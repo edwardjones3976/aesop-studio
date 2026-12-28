@@ -63,7 +63,6 @@ MAX_PROMPT = MAX_IDEA + 4 * MAX_FIELD + 2048
 ENHANCE_TIMEOUT = 120
 ENHANCE_PREFERRED = (
     "simulated", "claude", "codex", "cursor", "antigravity",
-    "director-lmstudio", "director-ollama",
 )
 
 # Studio routes preferred when target is universal / by mode family.
@@ -334,7 +333,7 @@ def enhance(store, sup, svc, pid: str, prompt: str, provider: str | None = None)
         f"PROMPT:\n{prompt}"
     )
     # Supervisor.create forwards project["model"] into build_argv; a Claude opus pin must not
-    # follow the call onto director-lmstudio / another route that rejects foreign models.
+    # follow the call onto another route that rejects foreign models.
     tid = sup.create(_project_for_enhance(p, route), route, instruction, mode="chat",
                      timeout=ENHANCE_TIMEOUT)
     end = time.time() + ENHANCE_TIMEOUT + 30

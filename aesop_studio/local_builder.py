@@ -495,12 +495,10 @@ def main() -> int:
         sys.path.insert(0, str(brain.root().parent))
         from LocalBrain.engine import DualGpuBrainEngine
         engine = DualGpuBrainEngine(provider="lb-brain")
-        if engine.health().get("ok"):  # its server belongs to another job; stopping it here would break that job
-            raise RuntimeError("Local Brain is busy with another job; try again when that one is done")
         task = sys.stdin.read().strip()
         brain._widen(engine)
+        brain.start_when_free(engine)
         try:
-            engine.start()
             text = build(engine, Path.cwd(), task)
         except urllib.error.HTTPError as exc:
             if exc.code == 400:
