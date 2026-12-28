@@ -110,7 +110,10 @@ def model_catalog(store: Store, rid: str, *, refresh: bool = False) -> list[str]
     preferred = json.loads(pref["v"]) if pref else MODEL_PREFERENCES[rid]
     if not isinstance(preferred, list) or not all(isinstance(m, str) for m in preferred):
         raise RuntimeError(f"invalid model preferences for {rid}")
-    return list(dict.fromkeys(m for m in preferred + catalog["models"] if m in catalog["models"]))
+    # Google renames its models, so the preferred names may all be gone. What is left keeps the CLI's own order, with
+    # the plan's Gemini models before the other makers' models, which have a smaller quota of their own.
+    rest = sorted(catalog["models"], key=lambda m: not m.startswith("gemini-"))
+    return list(dict.fromkeys(m for m in preferred + rest if m in catalog["models"]))
 
 
 def available_models(store: Store, rid: str, requested: str | None = None) -> list[str]:
@@ -221,6 +224,17 @@ def reverify_once(store) -> list[str]:
     if done:
         refresh(store)
     return done
+
+
+def reverify(store) -> dict[str, dict]:
+    """The owner's Re-verify button: probe every route, then send one test message on each route whose last live check
+    failed or expired, or it would keep showing that old result. A route never verified still waits for Verify."""
+    routes = refresh(store)
+    due = [rid for rid in sorted(LIVE_VERIFY_ROUTES)
+           if routes.get(rid, {}).get("next_step") == "verify" and _live_verification(store, rid)]
+    for rid in due:
+        verify_live(store, rid)
+    return refresh(store) if due else routes
 
 
 _QUOTA_LINE = re.compile(r"limit|quota|usage|429|exhaust", re.IGNORECASE)

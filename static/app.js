@@ -4435,7 +4435,7 @@ async function renderProviders() {
   ++S.viewGen;
   const entries = Object.entries(S.routes).filter(([, r]) => !r.hidden);
   $("view").replaceChildren(h("div", { class: "row between" }, h("div", { class: "section-head" }, h("h2", {}, "Provider routes", h("span", { class: "count" }, String(entries.length)))),
-    btn("Re-verify", () => guard(async () => { banner("Re-verifying via each official CLI…"); S.routes = await api("POST", "/api/routes/refresh"); renderProviders(); if (S.project) renderHeader(); banner("Routes re-verified.", "ok"); }), "primary", "refresh")),
+    btn("Re-verify", () => guard(async () => { banner("Re-verifying via each official CLI. A provider whose last check failed or expired gets one tiny test message, so this can take a minute…"); S.routes = await api("POST", "/api/routes/reverify"); for (const v of Object.values(VERIFY)) v.result = null; renderProviders(); if (S.project) renderHeader(); banner("Routes re-verified.", "ok"); }), "primary", "refresh")),
     h("div", { class: "note info" }, icon("shield"), h("span", {}, "States come from each official CLI's own status command. Studio never reads credential files. Handoff routes are not counted as in-app integrations.")),
     entries.length ? h("div", { class: "grid3" }, ...entries.map(([id, r]) => {
       const metered = isMetered(r); const name = routeName(id);
