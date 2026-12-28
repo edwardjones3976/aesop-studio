@@ -1064,6 +1064,11 @@ dialog.pv::backdrop { background: rgba(4, 8, 12, .86); }
 .predtog { min-height: 0; padding: 0 4px; font-size: 12px; color: var(--text-3); }
 .predtog.off { opacity: .6; }
 .predtog:hover { color: var(--sky); }
+/* dictation: microphone button and the words being heard */
+.dict.live { background: var(--red-bg); color: var(--red); border-color: var(--red); }
+.dict-line { display: none; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; padding: 0 4px; }
+.dict-line.on { display: block; }
+.dict-heard { color: var(--text); font-style: italic; margin-left: 6px; }
 /* new project dialog */
 .np-modes { display: flex; flex-direction: column; gap: 6px; }
 .np-mode { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; cursor: pointer; }

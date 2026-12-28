@@ -70,6 +70,7 @@ const ICONS = {
   bookmark: "M6 3h12v18l-6-4-6 4z", providers: "M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5",
   evidence: "M3 21h18M6 17v-5M11 17V6M16 17v-8M21 17v-3",
   localbrain: "M12 3a4 4 0 0 0-4 4v1a3 3 0 0 0-2 5.2A3 3 0 0 0 8 18h1v3h6v-3h1a3 3 0 0 0 2-4.8A3 3 0 0 0 16 8V7a4 4 0 0 0-4-4z",
+  mic: "M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3M9 21h6",
   settings: "M4 7h9M17 7h3M4 17h3M11 17h9M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z",
   send: "M12 19V5M5 12l7-7 7 7", eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
   clip: "M21 11l-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7",
@@ -1394,7 +1395,7 @@ function rtMenu() {
 // ---------- boot ----------
 // Navigation token: every project/view switch bumps navGen and viewGen. Async work checks its token before touching state or the DOM.
 S.navGen = 0; S.viewGen = 0;
-function navBump() { S.navGen++; S.viewGen++; clearInterval(S.poll); if (typeof arenaDestroyMounts === "function") arenaDestroyMounts(); }
+function navBump() { endDictation(); S.navGen++; S.viewGen++; clearInterval(S.poll); if (typeof arenaDestroyMounts === "function") arenaDestroyMounts(); }
 const RENDER = { chat: () => renderChat(), agent: (sel) => renderAgent(sel), arena: () => renderArena(), memory: () => renderMemory(), artifacts: () => renderArtifacts() };
 function errorView(msg, retry) {
   return h("div", { class: "note bad", role: "alert" }, icon("alert"), h("div", { class: "section" }, h("span", {}, msg), retry ? h("div", {}, btn("Retry", retry, "sm", "refresh")) : null));
@@ -2195,6 +2196,120 @@ function attachPredict(ta, pid) {
   });
   return { el: wrap, refreshCorpus: (texts) => { corpus = texts || corpus; } };
 }
+// ---------- dictation: speech to text in the prompt boxes ----------
+// Speech is turned into text on this PC only. Without processLocally a browser may send the audio to its maker's
+// servers, so a browser that lacks it is refused; there is no online fallback. Words are typed into the box for
+// the owner to check: dictation never sends a message.
+const DICT_FINISH_MS = 2500; // how long Stop and Send wait for the last words to be recognised
+const DICT_ERRORS = {
+  "not-allowed": "The microphone is blocked for Studio. Allow it with the icon beside the address bar, then try again.",
+  "service-not-allowed": "This browser refused on-device speech recognition. Nothing was sent anywhere.",
+  "audio-capture": "No microphone was found. Connect one, or choose it in the browser's microphone settings.",
+  "language-not-supported": "Speech recognition on this PC does not support this language yet.",
+};
+let dictating = null; // the one control that is preparing or listening
+function endDictation() { if (dictating) dictating.end(); }
+function localSpeech() {
+  const R = window.SpeechRecognition || window.webkitSpeechRecognition;
+  return R && typeof R.available === "function" && typeof R.install === "function" && "processLocally" in R.prototype ? R : null;
+}
+// Puts spoken words at the cursor with the spaces they need. A selection is kept, not replaced.
+function insertSpoken(ta, words) {
+  const text = String(words || "").trim(); if (!text) return;
+  const at = ta.selectionEnd; const before = ta.value.slice(0, at), after = ta.value.slice(at);
+  const lead = before && !/[\s([{"'\u201c\u2018]$/.test(before) && !/^[.,!?;:)\]}]/.test(text) ? " " : "";
+  const tail = after && !/^[\s.,!?;:)\]}]/.test(after) ? " " : "";
+  ta.setRangeText(lead + text + tail, at, at, "end");
+  ta.dispatchEvent(new Event("input", { bubbles: true })); // saves the draft and grows the box, as typing does
+}
+function dictation(ta) {
+  let run = null; // { state: "preparing" | "listening" | "stopping", rec, interim, waiters, timer, watch }
+  const says = h("span", { role: "status" }); const heard = h("span", { class: "dict-heard", "aria-hidden": "true" });
+  const line = h("div", { class: "dict-line" }, says, heard);
+  const button = h("button", { type: "button", class: "iconbtn dict", "aria-pressed": "false", onclick: () => toggle() }, icon("mic"));
+  const paint = (text = "") => {
+    const on = !!run; const label = !on ? "Dictate" : run.state === "preparing" ? "Cancel dictation" : "Stop dictating";
+    button.setAttribute("aria-pressed", String(on)); button.setAttribute("aria-label", label);
+    button.title = on ? label : "Dictate: speech becomes text on this PC. Nothing is sent until you send the message.";
+    button.classList.toggle("live", on && run.state !== "preparing");
+    says.textContent = text; heard.textContent = on ? run.interim : ""; line.classList.toggle("on", !!(text || heard.textContent));
+  };
+  // Ends this run once. Words heard but not yet confirmed are kept, so nothing that was shown gets lost.
+  const end = (text = "") => {
+    const r = run; if (!r) return;
+    run = null; if (dictating === self) dictating = null;
+    clearTimeout(r.timer); r.watch.disconnect();
+    if (r.rec) { try { r.rec.abort(); } catch { /* already ended */ } }
+    if (ta.isConnected) insertSpoken(ta, r.interim);
+    paint(text);
+    r.waiters.forEach((f) => f());
+  };
+  const fail = (msg) => { end(); banner(msg, "bad"); };
+  const stop = () => {
+    if (!run) return;
+    if (run.state === "preparing") return end();
+    if (run.state === "stopping") return;
+    const r = run; r.state = "stopping"; paint("Finishing…");
+    r.timer = setTimeout(() => { if (run === r) end(); }, DICT_FINISH_MS);
+    try { r.rec.stop(); } catch { end(); }
+  };
+  // Resolves when the last words are in the box; used before the box is read for sending.
+  const finish = () => (run ? new Promise((res) => { run.waiters.push(res); stop(); }) : Promise.resolve());
+  const listen = (R, r, lang) => {
+    const rec = r.rec = new R();
+    rec.lang = lang; rec.continuous = true; rec.interimResults = true; rec.processLocally = true;
+    rec.onstart = () => { if (run === r && r.state === "preparing") { r.state = "listening"; paint("Listening on this PC…"); } };
+    rec.onresult = (e) => {
+      if (run !== r) return;
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const words = e.results[i][0].transcript;
+        if (e.results[i].isFinal) insertSpoken(ta, words); else interim += words;
+      }
+      r.interim = interim; paint(r.state === "stopping" ? "Finishing…" : "Listening on this PC…");
+    };
+    rec.onerror = (e) => {
+      if (run !== r || e.error === "aborted") return;
+      if (e.error === "no-speech") end("No speech was heard. Press the microphone to try again.");
+      else fail(DICT_ERRORS[e.error] || `Dictation stopped: ${e.message || e.error}.`);
+    };
+    rec.onend = () => { if (run === r) end(r.state === "stopping" ? "" : "Dictation stopped after a pause. Press the microphone to go on."); };
+    rec.start();
+  };
+  const start = async () => {
+    const R = localSpeech();
+    if (!R) { banner("This browser can't turn speech into text on this PC. Use an up-to-date Chrome on Windows, macOS or Linux.", "bad"); return; }
+    endDictation();
+    const r = run = { state: "preparing", rec: null, interim: "", waiters: [], timer: null }; dictating = self;
+    // Whatever removes the box (a deleted chat, an error view) also turns the microphone off.
+    r.watch = new MutationObserver(() => { if (run === r && !ta.isConnected) end(); });
+    r.watch.observe($("view"), { childList: true });
+    paint("Getting ready…"); ta.focus();
+    try {
+      const own = navigator.language || "en-US";
+      let lang = null, state = "unavailable";
+      for (const l of /^en\b/i.test(own) && own !== "en-US" ? [own, "en-US"] : [own]) {
+        lang = l; state = await R.available({ langs: [l], processLocally: true });
+        if (run !== r) return;
+        if (state !== "unavailable") break;
+      }
+      if (state === "unavailable") return fail(`Chrome has no on-device speech recognition for ${own} on this PC.`);
+      if (state !== "available") {
+        paint("Downloading Chrome's speech files to this PC. This happens once…");
+        const ok = await R.install({ langs: [lang], processLocally: true });
+        if (run !== r) return;
+        if (!ok) return fail("Chrome could not download its speech files. Check the internet connection and try again.");
+        // The download can outlast the owner's attention, so the microphone waits for a new press.
+        return end("Dictation is ready. Press the microphone and speak.");
+      }
+      listen(R, r, lang);
+    } catch (e) { if (run === r) fail(`Dictation could not start: ${e.message}`); }
+  };
+  const toggle = () => (run ? stop() : start());
+  const self = { button, line, end, finish };
+  paint();
+  return self;
+}
 // ---------- photos, files and folders in chat ----------
 // Photos are sized for the provider that will read them: the most pixels it can actually use, no more (beyond
 // that it shrinks the image itself, so extra pixels only cost upload time). Claude (Claude Code): long edge
@@ -2473,9 +2588,11 @@ async function renderChat() {
   if (!usable.some(([id]) => id === provPick)) provPick = S.project.provider_default || (usable[0] && usable[0][0]) || "";
   const msgsEl = h("div", { class: "msgs", "aria-live": "polite", "aria-relevant": "additions" });
   const ta = h("textarea", { "aria-label": "Message", placeholder: "Ask something about this project…" });
+  endDictation(); // a box being replaced saves its last words before the draft is read
   ta.value = ssGet(draftKey) || "";
   ta.addEventListener("input", () => ssSet(draftKey, ta.value));
   const predict = attachPredict(ta, pid);
+  const dict = dictation(ta);
   const chosen = () => [...chips].filter((id) => atts.some((a) => a.id === id));
   const photos = chatPhotos[cid] || (chatPhotos[cid] = []);
   const files = chatFiles[cid] || (chatFiles[cid] = []);
@@ -2638,6 +2755,8 @@ async function renderChat() {
   const messageProvider = () => ($("chatProv") && $("chatProv").value) || provPick || S.project.provider_default;
   const send = async () => {
     if (sending) return;
+    await dict.finish();
+    if (sending || !ta.isConnected) return;
     const raw = ta.value; const provider = messageProvider();
     if (!provider) { banner("Choose a provider for this message.", "bad"); return; }
     if (busy()) { banner("Photos or files are still uploading — one moment.", "bad"); return; }
@@ -2736,7 +2855,7 @@ async function renderChat() {
     lastProv = last ? last.provider : null; showHandoff();
   }
   provSel.addEventListener("change", showHandoff);
-  const composer = h("div", { class: "composer" }, predict.el, tray, trayNote, attachRow,
+  const composer = h("div", { class: "composer" }, predict.el, dict.line, tray, trayNote, attachRow,
     h("div", { class: "cfoot" },
       h("div", { class: "row chat-prow" }, provSel, h("span", { class: "chip", id: "composerRoute" }), handoff, h("span", { class: "hint" }, h("kbd", {}, "Ctrl"), h("kbd", {}, "Enter"), " send"),
         (() => { const b = h("button", { type: "button", class: "linkish predtog", title: "Ghost-text suggestions from your own past messages (Tab accepts, Esc dismisses). Nothing is sent anywhere." });
@@ -2747,7 +2866,7 @@ async function renderChat() {
         btn("Shape prompt", () => shapePrompt(ta, grow, draftKey), "ghost", "sparkle"),
         h("button", { type: "button", class: "btn ghost", title: "Polish this prompt on an included, local or simulated route (never metered)", onclick: () => enhancePrompt(ta, grow, draftKey) }, icon("wand"), "Enhance"),
         btn("Preview context", preview, "ghost", "eye"),
-        sendBtn)));
+        dict.button, sendBtn)));
   S.chatComposer = { ta, grow, draftKey };
   root.append(msgsEl, h("div", { class: "composer-dock" }, composer));
   // drop photos, files or whole folders anywhere on the chat
@@ -2983,11 +3102,15 @@ async function renderAgent(selected) {
   const blockNote = h("div");
   const draftKey = "aesop.draft.build." + pid;
   const ta = h("textarea", { "aria-label": "Agent task", placeholder: "Describe a bounded coding task to run inside the project folder…" });
+  endDictation(); // a box being replaced saves its last words before the draft is read
   ta.value = ssGet(draftKey) || "";
   ta.addEventListener("input", () => ssSet(draftKey, ta.value));
+  const dict = dictation(ta);
   let starting = false;
   const start = async () => {
     if (starting) return;
+    await dict.finish();
+    if (starting || !ta.isConnected) return;
     const raw = ta.value; if (!raw.trim()) { ta.focus(); return; }
     starting = true; startBtn.disabled = true; startBtn.setAttribute("aria-busy", "true");
     try {
@@ -3035,8 +3158,8 @@ async function renderAgent(selected) {
       h("span", { class: "tm" }, statePill(t.state), h("span", {}, routeName(t.provider)), h("span", {}, fmtClock(t.started || t.created)))))));
   $("view").replaceChildren(
     h("div", { class: "composer" }, h("div", { class: "card-head" }, h("div", { class: "ttl" }, icon("terminal"), h("h2", {}, "Run an agent task")), h("span", { id: "buildRouteTag" })),
-      h("p", { class: "muted", id: "buildRouteDesc" }), ackBox, ta, rv.reviewers.length ? rvRow : null, blockNote,
-      h("div", { class: "cfoot" }, h("span", { class: "hint" }, h("kbd", {}, "Ctrl"), h("kbd", {}, "Enter"), " start"), startBtn)),
+      h("p", { class: "muted", id: "buildRouteDesc" }), ackBox, ta, dict.line, rv.reviewers.length ? rvRow : null, blockNote,
+      h("div", { class: "cfoot" }, h("span", { class: "hint" }, h("kbd", {}, "Ctrl"), h("kbd", {}, "Enter"), " start"), h("div", { class: "row" }, dict.button, startBtn))),
     tasks.length ? h("div", { class: "grid2" }, section("Recent tasks", `${tasks.length} shown`, listEl), detail)
       : empty("terminal", "No agent tasks yet", "Describe a bounded task above. Each run records its state, output, exit code and changed files."));
   refreshRouteLabels();
