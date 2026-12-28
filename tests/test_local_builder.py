@@ -238,6 +238,22 @@ class Builder(unittest.TestCase):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, "defines TAX in the same place as"):
                 local_builder.merge(old, new, name)
 
+    def test_imports_over_several_lines(self):
+        f = "def f():\n    return pi"
+        for many in ("from math import (\n    e,  # one\n    pi,\n)", "from math import (e,\n    pi)"):
+            for old in ("", "def f():\n    return 1\n", "import os\n\n\ndef f():\n    return 1\n", many + "\n\n\ndef f():\n    return 1\n"):
+                with self.subTest(many=many, old=old):
+                    space: dict = {}
+                    merged = local_builder.merge(old, f"{many}\nimport sys\n\n\n{f}", "m.py")
+                    exec(merged, space)
+                    self.assertAlmostEqual(space["f"](), 3.14159, 4)
+                    self.assertEqual((merged.count(many), merged.count("import sys")), (1, 1))
+        many = 'import {\n  a,\n  b,\n} from "./x.js";'
+        self.assertEqual(local_builder.merge('import c from "c";\nconst X = 1;\n', many + "\nconst X = a;", "m.ts"),
+                         many + '\nimport c from "c";\nconst X = a;\n')
+        with self.assertRaisesRegex(ValueError, "outside any function"):
+            local_builder.merge("X = 1\n", "from math import (\n    pi,\n)\nprint(pi)\nX = 2", "m.py")
+
     def test_the_first_import_of_a_file(self):
         use = "import math\n\n\ndef root(n):\n    return math.sqrt(n)"
         old = "def root(n):\n    return n\n\n\nprint(root(4))\n"

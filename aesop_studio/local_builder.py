@@ -221,10 +221,16 @@ def merge(old: str, new: str, name: str) -> str:
     present = set().union(*(bindings(code, python) for _, code in given), (n for n, _ in given))
     for piece, code in given:
         if not piece:
-            loose = [x for x in code.splitlines() if x.strip()]
+            loose: list[str] = []
+            for line in filter(str.strip, code.splitlines()):  # an import may go on until its brackets close
+                last = loose[-1] if loose else ""
+                if IMPORT.match(last) and sum(map(last.count, "({")) > sum(map(last.count, ")}")):
+                    loose[-1] += "\n" + line
+                else:
+                    loose.append(line)
             if any(not IMPORT.match(x) and not re.match(r"\s*(//|/?\*|#)", x) for x in loose):
                 raise ValueError(f"the answer for {name} holds code outside any function or definition: {loose[0][:80]}")
-            imports += [x for x in loose if IMPORT.match(x) and x not in old.split("\n")]
+            imports += [x for x in loose if IMPORT.match(x) and f"\n{x}\n" not in f"\n{old}\n"]
         elif names.count(piece) > 1:
             raise ValueError(f"{name} defines {piece} more than once, so it is not clear which one to replace")
         elif piece in names:
