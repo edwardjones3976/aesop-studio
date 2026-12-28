@@ -144,18 +144,31 @@ def stream(prompt, model, max_output, on_delta, cancel, timeout=300, key=None, i
         raise ApiError("Perplexity Orchestrator is a text-only Studio route")
     if cancel.is_set():
         return {"text": "", "usage": None, "status": "cancelled_presend"}
-    req = urllib.request.Request(BASE_URL + "/chat/completions", method="POST",
-        headers={"Authorization": f"Bearer {key or resolve_key()}", "Content-Type": "application/json",
-                 "Accept": "text/event-stream"},
-        data=json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
-                         "max_completion_tokens": max_output, "stream": True,
-                         "stream_options": {"include_usage": True}}).encode())
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_completion_tokens": max_output,
+            "stream": True, "stream_options": {"include_usage": True}}
+    headers = {"Authorization": f"Bearer {key or resolve_key()}", "Content-Type": "application/json",
+               "Accept": "text/event-stream"}
+
+    def request(**extra):
+        return urllib.request.Request(BASE_URL + "/chat/completions", method="POST", headers=headers,
+                                      data=json.dumps({**body, **extra}).encode())
+
+    def send():
+        """Medium effort (providers.EFFORT, locked by the owner). A model without that level refuses the request with an
+        unbilled HTTP 400, and the catalog does not say which do, so only then ask again without it."""
+        try:
+            return response(request(reasoning_effort="medium"), timeout, cancel)
+        except ApiError as e:
+            if not str(e).startswith("HTTP 400") or cancel.is_set() or stopped.is_set():
+                raise
+            return response(request(), timeout, cancel)
+
     done, stopped = threading.Event(), threading.Event()
     box = {"text": [], "usage": None, "status": "incomplete", "error": None}
 
     def work():
         try:
-            with response(req, timeout, cancel) as r:
+            with send() as r:
                 finish = None
                 for raw in r:
                     if stopped.is_set() or cancel.is_set():

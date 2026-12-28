@@ -4450,7 +4450,8 @@ async function renderProviders() {
           h("div", { class: "rname" }, h("h3", {}, name), r.family && r.family !== name ? h("p", {}, r.family) : null), statePill(r.state)),
         h("div", { class: "tags" }, routeTag(r), ...(r.supported_modes || []).map((m) => h("span", { class: "tag" }, m))),
         h("dl", {}, h("dt", {}, "Version"), h("dd", {}, r.version || "—"), h("dt", {}, "Billing"), h("dd", {}, r.billing_basis || "—"),
-          h("dt", {}, "Incremental cost"), h("dd", {}, ...linkText(r.incremental_cost_status)), h("dt", {}, "Verified"), h("dd", {}, fmtTime(r.last_verified_at))),
+          h("dt", {}, "Incremental cost"), h("dd", {}, ...linkText(r.incremental_cost_status)), h("dt", {}, "Verified"), h("dd", {}, fmtTime(r.last_verified_at)),
+          h("dt", {}, "Effort"), h("dd", {}, r.effort || "—")),
         h("div", { class: "ev" }, h("span", {}, h("b", {}, "Evidence: "), r.evidence || "—"), r.limitations ? h("span", {}, h("b", {}, "Limitations: "), r.limitations) : null),
         r.model_in_use || r.models_exhausted?.length ? h("p", { class: "muted" },
           `Using ${r.model_in_use || "no verified model"}; exhausted: ${(r.models_exhausted || []).map((m) =>

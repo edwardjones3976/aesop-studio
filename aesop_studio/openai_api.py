@@ -140,7 +140,7 @@ def stream(prompt: str, model: str, max_output: int, on_delta, cancel: threading
     payload = prompt if not images else [{"role": "user", "content": [{"type": "input_text", "text": prompt}] + [
         {"type": "input_image", "image_url": u, "detail": "high"} for u in images]}]
     body = json.dumps({"model": model, "input": payload, "max_output_tokens": max_output, "stream": True,
-                       "store": False})
+                       "store": False, "reasoning": {"effort": "medium"}})  # providers.EFFORT: locked by the owner
     deadline = time.monotonic() + timeout
     stopped = threading.Event()      # set when the caller stops listening: later deltas are discarded
     done = threading.Event()

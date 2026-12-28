@@ -9,6 +9,7 @@ Read `docs/PROJECT-BRIEFING-20261026.md` first (architecture, process, hard rule
 - Agents never type into password fields, solve CAPTCHAs or make purchases. Every agent action is visible and stoppable.
 - Metered routes reserve the worst-case cost before sending and stay off until the owner sets a limit or turns on the permit.
 - Never delete owner data; archive instead.
+- Every provider that has an effort setting runs at medium (owner, 2026-12-28). Use `providers.EFFORT`; add no setting for it.
 
 ## Per-model quota is not provider exhaustion — owner rule, 2026-10-26
 

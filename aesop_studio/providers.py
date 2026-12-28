@@ -69,9 +69,29 @@ MAX_ARGV_PROMPT = 24_000
 LIVE_VERIFY_ROUTES = {"cursor", "antigravity"}
 VERIFY_MAX_AGE_S = 7 * 24 * 3600
 MODEL_CATALOG_TTL_S = 3600
-MODEL_PREFERENCES = {"antigravity": ["gemini-4-argon-high", "gemini-4-argon-medium",
-                                     "gemini-3.8-flash-high", "gemini-3.8-flash-medium",
-                                     "gemini-3.8-flash-low"]}
+MODEL_PREFERENCES = {"antigravity": ["gemini-4-argon-medium", "gemini-3.8-flash-medium"]}
+
+# Owner decision 2026-12-28: every provider that has an effort setting runs at medium. Studio sends it with each call,
+# so it wins over the default saved in that CLI. There is deliberately no setting for it.
+EFFORT = "medium"
+EFFORT_NOTES = {
+    "codex": "medium (locked by Studio)", "claude": "medium (locked by Studio)",
+    "openai-api": "medium (locked by Studio)",
+    "perplexity-orchestrator": "medium (locked by Studio) on models that accept it",
+    "antigravity": "medium (locked by Studio); its Orchestrator models have no setting and are used last",
+    "cursor": "no setting of its own: it comes with the model picked in Cursor; a level in a project's model name is "
+              "changed to medium",
+    "local-brain": "no setting: its model thinks or doesn't, chosen for each question",
+    "firecrawl": "no setting: a search, not a model",
+}
+_LEVEL = r"none|minimal|low|high|xhigh|extra-high|(?<!codex-)max"  # "gpt-5.1-codex-max" is a model, not a level
+
+
+def at_medium(model: str) -> str:
+    """The same model at medium, for CLIs that write the effort level into the model name: "x-high", "x-high-fast",
+    "x-high-thinking" or "x[effort=high]". A name without a level comes back unchanged."""
+    model = re.sub(r"\b(reasoning_effort|reasoning|effort)=[\w-]+", rf"\1={EFFORT}", model)
+    return re.sub(rf"-(?:{_LEVEL})(?=(?:-fast|-thinking)*(?:\[|$))", f"-{EFFORT}", model)
 
 
 def _model_state(store: Store, rid: str) -> dict:
@@ -109,14 +129,19 @@ def model_catalog(store: Store, rid: str, *, refresh: bool = False) -> list[str]
     preferred = json.loads(pref["v"]) if pref else MODEL_PREFERENCES[rid]
     if not isinstance(preferred, list) or not all(isinstance(m, str) for m in preferred):
         raise RuntimeError(f"invalid model preferences for {rid}")
+    # Only medium variants, and models without a level (Orchestrator), which go last.
+    eligible = [m for m in catalog["models"] if m == at_medium(m)]
+    if not eligible:
+        raise RuntimeError(f"{rid} lists no model at {EFFORT} effort, and Studio is locked to {EFFORT}")
     # Google renames its models, so the preferred names may all be gone. What is left keeps the CLI's own order, with
     # the plan's Gemini models before the other makers' models, which have a smaller quota of their own.
-    rest = sorted(catalog["models"], key=lambda m: not m.startswith("gemini-"))
-    return list(dict.fromkeys(m for m in preferred + rest if m in catalog["models"]))
+    rest = sorted(eligible, key=lambda m: (not m.endswith(f"-{EFFORT}"), not m.startswith("gemini-")))
+    return list(dict.fromkeys(m for m in preferred + rest if m in eligible))
 
 
 def available_models(store: Store, rid: str, requested: str | None = None) -> list[str]:
     models = model_catalog(store, rid)
+    requested = at_medium(requested) if requested else None
     if requested and requested not in models:
         raise RuntimeError(f"requested {rid} model is not in the CLI catalog")
     exhausted = {e["model"] for e in _model_state(store, rid)["models_exhausted"]}
@@ -635,6 +660,7 @@ def _named(routes: dict) -> dict:
         r["id"] = rid
         r["display_name"], r["family"] = DISPLAY.get(rid, (rid, rid))
         r["hidden"] = rid in HIDDEN_ROUTES
+        r["effort"] = EFFORT_NOTES.get(rid)
     return routes
 
 
@@ -687,7 +713,7 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         argv = cmd + ["exec"]
         for img in images or []:  # each -i before the other flags, so the variadic option never eats them
             argv += ["-i", str(Path(cwd) / img)]
-        argv += ["--skip-git-repo-check", "--color", "never", "-s", sandbox, "-C", cwd, "-o", out_file]
+        argv += ["--effort", EFFORT, "--skip-git-repo-check", "--color", "never", "-s", sandbox, "-C", cwd, "-o", out_file]
         if mode == "chat":
             argv.append("--ephemeral")
         if mode == "study":
@@ -703,7 +729,7 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         cmd = _claude_cmd()
         if not cmd:
             raise RuntimeError("claude unavailable")
-        argv = cmd + ["-p", "--output-format", "text", "--no-session-persistence"]
+        argv = cmd + ["-p", "--output-format", "text", "--no-session-persistence", "--effort", EFFORT]
         if mode == "chat":  # with photos, only Read (confined to this task's own folder) is enabled
             argv += ["--tools", "Read" if images else "", "--strict-mcp-config"]
         elif mode == "study":  # read-only inspection: file reads plus the rea MCP tools, nothing that writes or runs
@@ -721,11 +747,12 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         if not cmd:
             raise RuntimeError("cursor-agent unavailable")
         argv = cmd + ["-p", "--output-format", "text", "--mode", "ask", "--trust", "--workspace", cwd]
-        return argv + (["--model", model] if model else [])
+        return argv + (["--model", at_medium(model)] if model else [])
     if route_id == "antigravity" and mode == "chat":
         cmd = _agy_cmd()
         if not cmd:
             raise RuntimeError("agy unavailable")
+        model = at_medium(model) if model else None
         if prompt is None or len(prompt) > MAX_ARGV_PROMPT:
             raise RuntimeError(f"Antigravity takes the prompt as an argument; context over {MAX_ARGV_PROMPT:,} "
                                "characters is refused")
