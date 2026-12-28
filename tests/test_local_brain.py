@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,12 +44,25 @@ from pathlib import Path
 LOG = Path(__file__).with_name("log.txt")
 def log(word):
     with LOG.open("a") as f: f.write(word + " ")
+class Busy(Exception): pass
+class _Gpu:
+    @staticmethod
+    def holder():
+        note = LOG.with_name("holder.json")
+        return json.loads(note.read_text()) if note.exists() else None
+def _load_local_gpu(): return _Gpu
 class DualGpuBrainEngine:
     def __init__(self, *, provider):
         log(provider)
         self.cfg = {"dual_gpu_args": ["-ngl", "99", "-c", "6144", "-b", "512"]}
-    def health(self): return {"ok": bool(os.environ.get("FAKE_BUSY"))}
+    def health(self):
+        left = LOG.with_name("busy_checks.txt")  # another job that ends after this many looks
+        if left.exists() and int(left.read_text()):
+            left.write_text(str(int(left.read_text()) - 1))
+            return {"ok": True}
+        return {"ok": bool(os.environ.get("FAKE_BUSY"))}
     def start(self):
+        if os.environ.get("FAKE_LOCKED"): raise Busy('another heavy GPU job holds the lock: {"pid": 7}')
         log("start")
         LOG.with_name("loaded.txt").write_text(" ".join(self.cfg["dual_gpu_args"]))
     def stop(self): log("stop")
@@ -360,10 +374,33 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(self.ask("x" * 6_001, FAKE_KIND="puzzle")[1], ["sort"])  # no room to think
 
     def test_a_job_that_is_already_running_is_left_alone(self):
-        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1")
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1", AESOP_LOCAL_BRAIN_WAIT_S="0")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("busy with another job", proc.stderr)
         self.assertEqual(self.log(), ["lb-brain"])  # neither started nor stopped
+
+    def test_a_short_job_is_waited_for(self):
+        (self.brain / "busy_checks.txt").write_text("2")
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.log()[1], self.log()[-1]), ("start", "stop"))
+
+    def test_a_long_job_is_not_waited_for_and_the_message_says_until_when(self):
+        now = time.time()
+        (self.brain / "holder.json").write_text(json.dumps({"start": now - 900, "max_end": now + 900}))
+        began = time.monotonic()
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1")
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertRegex(proc.stderr, r"It started at \d+:\d\d [AP]M and has the graphics cards until \d+:\d\d [AP]M")
+        self.assertEqual(self.log(), ["lb-brain"])
+        (self.brain / "holder.json").write_text(json.dumps({"start": now - 9000, "max_end": now - 900}))  # left by a crash
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1", AESOP_LOCAL_BRAIN_WAIT_S="0")
+        self.assertNotIn("It started", proc.stderr)
+
+    def test_cards_locked_by_another_job_read_as_busy_too(self):
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_LOCKED="1", AESOP_LOCAL_BRAIN_WAIT_S="0")
+        self.assertIn("busy with another job", proc.stderr)
+        self.assertNotIn("pid", proc.stderr)
 
     def test_overview_counts_certificates_and_passes_on_no_secrets(self):
         proc = self.run_client("overview", AESOP_LOCAL_BRAIN_APPROVALS_PAGE="javascript:alert(1)")

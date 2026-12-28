@@ -220,10 +220,9 @@ def run_both(store: Store, svc, project_id: str, lane_a: str, lane_b: str,
     """
     svc.project(project_id)
     _demo(demo_id)  # validate demo id early
-    routes = providers.cached(store)
     checks: list[tuple[str, str, dict | None]] = [
-        ("a", lane_a, routes.get(lane_a)),
-        ("b", lane_b, routes.get(lane_b)),
+        ("a", lane_a, providers.recheck_sign_in(store, lane_a)),
+        ("b", lane_b, providers.recheck_sign_in(store, lane_b)),
     ]
     for side, rid, route in checks:
         if not rid:
@@ -232,7 +231,9 @@ def run_both(store: Store, svc, project_id: str, lane_a: str, lane_b: str,
             raise ValueError(_refuse_reason(rid, route))
         if not providers.usable(route, "chat"):
             state = (route or {}).get("state") or "UNKNOWN"
-            raise ValueError(f"{rid}: route not usable for chat (state={state})")
+            if rid == "cursor" and state == "AUTH_REQUIRED":
+                raise ValueError(f"lane {side}: {providers.CURSOR_SIGN_IN}")
+            raise ValueError(f"lane {side}: {rid}: route not usable for chat (state={state})")
 
     prompt = demo_prompt(demo_id, text)
     # Create both conversations and preflight contexts before any provider dispatch so a

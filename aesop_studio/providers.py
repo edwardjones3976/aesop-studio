@@ -513,6 +513,39 @@ def _cursor_signed_in(code: int, out: str) -> tuple[bool | None, bool]:
     return code == 0 and "logged in" in low, False
 
 
+CURSOR_SIGN_IN = ("Cursor is signed out on this PC. Open a terminal, run `cursor-agent login`, and finish the sign-in in "
+                  "your browser. Then try again.")
+_SIGN_IN_FAULT = re.compile(r"authentication required|not logged in|(cursor-)?agent login", re.IGNORECASE)
+
+
+def sign_in_fault(rid: str, diag: str) -> bool:
+    """True when a failed Cursor run says that nobody is signed in. `diag` is the CLI's own error, never an answer."""
+    return rid == "cursor" and bool(_SIGN_IN_FAULT.search(diag or ""))
+
+
+def mark_signed_out(store: Store, rid: str) -> None:
+    """A run found the sign-in gone, so stop offering the route as ready. Its verification record stays: after a new
+    sign-in the route is ready again without another test message."""
+    with _REFRESH_LOCK:
+        path = f'$."{rid}"'
+        store.x("UPDATE kv SET v=json_set(v, ?, 'AUTH_REQUIRED', ?, 'not_signed_in', ?, 'login', ?, ?) "
+                "WHERE k='routes' AND json_extract(v, ?) IS NOT NULL",
+                (path + ".state", path + ".auth_status", path + ".next_step", path + ".evidence", CURSOR_SIGN_IN, path))
+    store.event("route_signed_out", None, route=rid)
+
+
+def recheck_sign_in(store: Store, rid: str) -> dict | None:
+    """The cached route. If it waits for a Cursor sign-in, look whether that has happened by now (no model call)."""
+    route = cached(store).get(rid)
+    if rid != "cursor" or not route or route["state"] != "AUTH_REQUIRED" or os.environ.get("AESOP_PROBE_OFFLINE") == "1":
+        return route
+    cmd = _cursor_cmd()
+    if cmd and _cursor_signed_in(*_run(cmd + ["status"], timeout=40))[0]:
+        refresh(store)
+        route = cached(store).get(rid)
+    return route
+
+
 def probe(store=None) -> dict[str, dict]:
     now = time.time()
     routes: dict[str, dict] = {}
