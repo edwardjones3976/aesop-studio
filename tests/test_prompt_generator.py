@@ -170,7 +170,7 @@ class TestPromptGenerator(unittest.TestCase):
 
     def test_enhance_clears_foreign_model_when_route_switches(self):
         project = {"id": "prj_x", "provider_default": "claude", "model": "opus", "root": "/tmp"}
-        switched = prompt_generator._project_for_enhance(project, "director-lmstudio")
+        switched = prompt_generator._project_for_enhance(project, "local-brain")
         self.assertNotIn("model", switched)
         self.assertEqual(switched["provider_default"], "claude")
         same = prompt_generator._project_for_enhance(project, "claude")

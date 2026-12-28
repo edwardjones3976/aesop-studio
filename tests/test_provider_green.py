@@ -40,7 +40,6 @@ class ProviderGreen(unittest.TestCase):
         for name in ("_codex_cmd", "_claude_cmd", "_cursor_cmd"):
             self.enterContext(patch.object(providers, name, return_value=None))
         self.enterContext(patch.object(providers, "_agy_cmd", return_value=["fake-agy"]))
-        self.enterContext(patch.object(providers, "_local_models", return_value=None))
         self.enterContext(patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "0"}))
         self.enterContext(patch("aesop_studio.openai_api.key_present", return_value=False))
         self.enterContext(patch("aesop_studio.perplexity_api.key_present", return_value=False))

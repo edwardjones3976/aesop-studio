@@ -237,7 +237,7 @@ def run_both(store: Store, svc, project_id: str, lane_a: str, lane_b: str,
 
     prompt = demo_prompt(demo_id, text)
     # Create both conversations and preflight contexts before any provider dispatch so a
-    # director-prompt (or similar) refusal cannot leave the other lane orphaned mid-send.
+    # refusal cannot leave the other lane orphaned mid-send.
     convs: dict[str, dict] = {}
     for side, rid, _route in checks:
         convs[side] = svc.new_conversation(project_id, title=f"Arena {side.upper()} · {demo_id}")
