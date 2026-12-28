@@ -1,4 +1,5 @@
 """Build + review: one automatic review per build, owner-gated fixes, bounded rounds (simulated routes)."""
+import io
 import json
 import os
 import shutil
@@ -600,6 +601,37 @@ class TestLongReviews(unittest.TestCase):
             (self.root / name).write_text(text, encoding="utf-8")
         _, files, named, _ = team._change_files(str(self.root), {"added": ["a.json", "a_gen.py", "b.py", "k.ptx"]})
         self.assertEqual(([f for f, _ in files], named), (["b.py", "a.json", "a_gen.py"], ["k.ptx (generated)"]))
+
+    def test_a_refused_or_failed_review_leaves_a_record(self):
+        """On 2026-12-28 three reviews were refused, and nothing said so once the next one had started."""
+        from aesop_studio import plan
+        self.store.x("INSERT INTO projects(id,name,root,created,updated) VALUES('p','P',?,0,0)", (str(self.root),))
+        self.project["transfer_policy"]["antigravity"] = False
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE))
+        self.assertEqual((r["state"], sup.turns), ("BLOCKED", []))
+        self.assertRegex(err.getvalue(), r"^\d{4}-.*review of b by antigravity: BLOCKED; sending project files to Antigravity is off")
+        self.assertIn("Antigravity did not review a build (sending project files", str(plan.activity(self.store, "p")))
+        # asking again keeps what happened before
+        self.project["transfer_policy"]["antigravity"] = True
+        with patch.object(team, "watch"):
+            r = team.retry(self.store, sup, None, "b", "antigravity")
+        self.assertEqual([(x["reviewer"], x["state"]) for x in r["earlier"]], [("antigravity", "BLOCKED")])
+        self.assertIn("is off for this project", r["earlier"][0]["note"])
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            team.run_review(self.store, FakeReviewer(self.build, lambda p, n: ("FAILED", "exit code 1: quota reached")),
+                            type("Svc", (), {"project": lambda _, pid: self.project})(), "b")
+        self.assertRegex(err.getvalue(), "by antigravity: FAILED, 0 of .* parts; review turn failed: exit code 1: quota")
+
+    def test_a_failed_task_is_in_the_log_without_secrets(self):
+        providers.refresh(self.store)
+        sup = Supervisor(self.store)
+        project = Services(self.store, sup).create_project("P", str(self.root), "simulated")
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            t = team._wait(sup, sup.create(project, "simulated", "FAIL", mode="chat", timeout=30))
+            sup._end(t["id"], "FAILED", None, None, error="key sk-abcdefghijklmnopqrstuvwx\nx")
+        self.assertIn(f"task {t['id']} (simulated) ended FAILED: exit code 3", err.getvalue())
+        self.assertNotIn("sk-abc", err.getvalue())
 
     def test_a_used_up_quota_is_not_tried_again(self):
         r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: Individual quota reached"))

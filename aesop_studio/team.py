@@ -22,7 +22,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 from . import local_brain_client, providers, testrun
-from .security import redact
+from .security import log, redact
 from .tasks import BUILD_TIMEOUT, TERMINAL, _is_link
 
 PROMPT_CHARS = 56_000   # one review turn, for a reviewer without a limit of its own
@@ -395,7 +395,11 @@ def run_review(store, sup, svc, build_tid: str) -> dict:
             return get(store, build_tid) or {}
         _reviewing.add(me)
     try:
-        return _run_review(store, sup, svc, build_tid, lambda: me in _stops)
+        waiting = (get(store, build_tid) or {}).get("state") == "WAITING_FOR_BUILD"
+        rec = _run_review(store, sup, svc, build_tid, lambda: me in _stops)
+        if waiting:
+            _record(store, sup, build_tid, rec)
+        return rec
     finally:
         with _review_lock:
             _reviewing.discard(me)
@@ -415,7 +419,7 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     reviewer = rec["reviewer"]
     if not (project.get("transfer_policy") or {}).get(reviewer):
         rec.update(state="BLOCKED", note=f"sending project files to {providers.display_name(reviewer)} is off for this "
-                                         "project; allow it, then press Review again")
+                                         "project; allow it, then press Review again", ended=time.time())
         _put(store, build_tid, rec)
         return rec
     try:
@@ -502,9 +506,19 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     save()
     if not pause:
         _drop_work(store, build_tid)
-    store.event("team_review", project["id"], build_task=build_tid, reviewer=reviewer, state=rec["state"],
-                verdict=rec.get("verdict"))
     return rec
+
+
+def _record(store, sup, build_tid: str, rec: dict) -> None:
+    """Every review leaves an event and a log line, also one that was refused: the next review replaces its result."""
+    store.event("team_review", (sup.get(build_tid) or {}).get("project_id"), build_task=build_tid,
+                reviewer=rec.get("reviewer"), state=rec["state"], verdict=rec.get("verdict"), note=rec.get("note"),
+                parts=rec.get("parts"), parts_done=rec.get("parts_done"), left_out=rec.get("left_out"))
+    log(f"review of {build_tid} by {rec.get('reviewer')}: {rec['state']}"
+        + (f", {rec['verdict']}" if rec.get("verdict") else "")
+        + (f", {rec['parts_done']} of {rec['parts']} parts" if rec.get("parts") else "")
+        + (f"; {rec['note']}" if rec.get("note") else "")
+        + (f"; could not read {', '.join(rec['left_out'][:5])}" if rec.get("left_out") else ""))
 
 
 def run_tests(store, sup, svc, build_tid: str) -> dict:
@@ -552,6 +566,7 @@ def watch(store, sup, svc, build_tid: str) -> None:
             rec = get(store, build_tid) or {}
             rec.update(state="FAILED", note=f"review could not run: {type(e).__name__}: {redact(str(e))[:200]}")
             _put(store, build_tid, rec)
+            _record(store, sup, build_tid, rec)
     threading.Thread(target=go, daemon=True).start()
 
 
@@ -584,6 +599,9 @@ def retry(store, sup, svc, build_tid: str, reviewer: str | None = None, go_on: b
         _put(store, build_tid, rec)
         watch(store, sup, svc, build_tid)
         return rec
+    if rec.get("state") in ("DONE", "FAILED", "BLOCKED", "SKIPPED") and rec.get("reviewer"):
+        past = {k: rec.get(k) for k in ("reviewer", "state", "verdict", "note", "summary", "ended")}
+        rec["earlier"] = [*(rec.get("earlier") or []), past][-20:]
     if rec.get("state") == "DONE":  # the files may have changed since, so the old test result no longer counts
         rec["tests"] = {"state": "WAITING"}
     rec.update(state="WAITING_FOR_BUILD", reviewer=reviewer or rec.get("reviewer"), note=None, verdict=None,

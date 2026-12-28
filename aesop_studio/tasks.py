@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 from . import ledger, openai_api, perplexity_api, providers, winjob
-from .security import redact, validate_root
+from .security import log, redact, validate_root
 from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
@@ -391,6 +391,8 @@ class Supervisor:
         if lid:
             ledger.settle(self.store, lid, billed)
         self._set(tid, state, ended=time.time(), **fields)
+        if state not in ("COMPLETED", "CANCELLED"):  # the page's request was answered long ago, so nothing else says it
+            log(f"task {tid} ({(self.get(tid) or {}).get('provider')}) ended {state}: {str(fields.get('error') or '')[:300]}")
 
     def final(self, task_id: str) -> dict | None:
         """The task that finally answers a request: follows an automatic transient-error retry (at most 2 hops)."""

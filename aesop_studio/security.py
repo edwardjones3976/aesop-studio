@@ -9,7 +9,9 @@ import os
 import re
 import socket
 import stat
+import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -455,3 +457,11 @@ def safe_fetch(url: str, allow_hosts: set[str] | None = None, max_redirects: int
             charset = m.group(1)
         return url, ctype, body.decode(charset, errors="replace")
     raise FetchError("too many redirects")
+
+
+def log(text: str) -> None:
+    """One dated line in the server log, without secrets. A full disk or a missing log never stops the work."""
+    try:
+        sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(redact(text).split()) + "\n")
+    except (OSError, ValueError, AttributeError):
+        pass

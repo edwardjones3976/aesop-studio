@@ -3325,6 +3325,10 @@ function reviewPanel(tid, box, openTask, rv) {
       h("div", { class: "row" }, icon(ok ? "check" : bad ? "alert" : "terminal", "sm"), h("span", {}, line), again),
       x.output ? h("details", {}, h("summary", {}, "Test output"), h("pre", { class: "out" }, x.output)) : null);
   };
+  const earlier = (r) => (r.earlier || []).length ? h("details", {}, h("summary", {}, `Earlier reviews (${r.earlier.length})`),
+    h("ul", {}, ...r.earlier.slice().reverse().map((x) => h("li", { class: "faint" },
+      `${routeName(x.reviewer)}${x.ended ? ", " + new Date(x.ended * 1000).toLocaleString() : ""}: `
+      + [x.state === "DONE" ? (x.note ? "Review incomplete" : (RV_LABEL[x.verdict] || RV_LABEL.unclear)[0]) : x.state === "BLOCKED" ? "Not sent" : x.state === "SKIPPED" ? "Skipped" : "Failed", x.note || x.summary].filter(Boolean).join(". "))))) : null;
   const draw = (r, t) => {
     const who = r.reviewer ? routeName(r.reviewer) : "The reviewer";
     const head = h("div", { class: "rvhead" }, icon("users"), h("h4", {}, "Second opinion"), r.round > 1 ? h("span", { class: "faint" }, `round ${r.round} of ${(rv && rv.max_rounds) || 3}`) : null);
@@ -3358,7 +3362,7 @@ function reviewPanel(tid, box, openTask, rv) {
         await api("POST", `/api/tasks/${tid}/review`, { reviewer: r.reviewer }); sig = ""; tick();
       }, "sm") : null;
       put(head, tv, h("div", { class: "note " + (r.state === "SKIPPED" ? "" : "bad") }, icon(r.state === "SKIPPED" ? "info" : "alert"), h("span", {}, r.note || r.state.toLowerCase())),
-        h("div", { class: "row" }, fix, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null));
+        h("div", { class: "row" }, fix, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null), earlier(r));
       return;
     }
     const partial = r.verdict === "unclear" && (r.note || (r.left_out || []).length);
@@ -3401,7 +3405,7 @@ function reviewPanel(tid, box, openTask, rv) {
       }, "sm", "eye") : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
         r.saved ? h("span", { class: "faint" }, r.saved.state === "SAVED"
           ? `Saved ${r.saved.files} file${r.saved.files === 1 ? "" : "s"} on this PC, branch ${r.saved.branch} (${r.saved.commit.slice(0, 7)}). Nothing was uploaded.` : `Accepted: ${r.saved.note}.`) : null,
-        last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null));
+        last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null), earlier(r));
   };
   tick();
 }
