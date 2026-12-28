@@ -4,7 +4,7 @@ Lanes are discovered live, not taken from a fixed list:
   1. every route in Studio's own capability registry (providers.cached),
   2. every documented lane whose official launcher is found on this machine (PATH or known install dirs),
   3. every provider credential registered in the owner's DPAPI provider store (file *names* only).
-The seven documented lanes in DOCUMENTED_EXAMPLE are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
+The documented lanes in DOCUMENTED_EXAMPLE are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
 and anything discovered beyond them is listed too.
 """
 from __future__ import annotations
