@@ -633,6 +633,31 @@ class TestLongReviews(unittest.TestCase):
         self.assertIn(f"task {t['id']} (simulated) ended FAILED: exit code 3", err.getvalue())
         self.assertNotIn("sk-abc", err.getvalue())
 
+    def test_a_long_task_is_not_cut_in_silence(self):
+        self.build["prompt"] = "word " * 1500 + "THE END"
+        r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE), "claude")
+        self.assertIsNone(r["task_cut"])
+        self.assertTrue(all("THE END" in p for p in sup.turns))
+        r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE), "local-brain")
+        self.assertEqual(r["task_cut"][1], 7507)
+        self.assertTrue(all("[cut here for length]" in p for p in sup.turns))
+        self.assertGreater(r["task_cut"][0], 2000)
+
+    def test_fixes_go_back_with_the_whole_task_and_note(self):
+        from aesop_studio.local_builder import MAX_TASK
+        svc = type("Svc", (), {"project": lambda _, pid: self.project})()
+        issue = {"file": "a.py", "line": 1, "severity": "high", "problem": "p", "fix": "f"}
+        self.build["prompt"] = "word " * 1500 + "THE END"
+        for builder in ("codex", "local-brain"):
+            self.build["provider"] = builder
+            team._put(self.store, "b", {"build_task": "b", "reviewer": "claude", "state": "DONE", "round": 1, "issues": [issue]})
+            sup = FakeReviewer(self.build, lambda p, n: ("COMPLETED", "ok"))
+            team.send_fixes(self.store, sup, svc, "b", None, "note " * (600 if builder == "codex" else 20) + "NOTE END")
+            self.assertIn("NOTE END", sup.turns[0])
+            self.assertEqual("THE END" in sup.turns[0], builder == "codex")
+            self.assertEqual("[cut here for length]" in sup.turns[0], builder == "local-brain")
+        self.assertLessEqual(len(sup.turns[0]), MAX_TASK)
+
     def test_a_used_up_quota_is_not_tried_again(self):
         r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: Individual quota reached"))
         self.assertEqual((r["state"], len(sup.turns)), ("FAILED", 1))

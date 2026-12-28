@@ -215,16 +215,19 @@ def _tests_text(t: dict | None, room: int = 3000) -> str:
             f"\nTest output (tail):\n{(t.get('output') or '')[-room:]}")
 
 
+CUT = "\n[cut here for length]"
+
+
 def _cut(text: str, room: int) -> str:
-    return text if len(text) <= room else text[:room] + "\n[cut here for length]"
+    return text if len(text) <= room else text[:room] + CUT
 
 
-def _frame(project, build, middle, room) -> str:
+def _frame(project, build, middle, task_room) -> str:
     """What every review turn has around its own text. Local Brain recognizes it by its first words."""
     return (
         f"{local_brain_client.REVIEW} ({providers.display_name(build['provider'])}) just made in the project "
         f"'{project['name']}'. You cannot edit anything; your review goes to the owner, who decides what happens next.\n\n"
-        f"The task it was given:\n{_cut(build['prompt'], min(4000, room // 5))}\n\n{middle}\n\n"
+        f"The task it was given:\n{_cut(build['prompt'], task_room)}\n\n{middle}\n\n"
         "Review for correctness, bugs, security problems, missing pieces of the task, and anything that would break. "
         "Ignore style nits. Report only what the text above shows: never report a guess about a file or a part you "
         "were not shown. Return ONLY JSON: {\"verdict\": \"approve\" or \"changes\", \"summary\": \"<two sentences>\", "
@@ -245,6 +248,7 @@ class _Turns:
             if self.first >= self.limit // 4 or self.room < 1000:
                 break
             self.room //= 2
+        self.task_shown = self.room // 5  # characters of the owner's task that the reviewer gets to see
 
     def size(self, text: str) -> int:
         return providers.prompt_size(self.reviewer, text)
@@ -264,22 +268,24 @@ class _Turns:
             about += (f"The change is too long for one turn, so this is part {number} of {of}; the other parts are "
                       "reviewed separately. Judge only what you see here, and don't report something as missing because it "
                       f"may be in another part. All changed files: {_cut(', '.join(self.names), self.room // 24)}\n\n")
-        return redact(_frame(self.project, self.build, f"{about}The change ({self.kind}):\n{change}", self.room))
+        return redact(_frame(self.project, self.build, f"{about}The change ({self.kind}):\n{change}",
+                             self.room // 5))
 
     def whole(self, replies: list[dict]) -> str:
         """The last turn of a review in parts: what no single part can show."""
         room = self.room
         while True:
-            each = max(40, room // 3 // len(replies))
+            each = max(40, room // 4 // len(replies))
             notes = "\n".join(f"{n}. {_cut(r['summary'], each)}" for n, r in enumerate(replies, 1))
             found = "\n".join(f"- [{i['severity']}] {i['file']}: {_cut(i['problem'], 200)}" for i in _issues(replies))
             text = redact(_frame(self.project, self.build, (
                 f"{self._about(room)}All changed files: {_cut(', '.join(self.names), room // 12)}\n\n"
                 f"The change was too long for one turn, so you reviewed it in {len(replies)} parts. Your notes on the parts:\n"
-                f"{_cut(notes, room // 3)}\n\nProblems already reported:\n{_cut(found, room // 8) or 'none'}\n\n"
+                f"{_cut(notes, room // 4)}\n\nProblems already reported:\n{_cut(found, room // 8) or 'none'}\n\n"
                 "Now judge the change as a whole. Report only what the parts could not show: pieces of the task that are "
-                "missing everywhere, and parts that contradict each other. Don't repeat problems already reported."), room))
+                "missing everywhere, and parts that contradict each other. Don't repeat problems already reported."), room // 3))
             if self.fits(text) or room < 500:
+                self.task_shown = max(self.task_shown, room // 3)
                 return text
             room = room * 3 // 4
 
@@ -498,6 +504,8 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
             failed[n], in_a_row = str(reply)[:300], in_a_row + 1
             if in_a_row > 1 or slow > 1:
                 pause = failed[n]
+    task = len(build["prompt"])
+    rec["task_cut"] = [turns.task_shown, task] if turns.task_shown < task else None
     if any(replies):
         rec.update(state="DONE", ended=time.time(), note=pause, can_continue=bool(pause),
                    **_merge(replies, final, whole=not unread and not pause))
@@ -605,7 +613,7 @@ def retry(store, sup, svc, build_tid: str, reviewer: str | None = None, go_on: b
     if rec.get("state") == "DONE":  # the files may have changed since, so the old test result no longer counts
         rec["tests"] = {"state": "WAITING"}
     rec.update(state="WAITING_FOR_BUILD", reviewer=reviewer or rec.get("reviewer"), note=None, verdict=None,
-               summary=None, issues=None, parts=None, parts_done=None, left_out=None, named_only=None, can_continue=False)
+               summary=None, issues=None, parts=None, parts_done=None, left_out=None, named_only=None, task_cut=None, can_continue=False)
     if not rec["reviewer"]:
         raise ValueError("choose a reviewer")
     _drop_work(store, build_tid)
@@ -643,15 +651,17 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
              + (f" Fix: {i['fix']}" if i.get("fix") else "") for i in issues]
     opening = "Follow-up to your earlier task in this project:\n"
     points = (f"\n\nA reviewer ({providers.display_name(rec['reviewer'])}) checked your change and the owner asks you to fix "
-              "these points:\n" + "\n".join(lines) + (f"\n\nOwner note: {note.strip()[:2000]}" if note.strip() else "")
+              "these points:\n" + "\n".join(lines) + (f"\n\nOwner note: {note.strip()}" if note.strip() else "")
               + "\n\nFix only these points; keep everything else as it is. Summarize what you changed.")
-    room = 3000
+    earlier = build["prompt"]
     if build["provider"] == "local-brain":  # it takes short tasks only: the points stay whole, the earlier task gives way
         from .local_builder import MAX_TASK
-        room = min(room, MAX_TASK - len(opening) - len(points))
-        if room < min(200, len(build["prompt"])):
+        room = MAX_TASK - len(opening) - len(points)
+        if room < min(200, len(earlier)):
             raise ValueError("these points are too long for Local Brain in one go; pick fewer, or shorten your note")
-    prompt = opening + build["prompt"][:room] + points
+        if len(earlier) > room:
+            earlier = _cut(earlier, room - len(CUT))
+    prompt = opening + earlier + points
     tid = sup.create(project, build["provider"], prompt, mode="agent", timeout=BUILD_TIMEOUT)
     nxt = plan(store, tid, rec["reviewer"], rec.get("round", 1) + 1, parent=build_tid)
     if sup.get(tid)["state"] not in TERMINAL:

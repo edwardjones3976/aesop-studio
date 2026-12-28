@@ -3391,6 +3391,7 @@ function reviewPanel(tid, box, openTask, rv) {
     const gaps = [
       r.note ? `This review is not finished: ${who} did ${r.parts_done} of ${r.parts} parts${r.parts > 1 && r.parts_done === r.parts ? ", but not the last look at the whole change" : ""}. Reason: ${r.note}. Finished parts are kept.` : "",
       (r.left_out || []).length ? `Studio could not give these files to ${who}, so check them yourself: ${some(r.left_out)}.` : "",
+      r.task_cut ? `Your task is ${r.task_cut[1].toLocaleString()} characters long, and ${who} could only be shown the first ${r.task_cut[0].toLocaleString()}.` : "",
       (r.named_only || []).length ? `Named to the reviewer without their contents: ${some(r.named_only)}.` : ""].filter(Boolean);
     const reviewText = () => [`${lbl} by ${who}`, r.summary, ...gaps, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
     put(head, tv,
