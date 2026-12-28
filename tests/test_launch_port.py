@@ -226,7 +226,7 @@ class TestMakeServerFallback(unittest.TestCase):
             logs.append(log.read_text(encoding="utf-8"))
             if run == 1:  # what a wanted stop does
                 (data_dir / "server.running").unlink()
-        told = ["The last run was not stopped by the owner: started 2" in text for text in logs]
+        told = ["The last run ended without Studio's own stop: started 2" in text for text in logs]
         self.assertEqual(told, [False, True, False], logs)
 
     def test_cli_startup_clears_stale_relogin_request(self):

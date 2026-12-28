@@ -1151,14 +1151,15 @@ def make_server(data_dir: str, port: int, tries: int = 1, fallback_ephemeral: bo
 
 
 def note_start(data: Path, store) -> Path:
-    """Write server.running, which only a wanted stop removes. When it is still there, the last run ended by a crash, a
-    forced close or a PC that went down: say so in the log and the events, or nobody could tell afterwards."""
+    """Write server.running, which only a wanted stop removes. When it is still there, the last run ended some other
+    way. Windows shutting down normally is one of them, so the words must not claim a crash."""
     running, stamp = data / "server.running", "%Y-%m-%d %H:%M:%S"
     try:
         began = running.read_text(encoding="utf-8").strip()[:40]
         seen = time.strftime(stamp, time.localtime(running.stat().st_mtime))
-        Handler._log(f"The last run was not stopped by the owner: started {began}, last seen running {seen}.\n")
-        store.event("studio_ended_unexpectedly", None, started=began, last_seen=seen)
+        Handler._log(f"The last run ended without Studio's own stop: started {began}, last seen running {seen}. "
+                     "Windows shutting down or restarting, a power loss, a forced close and a crash all look like this.\n")
+        store.event("studio_ended_without_stop", None, started=began, last_seen=seen)
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:
