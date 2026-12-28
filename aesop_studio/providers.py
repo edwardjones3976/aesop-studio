@@ -110,7 +110,10 @@ def model_catalog(store: Store, rid: str, *, refresh: bool = False) -> list[str]
     preferred = json.loads(pref["v"]) if pref else MODEL_PREFERENCES[rid]
     if not isinstance(preferred, list) or not all(isinstance(m, str) for m in preferred):
         raise RuntimeError(f"invalid model preferences for {rid}")
-    return list(dict.fromkeys(m for m in preferred + catalog["models"] if m in catalog["models"]))
+    # Google renames its models, so the preferred names may all be gone. What is left keeps the CLI's own order, with
+    # the plan's Gemini models before the other makers' models, which have a smaller quota of their own.
+    rest = sorted(catalog["models"], key=lambda m: not m.startswith("gemini-"))
+    return list(dict.fromkeys(m for m in preferred + rest if m in catalog["models"]))
 
 
 def available_models(store: Store, rid: str, requested: str | None = None) -> list[str]:
@@ -221,6 +224,17 @@ def reverify_once(store) -> list[str]:
     if done:
         refresh(store)
     return done
+
+
+def reverify(store) -> dict[str, dict]:
+    """The owner's Re-verify button: probe every route, then send one test message on each route whose last live check
+    failed or expired, or it would keep showing that old result. A route never verified still waits for Verify."""
+    routes = refresh(store)
+    due = [rid for rid in sorted(LIVE_VERIFY_ROUTES)
+           if routes.get(rid, {}).get("next_step") == "verify" and _live_verification(store, rid)]
+    for rid in due:
+        verify_live(store, rid)
+    return refresh(store) if due else routes
 
 
 _QUOTA_LINE = re.compile(r"limit|quota|usage|429|exhaust", re.IGNORECASE)
@@ -511,6 +525,39 @@ def _cursor_signed_in(code: int, out: str) -> tuple[bool | None, bool]:
     if any(n in low for n in _SIGNED_OUT):
         return False, False
     return code == 0 and "logged in" in low, False
+
+
+CURSOR_SIGN_IN = ("Cursor is signed out on this PC. Open a terminal, run `cursor-agent login`, and finish the sign-in in "
+                  "your browser. Then try again.")
+_SIGN_IN_FAULT = re.compile(r"authentication required|not logged in|(cursor-)?agent login", re.IGNORECASE)
+
+
+def sign_in_fault(rid: str, diag: str) -> bool:
+    """True when a failed Cursor run says that nobody is signed in. `diag` is the CLI's own error, never an answer."""
+    return rid == "cursor" and bool(_SIGN_IN_FAULT.search(diag or ""))
+
+
+def mark_signed_out(store: Store, rid: str) -> None:
+    """A run found the sign-in gone, so stop offering the route as ready. Its verification record stays: after a new
+    sign-in the route is ready again without another test message."""
+    with _REFRESH_LOCK:
+        path = f'$."{rid}"'
+        store.x("UPDATE kv SET v=json_set(v, ?, 'AUTH_REQUIRED', ?, 'not_signed_in', ?, 'login', ?, ?) "
+                "WHERE k='routes' AND json_extract(v, ?) IS NOT NULL",
+                (path + ".state", path + ".auth_status", path + ".next_step", path + ".evidence", CURSOR_SIGN_IN, path))
+    store.event("route_signed_out", None, route=rid)
+
+
+def recheck_sign_in(store: Store, rid: str) -> dict | None:
+    """The cached route. If it waits for a Cursor sign-in, look whether that has happened by now (no model call)."""
+    route = cached(store).get(rid)
+    if rid != "cursor" or not route or route["state"] != "AUTH_REQUIRED" or os.environ.get("AESOP_PROBE_OFFLINE") == "1":
+        return route
+    cmd = _cursor_cmd()
+    if cmd and _cursor_signed_in(*_run(cmd + ["status"], timeout=40))[0]:
+        refresh(store)
+        route = cached(store).get(rid)
+    return route
 
 
 def probe(store=None) -> dict[str, dict]:

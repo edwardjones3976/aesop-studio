@@ -6,6 +6,7 @@ no verified in-app conversation adapter" when its 7-day live verification had si
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -15,7 +16,7 @@ from unittest import mock
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import lanes, providers, roundtable  # noqa: E402
+from aesop_studio import arena, lanes, providers, roundtable  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
 from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
@@ -217,6 +218,70 @@ class TestTaskKeepsBlobInStep(Base):
         self.assertEqual(r["last_verified_at"], rec["at"])
         self.assertIn("successful request", r["evidence"])
         self.assertEqual(rec["source"], "task")
+
+
+class TestCursorSignedOut(Base):
+    FAULT = "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable"
+
+    def ready(self):
+        self.record("cursor", True, 3600, detail="reply matched")
+        self.seed_routes(state="READY_INCLUDED", auth_status="signed_in", next_step=None, supported_modes=["chat"],
+                         billing_basis="subscription_included")
+
+    def run_cursor(self):
+        argv = [sys.executable, "-c", f"import sys; sys.stdin.read(); sys.exit({self.FAULT!r})"]
+        with mock.patch.object(providers, "build_argv", lambda *a, **k: argv):
+            tid = self.sup.create(self.p, "cursor", "hello", mode="chat")
+            end = time.time() + 40
+            while self.sup.get(tid)["state"] not in TERMINAL and time.time() < end:
+                time.sleep(0.1)
+        return self.sup.get(tid)
+
+    def test_a_signed_out_run_says_what_to_do_and_parks_the_route(self):
+        self.ready()
+        t = self.run_cursor()
+        self.assertEqual((t["state"], t["error"]), ("FAILED", providers.CURSOR_SIGN_IN))
+        r = providers.cached(self.store)["cursor"]
+        self.assertEqual((r["state"], r["next_step"]), ("AUTH_REQUIRED", "login"))
+        self.assertEqual(self.run_cursor()["state"], "BLOCKED_OWNER")  # not sent again
+        with self.assertRaisesRegex(ValueError, "^lane b: Cursor is signed out"):
+            arena.run_both(self.store, self.svc, self.p["id"], "simulated", "cursor", "alpine")
+        self.assertEqual(self.probe_cursor()["state"], "READY_INCLUDED")  # signed in again: no new test message
+
+    def test_chat_says_how_to_sign_in_and_retry_works_after_it(self):
+        self.ready()
+        providers.mark_signed_out(self.store, "cursor")
+        cid = self.svc.new_conversation(self.p["id"])["id"]
+        mid = self.svc.send(self.p["id"], cid, "hello", [], "cursor")["message_id"]
+        answer = lambda: next(m for m in self.svc.messages(self.p["id"], cid) if m["id"] == mid)  # noqa: E731
+        self.assertEqual((answer()["status"], answer()["content"]), ("failed", "Not sent: " + providers.CURSOR_SIGN_IN))
+        argv = [sys.executable, "-c", "import sys; sys.stdin.read(); print('hi there')"]
+        with mock.patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "0"}), \
+                mock.patch.object(providers, "_cursor_cmd", lambda: ["node", "index.js"]), \
+                mock.patch.object(providers, "refresh", side_effect=lambda s: self.ready()), \
+                mock.patch.object(providers, "_run", lambda *a, **k: (0, "Logged in as someone")), \
+                mock.patch.object(providers, "build_argv", lambda *a, **k: argv):
+            self.svc.redo(self.p["id"], cid, mid)
+            end = time.time() + 40
+            while answer()["status"] == "submitted" and time.time() < end:
+                time.sleep(0.1)
+        self.assertEqual((answer()["status"], answer()["content"]), ("generated", "hi there"))
+
+    def test_other_failures_and_other_routes_do_not_park(self):
+        self.assertFalse(providers.sign_in_fault("cursor", "You've hit your usage limit"))
+        self.assertFalse(providers.sign_in_fault("codex", self.FAULT))
+
+    def test_the_next_run_notices_a_new_sign_in_by_itself(self):
+        self.ready()
+        providers.mark_signed_out(self.store, "cursor")
+        with mock.patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "0"}), \
+                mock.patch.object(providers, "_cursor_cmd", lambda: ["node", "index.js"]), \
+                mock.patch.object(providers, "refresh", side_effect=lambda s: self.ready()) as refresh:
+            with mock.patch.object(providers, "_run", lambda *a, **k: (0, "Not logged in")):
+                self.assertEqual(providers.recheck_sign_in(self.store, "cursor")["state"], "AUTH_REQUIRED")
+                refresh.assert_not_called()
+            with mock.patch.object(providers, "_run", lambda *a, **k: (0, "Logged in as someone")):
+                self.assertEqual(providers.recheck_sign_in(self.store, "cursor")["state"], "READY_INCLUDED")
 
 
 if __name__ == "__main__":

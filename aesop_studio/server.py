@@ -404,6 +404,11 @@ class Handler(BaseHTTPRequestHandler):
     def routes_refresh(self, sess):
         self.json(providers.overlay_spend(self.app.store, providers.refresh(self.app.store)))
 
+    @route("POST", r"/api/routes/reverify")
+    def routes_reverify(self, sess):
+        """The Re-verify button: probe all routes, and test again those whose last live check failed or expired."""
+        self.json(providers.overlay_spend(self.app.store, providers.reverify(self.app.store)))
+
     @route("GET", r"/api/perplexity-orchestrator/models")
     def perplexity_models(self, sess):
         from . import perplexity_api
