@@ -256,6 +256,21 @@ class Builder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside any function"):
             local_builder.merge("X = 1\n", "import math  # (the module\nprint(math)\nX = 2", "m.py")
 
+    def test_an_import_that_is_not_complete_is_refused(self):
+        for name, answer in (("m.py", "from math import (\n    pi\nprint(1)\nX = 2"),
+                             ("m.py", "from math import (\n    pi\nprint(1))\nX = 2"),
+                             ("m.py", "from math import pi, \\\nprint(1)\nX = 2"),
+                             ("m.py", "import math; print(1)\nX = 2"),
+                             ("m.py", "from math import (\n    pi"),
+                             ("m.ts", 'import {\n  a,\nrun();\nconst X = 2;'), ("m.ts", "import {\nconst X = 2;"),
+                             ("m.ts", 'import {\n  a,\nrun()} from "./x.js";\nconst X = 2;')):
+            with self.subTest(answer=answer), self.assertRaisesRegex(ValueError, "import that is not complete"):
+                local_builder.merge("X = 1\n" if name == "m.py" else "const X = 1;\n", answer, name)
+        for name, many, x in (("m.py", "from math import (\n    e,\n\n    pi,\n)", "X = 1"),
+                              ("m.ts", 'import type {\n  a as b, // one\n\n  c,\n} from "./x.js";', "const X = 1;")):
+            old = f"{many}\n\n{x}\n"
+            self.assertEqual(local_builder.merge(old, f"{many}\n\n{x}", name), old)  # not added twice
+
     def test_the_first_import_of_a_file(self):
         use = "import math\n\n\ndef root(n):\n    return math.sqrt(n)"
         old = "def root(n):\n    return n\n\n\nprint(root(4))\n"
