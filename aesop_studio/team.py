@@ -31,9 +31,15 @@ RETRY_WAITS = (5, 30)   # seconds before a failed turn is tried again
 MIN_PART = 1500         # characters; a part this short is not split any further
 TOO_LONG = re.compile(r"too long|too large|WinError 206|characters is refused|takes up to [\d,]+ characters|"
                       r"context (length|window|size)|maximum context", re.I)
-NO_RETRY = re.compile(r"quota|sign.?in|log.?in|logged out|not usable|can't be used", re.I)
+REFUSED = re.compile(r"quota|sign.?in|log.?in|logged out|not usable|can't be used", re.I)  # the next part would fail too
 MAX_FILE_BYTES = 2_000_000
-GENERATED = re.compile(r"(^|/)([^/]+\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|[^/]+\.min\.(js|css)|[^/]+\.map)$", re.I)
+GENERATED = re.compile(r"(^|/)([^/]+\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|"
+                       r"[^/]+\.min\.(js|css)|[^/]+\.map|"
+                       r"[^/]+\.(ptx|ll))$", re.I)
+READ_LAST = re.compile(r"\.(json|csv|tsv|svg|xml|log|txt)$", re.I)  # data; the code is reviewed first
+READ_LAST_CHARS = 60_000
+SAYS_GENERATED = re.compile(r"@generated|(auto-?|automatically )?generated (by|from)\b|do not edit", re.I)
+CONTROL = bytes(set(range(32)) - set(b"\t\n\r\f\x1b"))
 MAX_ROUNDS = 3
 REVIEW_TIMEOUT = 300
 NOT_REVIEWERS = {"firecrawl"}
@@ -84,11 +90,29 @@ def _read(root: str, f: str) -> tuple[str, str]:
             raw = fh.read(MAX_FILE_BYTES + 1)
     except OSError as e:  # e.g. a sandbox-owned file this Windows user cannot open
         return "", f"Studio could not read it: {type(e).__name__}"
-    if b"\0" in raw[:8000]:
+    if len(raw) > MAX_FILE_BYTES and not _is_text(raw):
         return "", "not text"
     if len(raw) > MAX_FILE_BYTES:
         return "", "very large"
-    return raw.decode("utf-8", "replace").replace("\r\n", "\n"), ""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):  # how Windows PowerShell saves text
+        return raw.decode("utf-16", "replace").replace("\r\n", "\n"), ""
+    if not _is_text(raw):
+        return "", "not text"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", "replace")
+    return text.replace("\r\n", "\n"), ""
+
+
+def _is_text(raw: bytes) -> bool:
+    """A stray control character is no reason to skip a file: some compilers end their text output with a null."""
+    return len(raw) - len(raw.translate(None, CONTROL)) <= max(1, len(raw) // 100)
+
+
+def _read_last(file: tuple[str, str]) -> bool:
+    name, body = file
+    return bool(READ_LAST.search(name) or len(body) > READ_LAST_CHARS or SAYS_GENERATED.search(body[:1000]))
 
 
 def _change_files(root: str, changed: dict | None) -> tuple[str, list[tuple[str, str]], list[str], list[str]]:
@@ -125,13 +149,13 @@ def _change_files(root: str, changed: dict | None) -> tuple[str, list[tuple[str,
     except ValueError:
         files, named, unread = [], [], []
     if files or named or unread:
-        return "git diff (uncommitted changes against HEAD)", files, named, unread
+        return "git diff (uncommitted changes against HEAD)", sorted(files, key=_read_last), named, unread
     for f in (changed or {}).get("added", []) + (changed or {}).get("modified", []):
         add(f, *_read(root, f))
     removed = (changed or {}).get("removed", [])
     if removed:
         files.append(("Removed files", "\n".join(removed)))
-    return "changed files (no git history: current contents only, no before/after)", files, named, unread
+    return "changed files (no git history: current contents only, no before/after)", sorted(files, key=_read_last), named, unread
 
 
 def _split(files: list[tuple[str, str]], first: int, rest: int, size) -> list[str]:
@@ -170,6 +194,12 @@ def _halves(text: str) -> list[str] | None:
     heads = re.findall(r"^=== (.+?)(?: \(a long file, .*\)| \(continued\))? ===$", text[:cut], re.M)
     again = f"=== {heads[-1]} (continued) ===\n" if heads and not text[cut:].startswith("=== ") else ""
     return [text[:cut], again + text[cut:]]
+
+
+def _names(part: str) -> str:
+    """The files in a part, for a message."""
+    names = list(dict.fromkeys(re.findall(r"^=== (.+?)(?: \(a long file, .*\)| \(continued\))? ===$", part, re.M)))
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
 def _tests_text(t: dict | None, room: int = 3000) -> str:
@@ -278,15 +308,15 @@ def _issues(replies: list[dict]) -> list[dict]:
     return sorted(found.values(), key=lambda i: ("high", "medium", "low").index(i["severity"]))
 
 
-def _merge(replies: list[dict], final: dict | None, whole: bool) -> dict:
+def _merge(replies: list[dict | None], final: dict | None, whole: bool) -> dict:
     """One result from the parts and the last look. It is an approval only when everything was read and approved."""
-    every = replies + ([final] if final else [])
+    every = [r for r in replies if r] + ([final] if final else [])
     verdicts = {r["verdict"] for r in every}
     verdict = "changes" if "changes" in verdicts else "approve" if whole and verdicts == {"approve"} else "unclear"
     if final or len(replies) == 1:
         summary = every[-1]["summary"]
     else:
-        summary = "\n".join(f"Part {n}: {r['summary'][:500]}" for n, r in enumerate(replies, 1))
+        summary = "\n".join(f"Part {n}: {r['summary'][:500]}" for n, r in enumerate(replies, 1) if r)
     return {"verdict": verdict, "summary": summary, "issues": _issues(every)}
 
 
@@ -319,8 +349,8 @@ def _wait(sup, tid: str) -> dict:
 
 
 def _ask(sup, project, reviewer, prompt, metered, started, stopped) -> tuple[str, dict | str]:
-    """One turn, tried again when that can help: ("ok", reply), ("long", why), ("slow", why), ("stopped", "") or
-    ("failed", why). A metered turn is sent once."""
+    """One turn, tried again when that can help: ("ok", reply), ("long", why), ("slow", why), ("stopped", ""),
+    ("refused", why) when no turn would work now, or ("failed", why). A metered turn is sent once."""
     waits, asked_again = [] if metered else list(RETRY_WAITS), metered
     while True:
         if stopped():
@@ -346,8 +376,10 @@ def _ask(sup, project, reviewer, prompt, metered, started, stopped) -> tuple[str
             return "long", why
         if "timed out" in why or "no answer in time" in why:
             return "slow", why
-        if not waits or t["state"] != "FAILED" or NO_RETRY.search(why):
-            return "failed", f"review turn {t['state'].lower()}: {why[:300]}"
+        if REFUSED.search(why) or t["state"] != "FAILED":
+            return "refused", f"review turn {t['state'].lower()}: {why[:300]}"
+        if not waits or "supervisor error" in why:  # Studio could not even send it, and the same text never will be
+            return "failed", f"review turn failed: {why[:300]}"
         end = time.time() + waits.pop(0)
         while time.time() < end and not stopped():
             time.sleep(0.2)
@@ -404,14 +436,15 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     same = hashlib.sha256(json.dumps([reviewer, reviewed, files, named, unread]).encode()).hexdigest()
     work = _load_work(store, build_tid)
     if not work or work["same"] != same:  # else go on where an earlier run stopped
-        work = {"same": same, "parts": _split(files, turns.first, turns.rest, turns.size), "replies": []}
+        work = {"same": same, "parts": _split(files, turns.first, turns.rest, turns.size)}
+        work["replies"] = [None] * len(work["parts"])
         _save_work(store, build_tid, work)
     parts, replies, final = work["parts"], work["replies"], None
     rec.update(state="REVIEWING", started=time.time(), change_kind=kind, change_chars=sum(len(b) for _, b in files),
                reviewed=reviewed, left_out=unread, named_only=named, review_tasks=[], can_continue=False)
 
     def save():  # the owner may have run the tests again meanwhile
-        rec.update(parts=len(parts), parts_done=len(replies), tests=(get(store, build_tid) or rec).get("tests"))
+        rec.update(parts=len(parts), parts_done=sum(map(bool, replies)), tests=(get(store, build_tid) or rec).get("tests"))
         _put(store, build_tid, rec)
 
     def started(tid):
@@ -420,36 +453,46 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
         save()
 
     save()
-    pause, slow, allowed = None, 0, 1 if metered else TURNS_BEFORE_ASKING
-    while not pause and (len(replies) < len(parts) or len(parts) > 1 and not final):
+    pause, slow, failed, in_a_row = None, 0, {}, 0
+    allowed = 1 if metered else TURNS_BEFORE_ASKING
+    while not pause:
+        n = next((i for i, r in enumerate(replies) if not r and i not in failed), None)
+        if n is None and failed:
+            pause = "; ".join(f"part {i + 1} ({_names(parts[i])}): {why}" for i, why in failed.items())
+            break
+        if n is None and (final or len(parts) == 1):
+            break
         if len(rec["review_tasks"]) >= allowed:
             pause = ("this reviewer is paid per turn, so each part waits for your yes" if metered
                      else f"it used {len(rec['review_tasks'])} turns and waits for your yes to use more")
             break
-        n = len(replies)
-        prompt = turns.part(parts[n], n + 1, len(parts)) if n < len(parts) else turns.whole(replies)
+        prompt = turns.whole(replies) if n is None else turns.part(parts[n], n + 1, len(parts))
         how, reply = (_ask(sup, project, reviewer, prompt, metered, started, stopped) if turns.fits(prompt)
                       else ("long", "this part is too long for the reviewer"))
-        if how == "ok":
-            slow = 0
-            if n < len(parts):
-                replies.append(reply)
-                _save_work(store, build_tid, work)
-                save()
-            else:
-                final = reply
+        if how == "ok" and n is None:
+            final = reply
+        elif how == "ok":
+            slow = in_a_row = 0
+            replies[n] = reply
+            _save_work(store, build_tid, work)
+            save()
         elif how == "stopped":
             pause = "you stopped it"
+        elif how == "refused" or n is None:
+            pause = str(reply)
         else:
             slow += how == "slow"
-            smaller = _halves(parts[n]) if how in ("long", "slow") and slow < 2 and n < len(parts) else None
+            smaller = _halves(parts[n]) if how != "failed" and slow < 2 else None
             if smaller:
-                parts[n:n + 1] = smaller
+                parts[n:n + 1], replies[n:n + 1] = smaller, [None, None]
                 _save_work(store, build_tid, work)
                 save()
-            else:
-                pause = reply if how == "failed" else f"review turn failed: {str(reply)[:300]}"
-    if replies:
+                continue
+            # One part that fails must not keep the others from being read. Two in a row look like an outage.
+            failed[n], in_a_row = str(reply)[:300], in_a_row + 1
+            if in_a_row > 1 or slow > 1:
+                pause = failed[n]
+    if any(replies):
         rec.update(state="DONE", ended=time.time(), note=pause, can_continue=bool(pause),
                    **_merge(replies, final, whole=not unread and not pause))
     else:

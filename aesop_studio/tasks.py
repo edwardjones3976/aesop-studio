@@ -15,6 +15,7 @@ import codecs
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -199,6 +200,10 @@ TRANSIENT_MARKERS = ("429", "rate limit", "rate_limit", "overloaded", "503", "50
 AGENT_ACK_STATEMENT = ("Agent tasks run the provider's official CLI as your Windows user. The project folder is its "
                        "working directory, not a sandbox: it can read files outside the folder that you can read. "
                        "Studio records the files it changed inside the folder.")
+
+
+# No command line can hold a null character, and no pipe or database half a character; one of them fails the whole prompt.
+_UNSENDABLE = re.compile("[\0\ud800-\udfff]")
 
 
 def _is_link(path: str) -> bool:
@@ -503,6 +508,7 @@ class Supervisor:
             saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
             if not saved or Path(saved["root"]) != root:
                 raise PermissionError("This workspace does not match the project")
+        prompt = _UNSENDABLE.sub("\ufffd", prompt)
         route = providers.recheck_sign_in(self.store, route_id)
         tid = new_id("task")
         now = time.time()
