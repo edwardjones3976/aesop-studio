@@ -19,4 +19,5 @@ $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($srv.ParentProcessI
 $target = if ($parent -and $parent.CommandLine -match 'aesop_studio') { $parent.ProcessId } else { $srv.ProcessId }
 taskkill /PID $target /T /F | Out-Null
 Write-Host "Stopped Aesop Studio (PID $target)."
-Remove-Item $files -ErrorAction SilentlyContinue
+# server.running goes only on a wanted stop: when it stays, the next start reports that Studio ended unexpectedly.
+Remove-Item ($files + (Join-Path $Data "server.running")) -ErrorAction SilentlyContinue

@@ -90,14 +90,26 @@ class TestLoginApp(unittest.TestCase):
         ended.wait()
         self.assertFalse(login_app._pid_alive(ended.pid))
 
-    def test_a_start_keeps_the_last_five_logs(self):
+    def test_a_start_keeps_the_last_ten_logs(self):
         tmp = self._patch_data()
-        for run in range(1, 8):
+        for run in range(1, 13):
             (tmp / "server.log.err").write_text(f"run {run}", encoding="utf-8")
             (tmp / "server.log").write_text("", encoding="utf-8")  # an empty log is not worth a slot
             login_app.keep_old_logs()
         kept = {p.name: p.read_text(encoding="utf-8") for p in tmp.glob("server.log*") if p.stat().st_size}
-        self.assertEqual(kept, {f"server.log.err.{i}": f"run {8 - i}" for i in range(1, 6)})
+        self.assertEqual(kept, {f"server.log.err.{i}": f"run {13 - i}" for i in range(1, 11)})
+
+    def test_only_a_wanted_stop_removes_the_running_note(self):
+        tmp = self._patch_data()
+        note = tmp / "server.running"
+        note.write_text("2026-12-27 16:11:00", encoding="utf-8")
+        login_app.stop_server()  # nothing runs: the note is about a run that ended by itself
+        self.assertTrue(note.exists())
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        login_app._track_proc(proc, None)
+        login_app.stop_server()
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(note.exists())
 
     def test_studio_pid_cleans_stale_files_and_preserves_owner_data(self):
         tmp = self._patch_data()

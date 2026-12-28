@@ -13,6 +13,9 @@ All notable changes to this repository are documented here. The server uses cale
 
 ## Unreleased
 
+- **Builds get an hour:** A build was ended after 15 minutes, even when it was still working. The limit is now 60 minutes; Cancel still ends it at once.
+- **Studio says when it went down:** If Studio crashed, was closed by force or the PC went down, the next start writes that to the log and to the events, with the time it was last seen running. When Python itself crashes, the log says where. Log lines have a date, requests with a `?` keep their status, and the last ten runs are kept instead of five.
+- **Clearer reasons:** A provider that works but can't do the task no longer reads "not usable: READY_INCLUDED", and a search without internet says so.
 - **Build requests sent in Chat:** A chat runs in a temporary folder and cannot build anything in the project, but neither you nor the provider was told. Your latest message now has "Build this", which puts it in Build without starting it (attached files stay behind, and Studio says so), and the provider is told where such work belongs.
 - **Director routes removed:** The two local Director providers (LM Studio and Ollama) are gone from Providers, Chat, Arena, the roundtables and prompt enhance. No message or task ever used them, and the Director program was retired on 2026-11-09. Local Brain is the local provider. Model files, LM Studio and Ollama are not touched.
 - **Re-verify checks failed providers again:** Antigravity once ran out of quota and then kept showing that failure for days, because Re-verify only asked each CLI for its status. Re-verify now also sends one tiny test message to a CLI provider whose last live check failed or expired. When Google renames its models, Studio still tries the plan's Gemini models before other makers' models.

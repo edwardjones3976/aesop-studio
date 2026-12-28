@@ -375,6 +375,29 @@ class TestHttp(unittest.TestCase):
             self.assertEqual(self.req("GET", "/api/projects", headers=h)[0], 507)
         self.assertEqual(self.req("GET", "/api/projects", headers=h)[0], 200)
 
+    def test_the_log_keeps_the_date_and_status_but_not_what_was_asked(self):
+        import contextlib, io
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.req("GET", "/api/projects?code=hidden-code")
+            self.req("GET", "/api/ping")
+            handler = self.srv.RequestHandlerClass
+            handler.log_message(handler, "code %d, message %s", 400, "Bad request syntax ('GET /login?code=hidden code')")
+        stamp = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d "
+        self.assertRegex(log.getvalue(), stamp + '"GET /api/projects HTTP/1.1" 401 -\n' + stamp + '"GET /api/ping HTTP/1.1" \\d+ -\n')
+        self.assertNotIn("hidden", log.getvalue())
+
+    def test_a_build_gets_an_hour(self):
+        from unittest import mock
+        cookie, csrf = self.login()
+        h = {"Cookie": cookie, "Origin": f"http://127.0.0.1:{self.port}", "X-CSRF-Token": csrf}
+        with tempfile.TemporaryDirectory() as root:
+            _, _, d = self.req("POST", "/api/projects", {"name": "hour", "root": root, "provider": "simulated"}, h)
+            pid = json.loads(d)["id"]
+            with mock.patch.object(self.srv.app.sup, "create", side_effect=ValueError("seen")) as create:
+                self.req("POST", f"/api/projects/{pid}/tasks", {"prompt": "x"}, h)
+        self.assertEqual(create.call_args.kwargs["timeout"], 3600)
+
     def test_ac08_listener_loopback_only(self):
         self.assertEqual(self.srv.server_address[0], "127.0.0.1")
 

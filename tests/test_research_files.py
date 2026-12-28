@@ -1,9 +1,11 @@
 """Firecrawl chat route (network mocked) and file/folder attachments in chat."""
 import os
 import shutil
+import socket
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +45,20 @@ class Base(unittest.TestCase):
         while self.sup.get(tid)["state"] not in TERMINAL and time.time() < end:
             time.sleep(0.05)
         return self.sup.get(tid)
+
+
+class TestReasons(Base):
+    def test_no_internet_is_said_in_words(self):
+        gone = urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+        with mock.patch.object(researcher.urllib.request, "urlopen", side_effect=gone), \
+                self.assertRaisesRegex(RuntimeError, "can't find api.firecrawl.dev; check this PC's internet"):
+            researcher._post("https://api.firecrawl.dev/v2/search", {}, "k")
+
+    def test_a_ready_provider_is_not_called_unusable_because_it_is_ready(self):
+        route = {"id": "x", "state": "READY_INCLUDED", "supported_modes": ["chat"]}
+        with mock.patch.object(providers, "cached", return_value={"x": route}):
+            t = self.sup.get(self.sup.create(self.p, "x", "build it", mode="agent"))
+        self.assertEqual((t["state"], t["error"]), ("BLOCKED_OWNER", "route x can't be used for agent"))
 
 
 class TestResearchRoutes(Base):

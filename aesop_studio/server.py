@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import faulthandler
 import hmac
 import json
 import mimetypes
@@ -46,7 +47,7 @@ from .services import Conflict, Services
 from .sessions import SESSION_DAYS, Sessions
 from .store import Store
 from . import tasks as tasks_mod
-from .tasks import Supervisor
+from .tasks import BUILD_TIMEOUT, Supervisor
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 HOST = "127.0.0.1"
@@ -151,7 +152,9 @@ class Handler(BaseHTTPRequestHandler):
             self.app.store.close_thread()
 
     def log_message(self, fmt, *args):
-        self._log("%s %s\n" % (time.strftime("%H:%M:%S"), redact(fmt % args).split("?")[0]))
+        # What follows a "?" in an address can hold a sign-in code, so it is left out; the answer's status stays.
+        line = re.sub(r'\?.*?(?= HTTP/[\d.]+" |$)', "", redact(fmt % args), count=1, flags=re.S)
+        self._log("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), line))
 
     @staticmethod
     def _log(text: str) -> None:
@@ -747,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
         if reviewer and reviewer not in team.reviewers(self.app.store, prov):
             raise ValueError(f"{reviewer} can't review right now; pick another reviewer or none")
         tid = self.app.sup.create(p, prov, b["prompt"].strip(), mode="agent",
-                                  timeout=max(30, min(3600, int(b.get("timeout", 900)))))
+                                  timeout=max(30, min(3600, int(b.get("timeout", BUILD_TIMEOUT)))))
         try:
             plan.add_for_task(self.app.store, pid, tid, b["prompt"])
         except ValueError:
@@ -1145,6 +1148,28 @@ def make_server(data_dir: str, port: int, tries: int = 1, fallback_ephemeral: bo
     return srv
 
 
+def note_start(data: Path, store) -> Path:
+    """Write server.running, which only a wanted stop removes. When it is still there, the last run ended by a crash, a
+    forced close or a PC that went down: say so in the log and the events, or nobody could tell afterwards."""
+    running, stamp = data / "server.running", "%Y-%m-%d %H:%M:%S"
+    try:
+        began = running.read_text(encoding="utf-8").strip()[:40]
+        seen = time.strftime(stamp, time.localtime(running.stat().st_mtime))
+        Handler._log(f"The last run was not stopped by the owner: started {began}, last seen running {seen}.\n")
+        store.event("studio_ended_unexpectedly", None, started=began, last_seen=seen)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        Handler._log(f"Could not read {running}: {type(e).__name__}\n")
+    now = time.strftime(stamp)
+    try:
+        running.write_text(now, encoding="utf-8")
+    except OSError:
+        pass  # only a note; it must not stop Studio from starting
+    Handler._log(f"Aesop Studio started {now}\n")
+    return running
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Aesop Studio (loopback only)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("AESOP_PORT", 8765)))
@@ -1159,6 +1184,11 @@ def main(argv=None):
         print(f"Aesop Studio not started: {e}", file=sys.stderr)
         raise SystemExit(2)
     a.port = srv.app.port
+    try:
+        faulthandler.enable()  # when Python itself crashes, the log says where
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        pass  # no usable log to write to
+    running = note_start(Path(a.data), srv.app.store)
     # The launchers read these instead of netstat: Windows sometimes hides a listener's owner, and the Store python
     # alias is a launcher stub whose pid is not the server's.
     data_path = Path(a.data)
@@ -1174,8 +1204,15 @@ def main(argv=None):
     print(f"One-time launch link written to {link_file}")
 
     def relogin_watch():
+        noted = time.monotonic()
         while True:
             time.sleep(0.5)
+            if time.monotonic() - noted > 60:
+                noted = time.monotonic()
+                try:
+                    os.utime(running)  # tells the next run how long this one lived
+                except OSError:
+                    pass
             if relogin_file.exists():
                 try:
                     relogin_file.unlink()
@@ -1198,9 +1235,10 @@ def main(argv=None):
         print(f"Reconciled {len(srv.app.reconciled)} unfinished task(s) from the previous run.")
     try:
         srv.serve_forever()
+        running.unlink(missing_ok=True)
     except KeyboardInterrupt:
+        running.unlink(missing_ok=True)
         srv.app.browser.stop()
-        pass
     finally:
         for f in (link_file, pid_file, port_file, relogin_file):
             f.unlink(missing_ok=True)
