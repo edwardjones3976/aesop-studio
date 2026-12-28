@@ -381,7 +381,7 @@ class TestAcceptSavesWork(TestTeam):
         (self.root / "moved").symlink_to("one")
         (self.root / "gone").symlink_to("one")
         self.git_out("add", "-A")
-        self.git_out("commit", "-qm", "links")
+        self.git_out("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "links")
         before, _ = tasks.snapshot(str(self.root))
         self.assertNotIn(os.path.join("moved", "a.txt"), before)
         (self.root / "moved").unlink()
@@ -396,6 +396,42 @@ class TestAcceptSavesWork(TestTeam):
         self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "links", "provider": "x"})["state"], "SAVED")
         self.assertEqual(self.git_out("status", "--porcelain").strip(), "")
         self.assertEqual(self.git_out("show", "HEAD:moved").strip(), "two")
+
+    def test_staged_deletions_and_files_that_trade_places_with_folders_are_saved(self):
+        for name in ("obsolete.py", "pkg/__init__.py", "plain"):
+            (self.root / name).parent.mkdir(exist_ok=True)
+            (self.root / name).write_text("1\n", encoding="utf-8")
+        self.git_out("add", "-A")
+        self.git_out("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "files")
+        before, _ = snapshot(str(self.root))
+        self.git_out("rm", "-q", "obsolete.py")
+        shutil.rmtree(self.root / "pkg")
+        (self.root / "pkg").write_text("now a file\n", encoding="utf-8")
+        (self.root / "plain").unlink()
+        (self.root / "plain").mkdir()
+        (self.root / "plain" / "a.txt").write_text("now a folder\n", encoding="utf-8")
+        changed = diff_snapshots(before, snapshot(str(self.root))[0])
+        files = sorted(f.replace(os.sep, "/") for key in changed for f in changed[key])
+        self.assertEqual(files, ["obsolete.py", "pkg", "pkg/__init__.py", "plain", "plain/a.txt"])
+        rec = {"reviewed": {"files": team._fingerprints(str(self.root), files), "complete": True}}
+        (self.root / "plain" / "late.txt").write_text("not reviewed\n", encoding="utf-8")
+        self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "move", "provider": "x"})["state"], "SAVED")
+        self.assertEqual(self.git_out("status", "--porcelain").split(), ["??", "plain/late.txt"])
+        self.assertEqual(self.git_out("show", "HEAD:pkg").strip(), "now a file")
+
+    @unittest.skipIf(os.name == "nt", "making links on Windows needs a special permission")
+    def test_a_folder_that_became_a_link_is_saved(self):
+        for folder in ("folder", "other"):
+            (self.root / folder).mkdir()
+            (self.root / folder / "a.txt").write_text(folder, encoding="utf-8")
+        self.git_out("add", "-A")
+        self.git_out("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "folders")
+        shutil.rmtree(self.root / "folder")
+        (self.root / "folder").symlink_to("other")
+        rec = {"reviewed": {"files": team._fingerprints(str(self.root), ["folder", "folder/a.txt"]), "complete": True}}
+        self.assertEqual(rec["reviewed"]["files"]["folder/a.txt"], "missing")
+        self.assertEqual(team._save(str(self.root), rec, {"id": "t", "prompt": "link", "provider": "x"})["state"], "SAVED")
+        self.assertEqual(self.git_out("status", "--porcelain").strip(), "")
 
     def test_folder_without_git_records_the_yes_only(self):
         shutil.rmtree(self.root / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))

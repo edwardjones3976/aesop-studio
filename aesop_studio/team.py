@@ -19,11 +19,11 @@ import re
 import subprocess
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import providers, testrun
 from .security import redact
-from .tasks import TERMINAL
+from .tasks import TERMINAL, _is_link
 
 DIFF_CHARS = 40_000
 MAX_ROUNDS = 3
@@ -332,20 +332,24 @@ def _chain_files(store, sup, build_tid: str) -> tuple[list[str], bool]:
 
 
 def _fingerprints(root: str, files: list[str]) -> dict:
-    """{file: sha256, "missing" or "unreadable"}. A link or a program is marked, because git records that too."""
+    """{file: sha256, "missing", "folder" (other files on the list took its place) or "unreadable"}. A link or a program is marked, because git records that too."""
     out = {}
     for f in files:
         p = Path(root) / f
         try:
-            if p.is_symlink():
+            if any(up.is_symlink() for up in list(p.parents)[:len(PurePosixPath(f).parents) - 1]):
+                out[f] = "missing"  # a link took the place of its folder, and git doesn't look behind links
+            elif p.is_symlink():
                 out[f] = "link:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()
+            elif p.is_dir() and not _is_link(str(p)) and any(x.startswith(f + "/") for x in files):
+                out[f] = "folder"
             else:
                 with p.open("rb") as fh:
                     # Windows has no such permission: Python makes one up from the file's extension there.
                     program = os.name != "nt" and os.fstat(fh.fileno()).st_mode & 0o100
                     # in small pieces, so size does not matter
                     out[f] = ("program:" if program else "") + hashlib.file_digest(fh, "sha256").hexdigest()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):  # the second: a file took the place of its folder
             out[f] = "missing"
         except OSError:
             out[f] = "unreadable"
@@ -459,8 +463,15 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     except ValueError:  # go back without a command that reads the files, because that would run the program
         _git_ok(root, *(("symbolic-ref", "HEAD", branch) if branch else ("update-ref", "--no-deref", "HEAD", commit)))
         raise
-    names = "\0".join(files)
-    _git_ok(root, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=names)
+    # Where files and folders traded places, git drops the old names itself; naming a folder would add all it holds.
+    kinds = reviewed["files"]
+    there = {f for f in files if kinds[f] not in ("missing", "folder")}
+    named = [f for f in files if f in there
+             or kinds[f] == "missing" and not any(p.as_posix() in there for p in PurePosixPath(f).parents)]
+    known = set(_git_ok(root, "ls-files", "-z").split("\0"))
+    if stage := [f for f in named if f in there or f in known]:  # a removal may be staged already
+        _git_ok(root, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", stdin="\0".join(stage))
+    names = "\0".join(named)
     title = " ".join(redact(build["prompt"]).split())[:60]
     tests = rec.get("tests") or {}
     message = (f"Accepted in Studio: {title}\n\nTask: {build['id']}\nBuilt by: {build['provider']}\n"

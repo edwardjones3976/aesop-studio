@@ -204,6 +204,40 @@ class Builder(unittest.TestCase):
                     self.assertEqual(merged.split(), new.split())
                     self.assertFalse(merged.startswith("\n"))
 
+    def test_decorators_belong_to_their_definition(self):
+        merged = local_builder.merge("import os\n\n\ndef last():\n    return os\n", "from dataclasses import dataclass\n\n\n"
+                                     "@dataclass\nclass Point:\n    x: int = 3", "m.py")
+        space: dict = {"__name__": "m"}
+        exec(merged, space)
+        self.assertEqual(space["Point"]().x, 3)
+        old = "import functools\n\n\n@functools.lru_cache(\n    maxsize=2,\n)\n# kept\n@functools.wraps(print)\ndef f():\n    return 1\n\n\nX = 1\n"
+        self.assertEqual("".join(c for _, c in local_builder.pieces(old, True)), old)
+        self.assertEqual([n for n, _ in local_builder.pieces(old, True)], ["", "f", "X"])
+        self.assertEqual(local_builder.merge(old, "def f():\n    return 2", "m.py"), old.replace("return 1", "return 2"))
+        self.assertNotIn("lru_cache", local_builder.merge(old, "@functools.wraps(print)\ndef f():\n    return 2", "m.py"))
+        space = {}
+        exec(local_builder.merge(old, "def mark(f):\n    return f\n\n\n@mark\ndef f():\n    return 2", "m.py"), space)
+        self.assertEqual(space["f"](), 2)
+        old = "@Component({\n  a: 1,\n})\nexport class A {\n}\n"
+        self.assertEqual(local_builder.pieces(old, False), [("A", old)])
+
+    def test_words_about_a_helper_do_not_move_it(self):
+        old = '"""Utilities, including helper."""\nfrom __future__ import annotations\n\n# helper is below\nX = 1\n\n\ndef f():\n    """Uses helper."""\n    return 1\n'
+        merged = local_builder.merge(old, "def helper():\n    return 1", "m.py")
+        self.assertTrue(merged.startswith(old.rstrip("\n")), merged)
+        exec(merged, {})
+        merged = local_builder.merge(old.replace("X = 1", "print(helper)"), "def helper():\n    return 1", "m.py")
+        compile(merged, "m.py", "exec")
+        self.assertLess(merged.index("def helper"), merged.index("print(helper)"))
+        old = "'use strict';\n// helper is below\nconst X = 1; /* helper */\n"
+        self.assertTrue(local_builder.merge(old, "function helper() {\n}", "m.js").startswith(old))
+
+    def test_a_second_name_of_a_shared_definition_is_not_added_again(self):
+        for name, old, new in (("m.py", "PRICE = TAX = 2\n", "TAX = 3"), ("m.py", "PRICE, TAX = 1, 2\n", "TAX = 3"),
+                               ("m.ts", "const PRICE = 1, TAX = 2;\n", "const TAX = 3;")):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "defines TAX in the same place as"):
+                local_builder.merge(old, new, name)
+
     def test_the_first_import_of_a_file(self):
         use = "import math\n\n\ndef root(n):\n    return math.sqrt(n)"
         old = "def root(n):\n    return n\n\n\nprint(root(4))\n"
