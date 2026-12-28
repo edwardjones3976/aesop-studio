@@ -29,7 +29,8 @@ class ChatBuildHandoffTest(unittest.TestCase):
             finally:
                 store.close()
         self.assertIn("Your working folder in this chat is temporary", context)
-        self.assertIn('press "Build this"', context)
+        self.assertIn('"Build this" under their message', context)
+        self.assertIn("show code when the user asks for it", context)
         self.assertTrue(context.endswith("[user]\nbuild me a game"))
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
