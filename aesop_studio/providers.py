@@ -65,6 +65,21 @@ def _agy_cmd() -> list[str] | None:
 # 32,767 characters, so longer prompts are refused rather than truncated).
 ARGV_PROMPT_ROUTES = {"antigravity"}
 MAX_ARGV_PROMPT = 24_000
+
+
+def prompt_limit(rid: str) -> int | None:
+    """The largest prompt, by prompt_size, that this route takes in one turn, or None when it has no limit of its own."""
+    from . import local_brain_client
+    return {"antigravity": MAX_ARGV_PROMPT, "local-brain": local_brain_client.MAX_PROMPT}.get(rid)
+
+
+def prompt_size(rid: str, text: str) -> int:
+    """Characters, or what they take up on a Windows command line, where a quote needs a backslash of its own."""
+    if rid in ARGV_PROMPT_ROUTES:
+        return len(subprocess.list2cmdline([text]).encode("utf-16-le", "surrogatepass")) // 2
+    return len(text)
+
+
 # Live-verified CLI routes: an owner-triggered minimal call is the only proof of usable access + quota.
 LIVE_VERIFY_ROUTES = {"cursor", "antigravity"}
 VERIFY_MAX_AGE_S = 7 * 24 * 3600
@@ -406,6 +421,45 @@ def sign_in_fault(rid: str, diag: str) -> bool:
     return rid == "cursor" and bool(_SIGN_IN_FAULT.search(diag or ""))
 
 
+# What the other CLIs say when nobody is signed in, and what the owner can do about it.
+_SIGN_IN_HELP = {
+    "claude": (re.compile(r"not logged in|run /login|oauth token (has )?expired|authentication_error|invalid api key", re.I),
+               "`claude auth login`"),
+    "codex": (re.compile(r"not logged in|codex login|401 unauthorized|sign(ing)? in again|token_expired|refresh token", re.I),
+              "`codex login`"),
+    "antigravity": (re.compile(r"not (logged|signed) in|please (log|sign) in|login required|unauthenticated", re.I),
+                    "`agy` once"),
+}
+
+
+def sign_in_help(rid: str, diag: str) -> str | None:
+    """Words for the owner when a CLI's own error says that its sign-in is gone. `diag` is never an answer."""
+    known = _SIGN_IN_HELP.get(rid)
+    if not known or not known[0].search(diag or ""):
+        return None
+    return (f"{display_name(rid)} is signed out on this PC. Open a terminal, run {known[1]}, finish the sign-in, then try "
+            f"again. It said: {diag}")
+
+
+_NOT_READY = {"AUTH_REQUIRED": "it is signed out", "UNAVAILABLE": "it is not available", "UNVERIFIED": "it is not verified yet",
+              "READY_METERED_DISABLED": "paid use is disabled", "BLOCKED_POLICY": "its sign-in would be billed separately"}
+
+
+def why_not(route: dict | None, rid: str, mode: str) -> str:
+    """Why this route can't take the task, in words the owner can act on."""
+    name, doing = display_name(rid), "Build" if mode == "agent" else "a reference study" if mode == "study" else "Chat"
+    if not route:
+        return f"{name} can't be used: Studio doesn't know this provider"
+    state = route["state"]
+    if rid == "cursor" and state == "AUTH_REQUIRED":
+        return CURSOR_SIGN_IN
+    if state in READY_STATES:
+        return f"{name} can't be used for {doing}"
+    evidence = " ".join(str(route.get("evidence") or "").split())
+    return (f"{name} can't be used for {doing} now: {_NOT_READY.get(state, state)}" + (f" ({evidence})" if evidence else "")
+            + ". See Providers")
+
+
 def mark_signed_out(store: Store, rid: str) -> None:
     """A run found the sign-in gone, so stop offering the route as ready. Its verification record stays: after a new
     sign-in the route is ready again without another test message."""
@@ -418,8 +472,10 @@ def mark_signed_out(store: Store, rid: str) -> None:
 
 
 def recheck_sign_in(store: Store, rid: str) -> dict | None:
-    """The cached route. If it waits for a Cursor sign-in, look whether that has happened by now (no model call)."""
+    """The cached route. If it waits for a sign-in, look whether that has happened by now (no model call)."""
     route = cached(store).get(rid)
+    if rid in ("claude", "codex") and route and route["state"] == "AUTH_REQUIRED" and os.environ.get("AESOP_PROBE_OFFLINE") != "1":
+        return refresh(store).get(rid)
     if rid != "cursor" or not route or route["state"] != "AUTH_REQUIRED" or os.environ.get("AESOP_PROBE_OFFLINE") == "1":
         return route
     cmd = _cursor_cmd()
@@ -698,7 +754,8 @@ def usable(route: dict, mode: str) -> bool:
 
 
 def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | None = None,
-               prompt: str | None = None, images: list[str] | None = None, study: dict | None = None) -> list[str]:
+               prompt: str | None = None, images: list[str] | None = None, study: dict | None = None,
+               timeout: int = 300) -> list[str]:
     """argv list (no shell). The prompt is always passed on stdin, never concatenated into a command.
 
     mode "study" (reference study): read-only sandbox, no shell/edit tools, and the R.E.A. MCP server attached from
@@ -753,10 +810,10 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         if not cmd:
             raise RuntimeError("agy unavailable")
         model = at_medium(model) if model else None
-        if prompt is None or len(prompt) > MAX_ARGV_PROMPT:
+        if prompt is None or prompt_size(route_id, prompt) > MAX_ARGV_PROMPT:
             raise RuntimeError(f"Antigravity takes the prompt as an argument; context over {MAX_ARGV_PROMPT:,} "
                                "characters is refused")
-        return cmd + ["--mode", "plan", "--print-timeout", "280s"] + (["--model", model] if model else []) + [
+        return cmd + ["--mode", "plan", "--print-timeout", f"{max(30, timeout - 20)}s"] + (["--model", model] if model else []) + [
             "-p=" + prompt]
     if route_id == "local-brain" and mode == "chat":
         from . import local_brain_client

@@ -18,7 +18,7 @@ from .tasks import TERMINAL
 
 STATUSES = ("todo", "doing", "done", "failed")
 MAX_ITEMS = 200
-DRAFT_TIMEOUT = 120
+DRAFT_TIMEOUT = 300
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS plan_items(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'todo',

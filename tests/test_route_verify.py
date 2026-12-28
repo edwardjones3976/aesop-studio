@@ -5,7 +5,6 @@ no verified in-app conversation adapter" when its 7-day live verification had si
 """
 import json
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -19,7 +18,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import arena, lanes, providers, roundtable  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 DAY = 24 * 3600
 
@@ -36,7 +35,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def record(self, rid, ok, age, **extra):
         self.store.x("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",

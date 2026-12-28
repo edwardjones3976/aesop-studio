@@ -1,7 +1,6 @@
 """Usage tracking and reset estimation for the Evidence view (offline; no provider CLI is launched)."""
 import json
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -14,7 +13,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import evidence, ledger, providers, usage  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store, new_id  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 
 
 def local(y, mo, d, h=0, mi=0):
@@ -103,7 +102,7 @@ class TestCollect(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def panels(self):
         return {p["route"]: p for p in usage.collect(self.store, self.now)["panels"]}

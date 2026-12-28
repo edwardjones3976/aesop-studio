@@ -1,0 +1,329 @@
+"""What real projects, files and answers bring along: long texts, Windows files, big folders, slow answers, signed-out CLIs."""
+import http.client
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["AESOP_SIMULATED_ROUTE"] = "1"
+os.environ["AESOP_PROBE_OFFLINE"] = "1"
+
+from aesop_studio import providers, roundtable_live, services, tasks, team, testrun  # noqa: E402
+from aesop_studio.security import extract  # noqa: E402
+from aesop_studio.server import _sendable, make_server  # noqa: E402
+from aesop_studio.services import Services  # noqa: E402
+from aesop_studio.store import Store, new_id  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aesop-real-"))
+        self.root = self.tmp / "proj"
+        self.root.mkdir()
+        self.store = Store(self.tmp / "data")
+        self.sup = Supervisor(self.store)
+        self.svc = Services(self.store, self.sup)
+        self.p = self.svc.create_project("P", str(self.root), "simulated")
+        self.pid = self.p["id"]
+        self.cid = self.svc.new_conversation(self.pid)["id"]
+        self.store.x("UPDATE projects SET transfer_policy=? WHERE id=?",
+                     (json.dumps({r: True for r in ("antigravity", "local-brain", "codex", "simulated")}), self.pid))
+
+    def tearDown(self):
+        self.store.close()
+        remove_tree(self.tmp)
+
+    def said(self, *texts):
+        start = time.time() - 1000
+        for i, text in enumerate(texts):
+            user = i % 2 == 0
+            self.store.x("INSERT INTO messages(id,conversation_id,role,content,status,provider,created,meta) VALUES(?,?,?,?,?,?,?,'{}')",
+                         (new_id("msg"), self.cid, "user" if user else "assistant", text, "saved" if user else "generated",
+                          None if user else "codex", start + i))
+
+    def wait(self, tid, seconds=30):
+        end = time.time() + seconds
+        while (t := self.sup.final(tid))["state"] not in TERMINAL and time.time() < end:
+            time.sleep(0.05)
+        return t
+
+    def run_child(self, code, route="claude", mode="chat", **more):
+        """One task whose CLI is this Python code."""
+        script = self.tmp / "child.py"
+        script.write_text(code, encoding="utf-8")
+        with mock.patch.object(providers, "build_argv", lambda *a, **k: [sys.executable, str(script)]), \
+                mock.patch.object(providers, "usable", return_value=True), \
+                mock.patch.object(providers, "recheck_sign_in", return_value={"id": route, "state": "READY_INCLUDED",
+                                  "provider": route, "billing_basis": "subscription_included", "supported_modes": [mode]}):
+            return self.wait(self.sup.create(self.p, route, "do it", mode=mode, **more))
+
+
+class TestChatFits(Base):
+    LINE = 'print("a line with quotes")\n'
+
+    def test_files_and_conversation_together_fit_every_provider_with_a_limit(self):
+        self.said(*[self.LINE * 400] * 6)
+        ids = [self.svc.attach(self.pid, f"f{i}.py", (self.LINE * 700).encode())["id"] for i in range(3)]
+        for route in ("antigravity", "local-brain"):
+            with self.subTest(route):
+                context, short = self.svc._context(self.pid, self.cid, "What does f1.py do?", ids, route)
+                self.assertLessEqual(providers.prompt_size(route, context), providers.prompt_limit(route))
+                self.assertIn("What does f1.py do?", context)
+                self.assertTrue(short)  # and Studio knows what did not fit
+        self.assertLess(len(subprocess.list2cmdline(["-p=" + self.svc.build_context(
+            self.pid, self.cid, "Hi", ids, "antigravity")])), 32_000)  # the real limit of Windows
+
+    def test_a_question_that_is_too_long_is_refused_before_it_is_saved(self):
+        with self.assertRaisesRegex(ValueError, "too long for Antigravity.*Send it with Codex or Claude Code"):
+            self.svc.send(self.pid, self.cid, "word " * 9000, [], "antigravity")
+        self.assertEqual(self.svc.messages(self.pid, self.cid), [])
+
+    def test_the_last_answer_arrives_whole_and_a_cut_is_marked(self):
+        answer = "".join(f"line {n} of the program\n" for n in range(900))  # about 20,000 characters
+        self.said("old question " + "x" * 9000, "old answer", "Write it", answer)
+        context = self.svc.build_context(self.pid, self.cid, "Change line 899", [], "codex")
+        self.assertIn("line 899 of the program", context)
+        self.assertRegex(context, r"\[cut here: these are the first 6,000 of 9,013 characters\]")
+        self.said("Write it", "y" * 90_000)
+        self.assertRegex(self.svc.build_context(self.pid, self.cid, "Go on", [], "codex"), r"\[cut here: .* of 90,000 characters\]")
+
+    def test_a_long_file_is_not_cut_without_a_word(self):
+        a = self.svc.attach(self.pid, "long.txt", b"0123456789" * 20_000)
+        context, short = self.svc._context(self.pid, self.cid, "Read it", [a["id"]], "codex")
+        self.assertIn('truncated="160000 of 200000 chars"', context)
+        self.assertEqual(short, ["long.txt (first 160,000 of 200,000 characters)"])
+        sent = self.svc.send(self.pid, self.cid, "Read it", [a["id"]], "simulated")
+        self.wait(sent["task_id"])
+        self.assertEqual(self.svc.messages(self.pid, self.cid)[-1]["meta"]["files_cut"], short)
+
+
+class TestInput(Base):
+    def test_text_files_as_windows_saves_them(self):
+        for data, want in (("héllo\r\n".encode("utf-16"), "héllo\r\n"), ("café 5".encode("cp1252"), "café 5"),
+                           ("\ufeffx = 1".encode("utf-8"), "x = 1"), ("日本\n".encode("utf-16"), "日本\n")):
+            with self.subTest(want):
+                status, text, _ = extract("notes.txt", data)
+                self.assertEqual((status, text), ("extracted", want))
+        for data in (bytes(range(256)) * 20, b"MZ\x00\x01\x02", b"\xff\xfe\x00"):
+            self.assertEqual(extract("notes.txt", data)[0], "malformed")
+
+    def test_half_characters_and_nulls_never_reach_a_provider_or_the_database(self):
+        self.assertEqual(_sendable({"a": ["x\0y", "\ud83d", "\U0001f600"], "n": 1}), {"a": ["x\ufffdy", "\ufffd", "\U0001f600"], "n": 1})
+        srv = make_server(str(self.tmp / "served"), 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            host = f"127.0.0.1:{srv.app.port}"
+            con = http.client.HTTPConnection(host)
+            con.request("GET", f"/login?code={srv.app.login_code}")
+            r = con.getresponse()
+            r.read()
+            head = {"Cookie": r.getheader("Set-Cookie").split(";")[0], "X-Aesop-Key": r.getheader("Location").split("k=")[1],
+                    "Origin": f"http://{host}", "Content-Type": "application/json"}
+            con.request("GET", "/api/session", headers=head)
+            head["X-CSRF-Token"] = json.loads(con.getresponse().read())["csrf"]
+            p = srv.app.svc.create_project("P", str(self.root), "simulated")
+            c = srv.app.svc.new_conversation(p["id"])
+            url = f"/api/projects/{p['id']}/conversations/{c['id']}/messages"
+            with mock.patch.object(sys, "stderr") as err:
+                con.request("POST", url, '{"text": "cut emoji \\ud83d and \\u0000", "provider": "simulated"}', head)
+                r = con.getresponse()
+                self.assertIn(r.status, (200, 201, 202), r.read())
+                r.read()
+                con.request("POST", url, '{"text": " ", "provider": "simulated"}', head)
+                r = con.getresponse()
+                self.assertEqual((r.status, json.loads(r.read())["error"]), (400, "message is empty"))
+                logged = "".join(str(c.args[0]) for c in err.write.call_args_list)
+            self.assertIn("refused (400): message is empty", logged)  # the log says why, not only that
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.app._instance_lock.close()
+            srv.app.store.close()
+
+
+class TestAnswers(Base):
+    def test_the_reason_at_the_end_of_a_very_long_output_is_kept(self):
+        t = self.run_child("import sys\nfor _ in range(300): print('x' * 9999)\nprint('Disk quota is used up')\nsys.exit(1)")
+        self.assertEqual((t["state"], t["error"]), ("FAILED", "exit code 1: Disk quota is used up"))
+
+    def test_a_long_build_report_keeps_its_end(self):
+        t = self.run_child("for _ in range(300): print('x' * 9999)\nprint('Done: 3 files')")
+        self.assertIn("Done: 3 files", json.loads(t["checkpoint"])["result"])
+
+    def test_a_signed_out_cli_says_what_to_do(self):
+        t = self.run_child("import sys; print('Not logged in · Please run /login'.encode().decode('ascii', 'replace')); sys.exit(1)")
+        self.assertRegex(t["error"], "^Claude Code is signed out on this PC.*`claude auth login`")
+        self.assertIsNone(providers.sign_in_help("codex", "model not found"))
+        self.assertRegex(providers.why_not({"state": "AUTH_REQUIRED", "evidence": "run `codex login`"}, "codex", "agent"),
+                         "Codex can't be used for Build now: it is signed out .run `codex login`.")
+
+    def test_a_signed_in_again_cli_works_without_pressing_reverify(self):
+        out, ready = {"codex": {"state": "AUTH_REQUIRED"}}, {"codex": {"state": "READY_INCLUDED"}}
+        with mock.patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "0"}), mock.patch.object(providers, "cached", return_value=out), \
+                mock.patch.object(providers, "refresh", return_value=ready):
+            self.assertEqual(providers.recheck_sign_in(self.store, "codex")["state"], "READY_INCLUDED")
+
+    def test_no_reason_and_no_answer_are_said_plainly(self):
+        for code, want in (("import sys; sys.exit(3)", "stopped without saying why .exit code 3."), ("", "finished without an answer")):
+            with self.subTest(want):
+                t = self.run_child(code)
+                m = {"id": new_id("msg"), "meta": json.dumps({"task_id": t["id"]})}
+                self.store.x("INSERT INTO messages(id,conversation_id,role,content,status,provider,created,meta) "
+                             "VALUES(?,?,'assistant','','submitted','claude',1,?)", (m["id"], self.cid, m["meta"]))
+                self.svc._resolve(m)
+                got = self.store.one("SELECT content,status FROM messages WHERE id=?", (m["id"],))
+                self.assertEqual(got["status"], "failed")
+                self.assertRegex(got["content"], want)
+
+    def test_an_answer_may_take_longer_than_five_minutes(self):
+        self.assertEqual(services._chat_timeout("codex"), 900)
+        with mock.patch.object(providers, "_agy_cmd", return_value=["agy"]):
+            argv = providers.build_argv("antigravity", "chat", ".", "o", prompt="hi", timeout=900)
+            self.assertEqual(argv[argv.index("--print-timeout") + 1], "880s")
+            with self.assertRaisesRegex(RuntimeError, "24,000 characters is refused"):
+                providers.build_argv("antigravity", "chat", ".", "o", prompt='"' * 13_000)
+
+
+class TestProjects(Base):
+    def test_a_folder_with_thousands_of_files_is_listed_whole(self):
+        for n in range(5200):
+            (self.root / f"f{n}.txt").touch()
+        found, cut = tasks.snapshot(str(self.root))
+        self.assertEqual((len(found), cut), (5200, False))
+
+    def write(self, name, text="import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_tests_in_plain_folders_run(self):
+        self.write("app.py", "x = 1\n")
+        self.write("tests/test_app.py", "import unittest, app\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(app.x, 1)\n")
+        self.write("tools/tests/one_test.py")
+        r = testrun.run(str(self.root))
+        self.assertEqual((r["state"], r["summary"]), ("PASSED", "all 2 passed"), r)
+        self.write("tests/test_bad.py", "import unittest\nclass T(unittest.TestCase):\n    def test_b(self): self.fail()\n")
+        r = testrun.run(str(self.root))
+        self.assertEqual((r["state"], r["summary"]), ("FAILED", "2 of 3 passed"), r)
+
+    def test_a_test_file_without_tests_is_neither_pass_nor_failure(self):
+        self.write("tests/test_later.py", "# to do\n")
+        self.assertEqual(testrun.run(str(self.root))["state"], "NO_TESTS")
+
+    def test_a_test_run_that_is_stuck_ends_with_everything_it_started(self):
+        self.write("test_stuck.py", "import subprocess, sys\nsubprocess.run([sys.executable, '-c', 'import time; time.sleep(60)'])\n")
+        with mock.patch.object(testrun, "TIMEOUT_S", 2):
+            t0 = time.time()
+            r = testrun.run(str(self.root))
+        self.assertEqual((r["state"], r["summary"]), ("FAILED", "timed out after 2s"))
+        self.assertLess(time.time() - t0, 30)
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
+
+    def test_accept_works_where_the_files_belong_to_an_older_windows_account(self):
+        self.write("a.txt", "one\n")
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("commit", "-qm", "first")
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):  # git's own switch for this case
+            root = str(self.root.resolve())
+            plain = subprocess.run(["git", "-C", root, "status"], capture_output=True, text=True)
+            self.assertNotEqual(plain.returncode, 0)
+            (self.root / "a.txt").write_text("two\n", encoding="utf-8")
+            rec = {"reviewed": {"complete": True, "files": team._fingerprints(root, ["a.txt"])}}
+            saved = team._save(root, rec, {"id": "task_1", "prompt": "p", "provider": "codex"})
+        self.assertEqual((saved["state"], saved["files"]), ("SAVED", 1))
+
+    def test_accept_never_calls_a_broken_history_no_history(self):
+        (self.root / ".git").mkdir()  # not a git folder that git can open
+        with self.assertRaisesRegex(ValueError, "could not open this project's history"):
+            team._save(str(self.root), {"reviewed": {"complete": True, "files": {}}}, {"id": "t", "prompt": "p", "provider": "codex"})
+
+
+class TestRoundtable(Base):
+    def events(self, n):
+        out = [{"kind": "opening", "speaker": "a", "label": "E1", "seq": 1, "content": "OPENING of a"}]
+        return out + [{"kind": "message", "speaker": "b", "label": f"E{i}", "seq": i, "content": f"<{i}>" + "x" * 480 + f"</{i}>"}
+                      for i in range(2, n)]
+
+    def test_a_long_timeline_loses_whole_old_messages_and_keeps_the_openings(self):
+        broker = roundtable_live.Broker.__new__(roundtable_live.Broker)
+        broker.events = lambda rt_id: self.events(100)
+        text, last = broker._transcript("r", {}, 10_000)
+        self.assertEqual(last, 99)
+        self.assertLess(len(text), 10_200)
+        self.assertIn("OPENING of a", text)
+        self.assertIn("</99>", text)
+        self.assertRegex(text, r"^\(\d+ earlier message\(s\) left out for length\)")
+        self.assertEqual(text.count("<") - text.count("</"), text.count("</"))  # none is cut in the middle
+        whole, _ = broker._transcript("r", {}, roundtable_live.MEMO_CHARS)
+        self.assertIn("<2>", whole)
+        prompt, _ = broker._fitted("r", {"names": {}}, "antigravity", 60_000, lambda t: "Objective\n" + t)
+        self.assertLessEqual(providers.prompt_size("antigravity", prompt), providers.MAX_ARGV_PROMPT)
+
+    def test_another_speaker_writes_the_memo_when_the_first_can_not(self):
+        broker = roundtable_live.Broker.__new__(roundtable_live.Broker)
+        broker.store, seen, saved = self.store, [], {}
+        broker._event = lambda *a, **k: seen.append(a[1:3])
+        broker._save = lambda rt_id, **k: saved.update(k)
+        broker._coverage = lambda s: {"summary": "ok"}
+        broker._memo_turn = lambda rt_id, s, l: ("FAILED: quota", "", "t1") if l["id"] == "claude" else ("COMPLETED", "## The memo", "t2")
+        lanes = [{"id": i, "name": i, "route_id": i} for i in ("codex", "claude")]
+        state = {i: {"turns": 1, "name": i, "route": i, "last_latency_s": 1, "cost_usd": 0.0, "state": "idle"} for i in ("codex", "claude")}
+        broker._synthesize("r", {"speakers": lanes, "state": state, "stop": threading.Event()})
+        self.assertIn("## The memo", saved["memo"])
+        self.assertEqual(seen[0], ("gap", "claude could not write the memo (FAILED: quota)."))
+
+
+class TestFolders(Base):
+    def test_a_finished_thread_lets_go_of_the_database(self):
+        closed = []
+        real = Store._connect
+
+        class Watched:
+            def __init__(self, c):
+                self.c = c
+
+            def __getattr__(self, name):
+                return getattr(self.c, name)
+
+            def close(self):
+                closed.append(1)
+                self.c.close()
+
+        with mock.patch.object(Store, "_connect", lambda s: Watched(real(s))):
+            threads = [threading.Thread(target=lambda: self.store.q("SELECT 1")) for _ in range(5)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            del t, threads
+        self.assertEqual(len(closed), 5)
+
+    def test_read_only_files_are_deleted_too(self):
+        folder = self.tmp / "repo"
+        folder.mkdir()
+        (folder / "object").write_text("x", encoding="utf-8")
+        (folder / "object").chmod(0o444)
+        unlink = os.unlink
+
+        def like_windows(p, *a, **k):
+            if not os.stat(p, dir_fd=k.get("dir_fd"), follow_symlinks=False).st_mode & 0o200:
+                raise PermissionError(5, "Access is denied", str(p))
+            return unlink(p, *a, **k)
+
+        with mock.patch("os.unlink", like_windows):
+            self.assertTrue(remove_tree(folder))
+        self.assertFalse(folder.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

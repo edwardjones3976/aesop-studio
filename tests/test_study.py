@@ -1,7 +1,6 @@
 """Reference studies (R.E.A.): registry safety, study-mode argv, result intake into notebook + plan, room hook."""
 import json
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -14,7 +13,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import plan, providers, researcher, study  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 
 
 class StudyBase(unittest.TestCase):
@@ -33,7 +32,7 @@ class StudyBase(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
 
 class TestRegistry(StudyBase):

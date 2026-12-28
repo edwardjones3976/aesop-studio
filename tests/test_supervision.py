@@ -1,7 +1,6 @@
 """Regression tests for the verified stability/security findings fixed in the task supervisor and server."""
 import json
 import os
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -19,7 +18,7 @@ from aesop_studio import ledger, openai_api, providers, research_routes as resea
 from aesop_studio.server import App, InstanceLockError  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import CHAT_DIR_PREFIX, MAX_OUTPUT_BYTES, TERMINAL, _RedactingLog, Supervisor, diff_snapshots, snapshot  # noqa: E402
+from aesop_studio.tasks import CHAT_DIR_PREFIX, MAX_OUTPUT_BYTES, TERMINAL, _RedactingLog, Supervisor, diff_snapshots, snapshot, remove_tree  # noqa: E402
 
 
 def wait(sup, tid, timeout=40):
@@ -45,7 +44,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
 
 class TestSupervision(Base):
@@ -369,7 +368,7 @@ class TestPersistentSessions(unittest.TestCase):  # owner: sign-in must work fre
         self.assertTrue(s2.key_ok(it, key))
         self.assertFalse(s2.key_ok(it, "wrong"))
         self.assertIsNone(s2.get("not-a-session"))
-        shutil.rmtree(d, ignore_errors=True)
+        remove_tree(d)
 
 
 class TestInstanceLock(unittest.TestCase):  # stability-03
@@ -379,7 +378,7 @@ class TestInstanceLock(unittest.TestCase):  # stability-03
         import io
         from aesop_studio.server import main
         d = Path(tempfile.mkdtemp(prefix="aesop-link-"))
-        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(remove_tree, d)
         (d / "real").mkdir()
         (d / "link").symlink_to(d / "real")
         said = io.StringIO()
@@ -397,7 +396,7 @@ class TestInstanceLock(unittest.TestCase):  # stability-03
         finally:
             a.store.close()
             a._instance_lock.close()
-            shutil.rmtree(d, ignore_errors=True)
+            remove_tree(d)
 
 
 

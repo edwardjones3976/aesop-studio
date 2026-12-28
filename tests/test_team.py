@@ -37,7 +37,7 @@ class TestTeam(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        tasks.remove_tree(self.tmp)
 
     def wait_review(self, tid, states=("DONE", "FAILED", "SKIPPED", "BLOCKED")):
         end = time.time() + 40

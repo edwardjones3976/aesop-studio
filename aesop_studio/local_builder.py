@@ -63,7 +63,7 @@ def project_files(root: Path) -> list[str]:
     """The project's own text files, as paths with forward slashes."""
     names: list[str] = []
     try:
-        git = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        git = subprocess.run(["git", "-C", str(root), "-c", f"safe.directory={root.as_posix()}", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                              capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         names = git.stdout.decode("utf-8", errors="replace").split("\0") if git.returncode == 0 else []
     except (OSError, subprocess.TimeoutExpired):
@@ -372,7 +372,7 @@ def check_places(root: Path, names: list[str], new: list[str]) -> None:
             raise ValueError(f"{name} is a folder")
     if new:
         try:
-            git = subprocess.run(["git", "-C", str(root), "check-ignore", "-z", "--stdin"], input="\0".join(new).encode(),
+            git = subprocess.run(["git", "-C", str(root), "-c", f"safe.directory={root.as_posix()}", "check-ignore", "-z", "--stdin"], input="\0".join(new).encode(),
                                  capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except FileNotFoundError:
             return  # no git on this PC, so nothing is ignored

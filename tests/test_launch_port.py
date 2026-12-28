@@ -1,6 +1,5 @@
 """Server binding: a port another program listens on is refused (not shared), and Studio moves to the next one."""
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -14,6 +13,7 @@ os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
 from aesop_studio.server import PortUnavailableError, make_server  # noqa: E402
+from aesop_studio.tasks import remove_tree  # noqa: E402
 
 # Windows Hyper-V / HTTP.sys excluded ranges return WinError 10013 on exclusive bind.
 # Probe with the same SO_EXCLUSIVEADDRUSE Studio uses, and allow fall-forward past holes.
@@ -60,7 +60,7 @@ class TestPortClaim(unittest.TestCase):
 
     def tearDown(self):
         self.squat.server_close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def _respawn_squatter(self):
         self.squat.server_close()
@@ -104,6 +104,7 @@ class TestPortClaim(unittest.TestCase):
             finally:
                 srv.server_close()
                 srv.app._instance_lock.close()
+                srv.app.store.close()
         self.skipTest("could not claim the next exclusive-free port near a squatter")
 
     def test_make_server_falls_forward_past_two_held_ports(self):
@@ -150,6 +151,7 @@ class TestPortClaim(unittest.TestCase):
                 finally:
                     srv.server_close()
                     srv.app._instance_lock.close()
+                    srv.app.store.close()
             self.skipTest("could not reserve three consecutive exclusive-free ports")
         finally:
             for h in holders:
@@ -162,6 +164,7 @@ class TestPortClaim(unittest.TestCase):
         srv = make_server(str(self.tmp / "c"), self.port, tries=1)  # same data dir: lock must be free again
         srv.server_close()
         srv.app._instance_lock.close()
+        srv.app.store.close()
 
 
 class TestMakeServerFallback(unittest.TestCase):
@@ -169,7 +172,7 @@ class TestMakeServerFallback(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="aesop-port-fb-"))
 
     def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def test_port_zero_sets_actual_bound_port(self):
         srv = make_server(str(self.tmp / "z"), 0, tries=1)
@@ -181,6 +184,7 @@ class TestMakeServerFallback(unittest.TestCase):
         finally:
             srv.server_close()
             srv.app._instance_lock.close()
+            srv.app.store.close()
 
     def test_fallback_ephemeral_recovers_when_scan_window_is_busy(self):
         holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -203,6 +207,7 @@ class TestMakeServerFallback(unittest.TestCase):
         finally:
             srv.server_close()
             srv.app._instance_lock.close()
+            srv.app.store.close()
 
     def test_the_next_start_reports_a_run_that_was_not_stopped(self):
         data_dir = self.tmp / "crash"

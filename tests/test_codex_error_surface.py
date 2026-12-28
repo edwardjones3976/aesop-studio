@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -16,7 +15,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import providers  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor, TERMINAL  # noqa: E402
+from aesop_studio.tasks import Supervisor, TERMINAL, remove_tree  # noqa: E402
 
 RECORDED_TOP_LEVEL_ERROR = (
     '{"type":"error","message":"You\'ve hit your usage limit. Visit '
@@ -85,7 +84,7 @@ class TestCodexErrorSurface(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def _run_with_codex_output(
         self, output_lines: list[str], exit_code: int = 1, mode: str = "agent"

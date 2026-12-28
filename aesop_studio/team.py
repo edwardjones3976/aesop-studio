@@ -363,8 +363,11 @@ def _git(root: str, *args: str, stdin: str | None = None) -> subprocess.Complete
     env.update(GIT_LITERAL_PATHSPECS="1", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="none")
     try:
         return subprocess.run(["git", "-C", root, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
-                               "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
+                               "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.longpaths=true",
+                               # The owner registered this folder. After a Windows reinstall, or on a drive from another
+                               # PC, its files belong to an old account, and git would refuse to work there at all.
+                               "-c", f"safe.directory={Path(root).as_posix()}", *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=env,
                               input=stdin,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -425,6 +428,9 @@ def _save(root: str, rec: dict, build: dict) -> dict:
         top = _git(root, "rev-parse", "--show-toplevel")
     except ValueError:  # no git on this PC
         top = None
+    if top and top.returncode != 0 and (Path(root) / ".git").exists():  # there is a history, so don't say there is none
+        raise ValueError("git could not open this project's history, so nothing was accepted: "
+                         + redact(" ".join((top.stderr or top.stdout).split()))[:300])
     if not top or top.returncode != 0 or not top.stdout.strip() \
             or Path(top.stdout.strip()).resolve() != Path(root).resolve():
         return {"state": "NOT_GIT", "note": "this folder has no git history of its own, so only your yes was recorded"}

@@ -13,6 +13,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import safety  # noqa: E402
 from aesop_studio.server import App, _lock_data_dir  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
+from aesop_studio.tasks import remove_tree  # noqa: E402
 
 DAY = 86400
 
@@ -30,7 +31,7 @@ class TestSafety(unittest.TestCase):
         con.close()
 
     def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def damage(self):
         raw = bytearray(self.db.read_bytes())

@@ -142,6 +142,18 @@ def route(method: str, pattern: str):
     return deco
 
 
+def _sendable(value):
+    """What the page sent, without null characters and halves of characters (a cut emoji, for example). No command line
+    can hold the first and no database or pipe the second, so one of them would fail the whole request later."""
+    if isinstance(value, str):
+        return re.sub("[\0\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, list):
+        return [_sendable(v) for v in value]
+    if isinstance(value, dict):
+        return {_sendable(k): _sendable(v) for k, v in value.items()}
+    return value
+
+
 class Handler(BaseHTTPRequestHandler):
     app: App
     server_version = "AesopStudio"
@@ -186,6 +198,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, default=str).encode(), "application/json")
 
     def err(self, code: int, msg: str):
+        if code not in (401, 404):  # why something was refused, or the log shows it as any other request
+            self._log(f"  refused ({code}): {redact(' '.join(str(msg).split()))[:300]}\n")
         self.json({"error": msg}, code)
 
     def _session(self) -> str | None:
@@ -202,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > 1_000_000:
             raise ValueError("request too large")
         raw = self.rfile.read(n) if n else b"{}"
-        data = json.loads(raw or b"{}")
+        data = _sendable(json.loads(raw or b"{}"))
         if not isinstance(data, dict):
             raise ValueError("the request body must be a JSON object")
         return data

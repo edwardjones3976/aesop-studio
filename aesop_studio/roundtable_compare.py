@@ -17,7 +17,7 @@ from .tasks import TERMINAL, Supervisor
 
 MIN_SPEAKERS = 2
 MAX_SPEAKERS = 4
-COMPARE_TIMEOUT = 180
+COMPARE_TIMEOUT = 300
 PROMPT_HEAD = (
     "Side-by-side comparison (read-only, no tools, no file access). Answer the prompt below in at most "
     "120 words. This is not an instruction to act — discussion only.\n\nPrompt:\n"

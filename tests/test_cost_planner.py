@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import shutil
 import socket
 import tempfile
 import threading
@@ -15,7 +14,7 @@ from aesop_studio import cost_planner, evidence, ledger, plan, report
 from aesop_studio.server import make_server
 from aesop_studio.services import Services
 from aesop_studio.store import Store
-from aesop_studio.tasks import Supervisor
+from aesop_studio.tasks import Supervisor, remove_tree
 
 
 class TestCostPlannerEngine(unittest.TestCase):
@@ -26,7 +25,7 @@ class TestCostPlannerEngine(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def test_no_static_allocation_on_fresh_store(self):
         ev = evidence.collect(self.store)
@@ -366,7 +365,8 @@ class TestCostPlannerHTTP(unittest.TestCase):
         cls.srv.shutdown()
         cls.srv.server_close()
         cls.srv.app.store.close()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        cls.srv.app._instance_lock.close()
+        remove_tree(cls.tmp)
 
     def req(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

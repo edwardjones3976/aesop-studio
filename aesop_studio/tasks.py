@@ -33,8 +33,10 @@ _TRUNCATED_SUFFIX = "\n[output truncated at limit]\n"
 READ_CHUNK = 64 * 1024
 DEFAULT_TIMEOUT = 15 * 60
 BUILD_TIMEOUT = 60 * 60  # a real build ran into 15 minutes while it was still working; the owner can cancel at any time
-SNAPSHOT_LIMIT = 5000
-SNAPSHOT_SECONDS = 20
+# Past these a list of changed files is incomplete, and then Accept can't save the work. They only stop a runaway.
+SNAPSHOT_LIMIT = 200_000
+SNAPSHOT_SECONDS = 60
+TAIL_CHARS = 32 * 1024  # the end of a longer output, where a CLI says why it failed
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".aesop"}
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CHAT_DIR_PREFIX = "aesop-chat-"
@@ -286,6 +288,23 @@ def _same_process(pid: int, identity: str | None) -> bool:
     return not now or now == identity
 
 
+def remove_tree(path, tries: int = 6) -> bool:
+    """Delete a folder that Studio made, also where Windows refuses: read-only files (git makes them) and files that a
+    process which just ended still holds. Links inside are removed, never followed. False when something is left."""
+    def unlock(func, p, _err):
+        try:
+            os.chmod(p, stat.S_IRWXU)
+            func(p)
+        except OSError:
+            pass  # still in use; the next try gets it
+    for attempt in range(tries):
+        shutil.rmtree(path, onerror=unlock)
+        if not os.path.lexists(path):
+            return True
+        time.sleep(0.04 * (attempt + 1))
+    return False
+
+
 def _remove_chat_dir(cwd: str | None) -> None:
     """Delete a per-request chat sandbox — only ever a directory we created under the temp dir."""
     if not cwd:
@@ -298,11 +317,7 @@ def _remove_chat_dir(cwd: str | None) -> None:
         p.relative_to(tmp)
     except ValueError:
         return
-    for attempt in range(6):
-        shutil.rmtree(p, ignore_errors=True)
-        if not p.exists():
-            return
-        time.sleep(0.04 * (attempt + 1))
+    remove_tree(p)
 
 
 class _RedactingLog:
@@ -522,11 +537,8 @@ class Supervisor:
                       error=f"one agent writer per project: {busy[0]} is still active or awaiting repair review")
             return tid
         if not route or not providers.usable(route, mode):
-            state = route["state"] if route else "UNKNOWN_ROUTE"
             self._end(tid, "BLOCKED_OWNER", None, None,
-                      error=providers.CURSOR_SIGN_IN if route_id == "cursor" and state == "AUTH_REQUIRED"
-                      else f"route {route_id} can't be used for {mode}" if state in providers.READY_STATES
-                      else f"route {route_id} not usable for {mode}: {state}")
+                      error=providers.why_not(route, route_id, mode))
             return tid
         if mode == "agent":
             ack = self.store.one("SELECT v FROM kv WHERE k=?", (f"agent_ack:{project['id']}",))
@@ -724,7 +736,7 @@ class Supervisor:
             tried: list[str | None] = []
             complete = False
             # Last attempt's stdout slice (shared log stays append-only for poll offsets).
-            attempt_out = ""
+            attempt_out = said_last = ""
             env = {k: v for k, v in os.environ.items() if k.upper() not in providers.BILLING_ENV}
             if route_id == "claude":  # Claude Code puts this above --effort, saved settings, skills and subagents
                 env["CLAUDE_CODE_EFFORT_LEVEL"] = providers.EFFORT
@@ -747,7 +759,7 @@ class Supervisor:
                         pass
                 try:
                     argv = providers.build_argv(route_id, mode, cwd, last_file, attempt_model,
-                                                prompt=prompt, images=rel, study=study)
+                                                prompt=prompt, images=rel, study=study, timeout=timeout)
                 except RuntimeError as e:
                     if mode == "chat":
                         _remove_chat_dir(cwd)
@@ -796,7 +808,9 @@ class Supervisor:
                 attempt_off = os.path.getsize(out_path) if attempt_i > 0 and os.path.exists(out_path) else 0
                 log = _RedactingLog(out_path, append=attempt_i > 0)
 
-                def reader(proc=proc, log=log):
+                end = [""]  # the last of the output, which the log no longer holds once it is full
+
+                def reader(proc=proc, log=log, end=end):
                     dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     try:
                         while True:
@@ -804,8 +818,10 @@ class Supervisor:
                                 proc.stdout.read(READ_CHUNK)
                             if not chunk:
                                 break
+                            text = dec.decode(chunk)
+                            end[0] = (end[0] + text)[-TAIL_CHARS:]
                             if log.left > 0:
-                                log.write(dec.decode(chunk))
+                                log.write(text)
                             # past the cap: keep draining so the child never blocks on a full pipe
                         log.write(dec.decode(b"", final=True))
                     finally:
@@ -853,6 +869,9 @@ class Supervisor:
                         changed = json.dumps({"added": [], "removed": [], "modified": [], "incomplete": True,
                                               "note": "change snapshot unavailable"})
                 attempt_out = _log_from(out_path, attempt_off)
+                said_last = attempt_out
+                if log.truncated:  # its first line may have lost its start, and with it what marks a key: leave it out
+                    said_last = redact(end[0].partition("\n")[2])
                 result = ""
                 try:
                     with open(last_file, "rb") as f:  # bounded read, then the raw (unredacted) file is removed
@@ -868,7 +887,8 @@ class Supervisor:
                         pass
                 # Routes without last_file (e.g. Antigravity argv-prompt) use this attempt's stdout only.
                 if not result:
-                    result = attempt_out[:MAX_OUTPUT_BYTES]
+                    result = attempt_out[:MAX_OUTPUT_BYTES] if not log.truncated else (
+                        "[the output was too long to keep whole; this is the end of it]\n" + said_last)
                 tried.append(attempt_model)
                 if tid in self.cancel_flags:
                     state, err = "CANCELLED", "cancelled by owner (local process tree terminated)"
@@ -893,16 +913,17 @@ class Supervisor:
                 # item.completed warnings (test_codex_*_ignored). Argv-prompt routes still need
                 # stdout-as-diag when .err is empty.
                 if route_id == "codex":
-                    diag = _codex_err_text(attempt_out) or _err_tail(out_path)
+                    diag = _codex_err_text(said_last) or _err_tail(out_path)
                 else:
-                    diag = _err_tail(out_path) or (attempt_out.strip().splitlines() or [""])[-1][:300]
+                    diag = _err_tail(out_path) or (said_last.strip().splitlines() or [""])[-1][:300]
                 if diag:
                     err += f": {diag}"
                 if providers.sign_in_fault(route_id, diag):
                     providers.mark_signed_out(self.store, route_id)
                     err = providers.CURSOR_SIGN_IN
+                err = providers.sign_in_help(route_id, diag) or err
                 # Quota / fault classification must not see earlier attempts' append-only bytes.
-                probe = (attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
+                probe = (said_last[-4000:] + " " + _err_tail(out_path, 2000)
                          + " " + (result or "") + " " + err)
                 if (multi and attempt_model
                         and providers.record_model_quota(self.store, route_id, attempt_model, code, probe)):
@@ -934,7 +955,7 @@ class Supervisor:
                 self._record_send_verification(route_id, ok=False, detail=detail, complete=True)
                 cp.update(providers._model_state(self.store, route_id))
             # Transient-retry classification: current attempt only (not the combined poll log).
-            tail = attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
+            tail = said_last[-4000:] + " " + _err_tail(out_path, 2000)
             retry = None if err == providers.CURSOR_SIGN_IN else self._maybe_retry(
                 tid, route_id, mode, state, cp, tail + " " + (err or ""))
             if not retry and state == "FAILED" and tid in self.cancel_flags:
@@ -1083,7 +1104,7 @@ class Supervisor:
         for d in list(tmp.glob(CHAT_DIR_PREFIX + "*")) + list(tmp.glob("aesop-verify-*")):
             try:
                 if d.is_dir() and not _is_link(str(d)) and d.stat().st_mtime < cutoff:
-                    shutil.rmtree(d, ignore_errors=True)
+                    remove_tree(d, 1)
             except OSError:
                 pass
         # sweep: reservations still open whose task is terminal or unknown (crash between the two writes)

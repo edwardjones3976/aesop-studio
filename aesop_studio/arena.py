@@ -239,10 +239,10 @@ def run_both(store: Store, svc, project_id: str, lane_a: str, lane_b: str,
     # Create both conversations and preflight contexts before any provider dispatch so a
     # refusal cannot leave the other lane orphaned mid-send.
     convs: dict[str, dict] = {}
+    for _side, rid, _route in checks:
+        svc.build_context(project_id, None, prompt, [], rid)
     for side, rid, _route in checks:
         convs[side] = svc.new_conversation(project_id, title=f"Arena {side.upper()} · {demo_id}")
-    for side, rid, _route in checks:
-        svc.build_context(project_id, convs[side]["id"], prompt, [], rid)
 
     lanes_out: dict[str, dict] = {}
     try:

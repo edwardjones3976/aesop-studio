@@ -1,6 +1,5 @@
 """Model-assisted proposals: draft findings and conversation summaries stay proposed until accepted."""
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -12,7 +11,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import derive, providers  # noqa: E402
 from aesop_studio.services import Conflict, Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 
 
 class TestDerive(unittest.TestCase):
@@ -27,7 +26,7 @@ class TestDerive(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def wait(self, did):
         end = time.time() + 20

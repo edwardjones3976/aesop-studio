@@ -17,7 +17,8 @@ from pathlib import Path
 
 from .security import redact
 
-TIMEOUT_S = 180
+TIMEOUT_S = 900  # for all of a project's tests together
+SEARCH_S = 30
 OUTPUT_TAIL = 8000
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", "dist", "build", ".tox"}
 _SECRETISH = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION)", re.I)
@@ -33,17 +34,24 @@ def _python(root: Path) -> str | None:
     return shutil.which("python") or shutil.which("python3") or shutil.which("py")
 
 
-def _has_py_tests(root: Path) -> bool:
-    n = 0
+def _py_tests(root: Path) -> list[tuple[Path, str]]:
+    """(start folder, file pattern) for each run that together reach every Python test file. unittest looks only in
+    folders that are packages, so a plain tests folder needs a run that starts there."""
+    found: dict[tuple[Path, str], int] = {}
+    deadline = time.monotonic() + SEARCH_S
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
         for f in filenames:
-            n += 1
-            if f.endswith(".py") and (f.startswith("test_") or f.endswith("_test.py")):
-                return True
-            if n > 4000:
-                return False
-    return False
+            if not f.endswith(".py") or not (f.startswith("test_") or f.endswith("_test.py")):
+                continue
+            start = Path(dirpath)
+            while start != root and (start / "__init__.py").is_file():
+                start = start.parent
+            key = (start, "test*.py" if f.startswith("test") else "*_test.py")
+            found[key] = found.get(key, 0) + 1
+        if time.monotonic() > deadline:
+            break
+    return sorted(found, key=lambda k: -found[k])
 
 
 def detect(root: str) -> dict | None:
@@ -58,7 +66,7 @@ def detect(root: str) -> dict | None:
         npm = shutil.which("npm.cmd") or shutil.which("npm")
         if script and "no test specified" not in script and npm:
             return {"argv": [npm, "test", "--silent"], "label": "npm test", "why": "package.json has a test script"}
-    if _has_py_tests(r):
+    if runs := _py_tests(r):
         py = _python(r)
         if not py:
             return {"argv": None, "label": "python tests", "why": "test files found but no Python interpreter on PATH"}
@@ -70,17 +78,18 @@ def detect(root: str) -> dict | None:
             if ok:
                 return {"argv": [py, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider"], "label": "pytest",
                         "why": "pytest configuration found"}
-        return {"argv": [py, "-m", "unittest", "discover", "-v", "-p", "test*.py"], "label": "python -m unittest",
-                "why": "test_*.py files found"}
+        argvs = [[py, "-m", "unittest", "discover", "-v", *(["-s", str(start)] if start != r else []), "-p", pattern]
+                 for start, pattern in runs]
+        return {"argv": argvs[0], "more": argvs[1:], "label": "python -m unittest", "why": "test_*.py files found"}
     return None
 
 
 def _summary(label: str, out: str, code: int | None) -> tuple[str, int | None, int | None]:
     """(one line, passed, failed) parsed from common runners; falls back to the exit code."""
-    m = re.search(r"Ran (\d+) tests? in [\d.]+s\s*\n+\s*(OK|FAILED)(?: \(([^)]*)\))?", out)
-    if m:
-        total = int(m.group(1))
-        bad = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", m.group(3) or ""))
+    ran = re.findall(r"Ran (\d+) tests? in [\d.]+s\s*\n+\s*(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?", out)
+    if ran:
+        total = sum(int(n) for n, _, _ in ran)
+        bad = sum(int(x) for _, _, says in ran for x in re.findall(r"(?:failures|errors)=(\d+)", says))
         return (f"{total - bad} of {total} passed" if bad else f"all {total} passed"), total - bad, bad
     m = re.search(r"(\d+) passed", out)
     f = re.search(r"(\d+) failed", out)
@@ -101,22 +110,32 @@ def run(root: str) -> dict:
         return {"state": "ERROR", "label": cmd["label"], "note": cmd["why"]}
     env = {k: v for k, v in os.environ.items() if not _SECRETISH.search(k)}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    t0 = time.time()
-    try:
-        p = subprocess.Popen(cmd["argv"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                             env=env, creationflags=NEW_GROUP)
-    except OSError as e:
-        return {"state": "ERROR", "label": cmd["label"], "note": f"could not start: {type(e).__name__}"}
-    try:
-        out, _ = p.communicate(timeout=TIMEOUT_S)
-        code = p.returncode
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        from .tasks import kill_tree
-        kill_tree(p.pid)
-        out, _ = p.communicate()
-        code, timed_out = None, True
-    text = redact((out or b"").decode("utf-8", "replace"))
+    env["CI"] = "1"  # otherwise some npm runners wait for changes for ever instead of ending
+    t0, code, timed_out, text = time.time(), 0, False, ""
+    for argv in [cmd["argv"], *cmd.get("more", [])]:
+        try:
+            p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 env=env, creationflags=NEW_GROUP, start_new_session=os.name != "nt")
+        except OSError as e:
+            return {"state": "ERROR", "label": cmd["label"], "note": f"could not start: {type(e).__name__}"}
+        try:
+            out, _ = p.communicate(timeout=max(1, t0 + TIMEOUT_S - time.time()))
+        except subprocess.TimeoutExpired:
+            from .tasks import kill_tree
+            kill_tree(p.pid)
+            out, _ = p.communicate()
+            timed_out = True
+        text += redact((out or b"").decode("utf-8", "replace")) + "\n"
+        if timed_out:
+            code = None
+            break
+        # 5: this run found no test. That is no failure, but without any test at all it is no pass either.
+        if p.returncode and not (p.returncode == 5 and re.search(r"Ran 0 tests|no tests ran", text)):
+            code = code or p.returncode
+    counts = [int(n) for n in re.findall(r"Ran (\d+) tests? in", text)]
+    if code == 0 and (counts and not any(counts) or "no tests ran" in text):
+        return {"state": "NO_TESTS", "label": cmd["label"], "note": "test files were found, but there is no test in them "
+                "that Python can run"}
     line, passed, failed = _summary(cmd["label"], text, code)
     if timed_out:
         line = f"timed out after {TIMEOUT_S}s"

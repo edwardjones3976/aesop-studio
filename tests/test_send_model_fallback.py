@@ -4,7 +4,6 @@ Extends WO-20261027-002 beyond verify_live into Supervisor._run / Services.send.
 """
 import json
 import os
-import shutil
 import sys
 import tempfile
 import threading
@@ -19,7 +18,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import providers  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 ARGON = "gemini-4-argon-medium"
 FLASH = "gemini-3.8-flash-medium"
@@ -63,7 +62,7 @@ class SendModelFallback(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def _fake_agy_script(self, exhausted: set[str]) -> Path:
         script = self.tmp / f"fake_agy_{time.time_ns()}.py"
@@ -86,7 +85,7 @@ class SendModelFallback(unittest.TestCase):
         return script
 
     def _patch_build(self, script: Path):
-        def build(route_id, mode, cwd, out_file, model=None, prompt=None, images=None, study=None):
+        def build(route_id, mode, cwd, out_file, model=None, prompt=None, images=None, study=None, **_more):
             self.attempts.append(model)
             return [sys.executable, str(script), "--model", model or ARGON, f"-p={prompt or ''}"]
 

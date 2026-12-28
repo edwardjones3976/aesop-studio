@@ -12,6 +12,18 @@ from pathlib import Path
 
 from .security import profile_user
 
+
+class _Handle:
+    """Closes a thread's connection when the thread ends. By itself a connection stays open until Python's next clean-up
+    of reference cycles (it is part of one), and an open file can't be moved or deleted on Windows."""
+
+    def __init__(self, c: sqlite3.Connection):
+        self.c = c
+
+    def __del__(self):
+        self.c.close()
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL, provider_default TEXT,
@@ -102,10 +114,10 @@ class Store:
 
     @contextmanager
     def conn(self):
-        c = getattr(self._local, "c", None)
-        if c is None:
-            c = self._local.c = self._connect()
-        yield c
+        h = getattr(self._local, "h", None)
+        if h is None:
+            h = self._local.h = _Handle(self._connect())
+        yield h.c
 
     @contextmanager
     def tx(self):
@@ -141,7 +153,4 @@ class Store:
 
     def close_thread(self) -> None:
         """Release only the current HTTP worker's handle, keeping the shared store open."""
-        c = getattr(self._local, "c", None)
-        if c is not None:
-            c.close()
-            self._local.c = None
+        self._local.h = None  # its _Handle closes the connection

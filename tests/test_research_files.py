@@ -1,6 +1,5 @@
 """Firecrawl chat route (network mocked) and file/folder attachments in chat."""
 import os
-import shutil
 import socket
 import tempfile
 import time
@@ -15,7 +14,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import providers, research_routes, researcher  # noqa: E402
 from aesop_studio.services import FILE_BUDGET, Services, _clean_rel_name  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 
 def fake_post(url, body, key):
@@ -38,7 +37,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def wait(self, tid):
         end = time.time() + 20
@@ -58,7 +57,7 @@ class TestReasons(Base):
         route = {"id": "x", "state": "READY_INCLUDED", "supported_modes": ["chat"]}
         with mock.patch.object(providers, "cached", return_value={"x": route}):
             t = self.sup.get(self.sup.create(self.p, "x", "build it", mode="agent"))
-        self.assertEqual((t["state"], t["error"]), ("BLOCKED_OWNER", "route x can't be used for agent"))
+        self.assertEqual((t["state"], t["error"]), ("BLOCKED_OWNER", "x can't be used for Build"))
 
 
 class TestResearchRoutes(Base):

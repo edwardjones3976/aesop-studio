@@ -3029,6 +3029,10 @@ async function renderChat() {
         if (stick) toBottom();
       });
     }
+    if (!user && Array.isArray(meta.files_cut) && meta.files_cut.length) {
+      const few = meta.files_cut.slice(0, 5).join(", "), more = meta.files_cut.length - 5;
+      body = h("div", {}, body, h("p", { class: "faint" }, `${routeName(m.provider)} did not get everything you attached: ${few}${more > 0 ? ` and ${more} more` : ""}.${["codex", "claude"].includes(m.provider) ? "" : " Codex and Claude Code have the most room."}`));
+    }
     // Regenerate and Edit belong to the newest messages only, so they are redrawn without touching the text.
     const redoEl = h("span", { class: "mredo" }); let newest = null;
     redoUpd[m.id] = () => { const now = m.id === lastIds.user || m.id === lastIds.asst; if (now !== newest) { newest = now; redoEl.replaceChildren(...(redoActions(m) || [])); } };

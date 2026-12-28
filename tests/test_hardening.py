@@ -3,7 +3,6 @@ import hashlib
 import http.server
 import json
 import os
-import shutil
 import sqlite3
 import tempfile
 import threading
@@ -21,7 +20,7 @@ from aesop_studio.security import (FetchError, LineRedactor, ScopeError, redact,
                                    sanitize_url, validate_root)
 from aesop_studio.services import Conflict, Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor, TERMINAL  # noqa: E402
+from aesop_studio.tasks import Supervisor, TERMINAL, remove_tree  # noqa: E402
 
 _PEM_KIND = "RSA " + "PRIVATE" + " KEY"
 PEM = ("-----" + "BEGIN " + _PEM_KIND + "-----\n"
@@ -55,7 +54,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
 
 # ---------- security-03: pinned fetch never goes through env proxies ----------

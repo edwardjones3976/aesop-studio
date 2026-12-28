@@ -16,7 +16,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import local_builder, providers, team  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 from tests.test_local_brain import FAKE  # noqa: E402
 
 SCORE = """import { max } from "./math";
@@ -396,7 +396,7 @@ class BuildInStudio(unittest.TestCase):
     """The whole way: a build task, the child process, the change, and tests that wait for the owner."""
     def test_build_then_tests_wait_for_the_owner(self):
         tmp = Path(tempfile.mkdtemp(prefix="aesop-builder-"))
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.addCleanup(remove_tree, tmp)
         root, fake = tmp / "p", tmp / "LocalBrain"
         root.mkdir()
         fake.mkdir()

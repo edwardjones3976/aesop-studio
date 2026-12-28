@@ -60,7 +60,7 @@ MAX_IDEA = 4000
 MAX_FIELD = 2000
 # Fits a full generate() scaffold (max idea + four fields + section labels), not a silent 8k cut.
 MAX_PROMPT = MAX_IDEA + 4 * MAX_FIELD + 2048
-ENHANCE_TIMEOUT = 120
+ENHANCE_TIMEOUT = 300
 ENHANCE_PREFERRED = (
     "simulated", "claude", "codex", "cursor", "antigravity",
 )

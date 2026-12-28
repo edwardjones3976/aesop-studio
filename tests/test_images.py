@@ -1,7 +1,6 @@
 """Photos in chat: detection by content, per-message limits, provider gating, and delivery to each route type."""
 import base64
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -13,7 +12,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import providers, security  # noqa: E402
 from aesop_studio.services import IMAGE_ROUTES, MAX_IMAGES_PER_MESSAGE, Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor, _data_urls  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, _data_urls, remove_tree  # noqa: E402
 
 # 1x1 PNG and a tiny JPEG header with a SOF0 marker (2x3)
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
@@ -34,7 +33,7 @@ class TestImages(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def test_images_detected_by_content_not_name(self):
         self.assertEqual(security.image_kind(PNG), "png")

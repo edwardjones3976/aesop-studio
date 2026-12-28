@@ -1,6 +1,5 @@
 """Browser drive: guards and action mapping (offline; no real Chrome, no provider calls)."""
 import os
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +10,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import browse_agent, providers  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 
 
 class FakeBrowser:
@@ -40,7 +39,7 @@ class TestDrive(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def test_start_guards(self):
         with self.assertRaises(ValueError):                       # too short a goal

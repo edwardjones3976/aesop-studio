@@ -16,7 +16,6 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-MAX_EXTRACT_CHARS = 60_000
 MAX_FETCH_BYTES = 2 * 1024 * 1024
 TEXT_EXTS = {".txt", ".md", ".markdown", ".py", ".js", ".ts", ".json", ".csv", ".html", ".htm",
              ".css", ".yaml", ".yml", ".toml", ".ini", ".xml", ".log", ".ps1", ".sh", ".sql", ".rst",
@@ -329,6 +328,28 @@ def image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _decode(data: bytes) -> tuple[str | None, str]:
+    """(text, note), or (None, why not). Windows programs also save text as UTF-16 (PowerShell's ">") or in the
+    Windows character set, and those files are as real as UTF-8 ones."""
+    try:
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text, note = data.decode("utf-16"), "UTF-16 text converted."
+            if text and not any(c < "\u0250" for c in text):  # even Chinese text has line ends or digits
+                return None, "Binary content detected."
+        else:
+            text, note = data.decode("utf-8-sig"), ""
+    except UnicodeDecodeError:
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return None, "Binary content detected."
+        text, note = data.decode("cp1252", "replace"), "Not UTF-8, so read as Windows text; check accented letters."
+        if text.count("\ufffd") > len(text) // 100:
+            return None, "File is not text."
+    odd = sum(text.count(chr(c)) for c in range(32) if chr(c) not in "\t\n\r\f\x1b")
+    if "\x00" in text or odd > len(text) // 100 + 1:
+        return None, "Binary content detected."
+    return text, note
+
+
 def extract(name: str, data: bytes) -> tuple[str, str | None, str]:
     """Return (status, text, note). Never claims to have read what it could not."""
     ext = Path(name).suffix.lower()
@@ -349,19 +370,12 @@ def extract(name: str, data: bytes) -> tuple[str, str | None, str]:
         return "unsupported", None, f"{ext} content is not extracted; original preserved with hash."
     if ext and ext not in TEXT_EXTS:
         return "unsupported", None, f"{ext} is not a supported text format."
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return "malformed", None, "File is not valid UTF-8 text."
-    if "\x00" in text:
-        return "malformed", None, "Binary content detected."
-    note = ""
+    text, note = _decode(data)
+    if text is None:
+        return "malformed", None, note
     if ext in (".html", ".htm"):
         _, text = html_to_text(text)
         note = "HTML converted to plain text; scripts/styles removed."
-    if len(text) > MAX_EXTRACT_CHARS:
-        text = text[:MAX_EXTRACT_CHARS]
-        note = (note + " " if note else "") + f"Truncated to first {MAX_EXTRACT_CHARS} characters."
     return "extracted", text, note or "Full text extracted."
 
 
