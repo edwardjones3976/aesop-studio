@@ -145,7 +145,8 @@ def profile_user(path: Path) -> str:
     """Check the actual desktop account, never an HTTP header, user name or environment field."""
     import hashlib
     if path.is_symlink() or _is_link(path):
-        raise PermissionError("Studio requires an owned profile")
+        raise PermissionError(f"Studio requires an owned profile, and {path} is a link. If you moved the data "
+                              "folder, set AESOP_DATA to the real one")
     if os.name != "nt":
         uid = os.geteuid()
         if path.stat().st_uid != uid:

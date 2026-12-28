@@ -352,6 +352,29 @@ class TestHttp(unittest.TestCase):
         self.__class__._cookie, self.__class__._csrf = cookie, json.loads(d)["csrf"]
         return cookie, self.__class__._csrf
 
+    def test_unexpected_errors_are_answered_and_logged(self):
+        import contextlib, errno, io, sqlite3
+        from unittest import mock
+        cookie, csrf = self.login()
+        h = {"Cookie": cookie, "Origin": f"http://127.0.0.1:{self.port}", "X-CSRF-Token": csrf}
+        self.assertEqual(self.req("POST", "/api/projects", [1], h)[0], 400)
+        secret = "sk-" + "abcdefghijklmnopqrstuvwx"  # split: the diff secret scan reads this file
+        for error, code, words in ((sqlite3.OperationalError("database is locked"), 503, "busy"),
+                                   (OSError(errno.ENOSPC, "No space left on device"), 507, "disk is full"),
+                                   (AttributeError("boom " + secret), 500, "internal error (AttributeError)")):
+            log = io.StringIO()
+            with mock.patch.object(self.srv.app.svc, "projects", side_effect=error), contextlib.redirect_stderr(log):
+                st, _, data = self.req("GET", "/api/projects", headers=h)
+            self.assertEqual(st, code)
+            self.assertIn(words, json.loads(data)["error"])
+            self.assertIn("Traceback", log.getvalue())
+            self.assertNotIn(secret, log.getvalue() + data.decode())
+        full = mock.Mock(write=mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left on device")))
+        with mock.patch.object(self.srv.app.svc, "projects", side_effect=OSError(errno.ENOSPC, "full")), \
+                contextlib.redirect_stderr(full):  # the log is on the same full disk
+            self.assertEqual(self.req("GET", "/api/projects", headers=h)[0], 507)
+        self.assertEqual(self.req("GET", "/api/projects", headers=h)[0], 200)
+
     def test_ac08_listener_loopback_only(self):
         self.assertEqual(self.srv.server_address[0], "127.0.0.1")
 

@@ -392,11 +392,13 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(local_brain_client.installed(), (None, "Local Brain was not found on this PC"))
             self.assertIn("not found on this PC", self.run_client("overview").stderr)
 
-    def test_chat_is_the_only_mode_and_it_costs_nothing(self):
+    def test_chat_and_build_are_the_only_modes_and_they_cost_nothing(self):
         argv = providers.build_argv("local-brain", "chat", "cwd", "out.txt", prompt="hi")
         self.assertEqual(argv[-2:], ["chat", "out.txt"])
         self.assertNotIn("hi", argv)
-        for mode, kw in (("agent", {}), ("chat", {"model": "opus"}), ("chat", {"prompt": "x" * 12_001})):
+        argv = providers.build_argv("local-brain", "agent", "cwd", "out.txt", prompt="hi")
+        self.assertEqual((Path(argv[-3]).name, *argv[-2:]), ("local_builder.py", "build", "out.txt"))
+        for mode, kw in (("study", {}), ("agent", {"model": "opus"}), ("chat", {"model": "opus"}), ("chat", {"prompt": "x" * 12_001})):
             with self.subTest(mode=mode, kw=list(kw)), self.assertRaises(RuntimeError):
                 providers.build_argv("local-brain", mode, "cwd", "out.txt", **kw)
         with mock.patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "1"}):
@@ -404,5 +406,5 @@ class LocalBrain(unittest.TestCase):
             self.addCleanup(store.close)
             route = providers.refresh(store)["local-brain"]
             self.assertEqual((route["display_name"], route["state"], route["supported_modes"]),
-                             ("Local Brain", "UNVERIFIED", ["chat"]))
+                             ("Local Brain", "UNVERIFIED", ["chat", "agent"]))
             self.assertTrue(ledger.reserve(store, route["provider"], "local-brain", route["billing_basis"], None))
