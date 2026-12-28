@@ -97,9 +97,13 @@ def _change_files(root: str, changed: dict | None) -> tuple[str, list[tuple[str,
     reviewed, but Studio could not read them or they are very large, so they stand in the way of an approval."""
     files, named, unread = [], [], []
 
+    def cached(f) -> bool:
+        """In a folder that a tool marked as its cache, such as Cargo's target. The project's own folder never counts."""
+        return any((Path(root) / d / "CACHEDIR.TAG").is_file() for d in PurePosixPath(f).parents if d.parts)
+
     def add(f, body, why=""):
         f = f.replace(os.sep, "/")
-        if GENERATED.search(f):
+        if GENERATED.search(f) or cached(f):
             why = "generated"
         if why:
             (named if why in ("generated", "not text", "a link") else unread).append(f"{f} ({why})")

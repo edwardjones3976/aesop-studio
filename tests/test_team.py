@@ -613,6 +613,13 @@ class TestLongReviews(unittest.TestCase):
         self.assertEqual((r["verdict"], r["left_out"]), ("unclear", ["long.js (very large)"]))
         self.assertIn("long.js (very large)", sup.turns[0])
 
+    def test_a_tools_cache_folder_is_named_and_the_project_folder_is_not_one(self):
+        (self.root / "target" / "release").mkdir(parents=True)
+        for f in ("CACHEDIR.TAG", "target/CACHEDIR.TAG", "target/release/x.d"):
+            (self.root / f).write_text("text", encoding="utf-8")
+        _, files, named, _ = team._change_files(str(self.root), {"added": ["mod 0.py", os.path.join("target", "release", "x.d")]})
+        self.assertEqual(([f for f, _ in files], named), (["mod 0.py"], ["target/release/x.d (generated)"]))
+
     def test_no_issue_is_dropped_and_the_last_look_counts(self):
         def answer(p, n):
             whole = "judge the change as a whole" in p
