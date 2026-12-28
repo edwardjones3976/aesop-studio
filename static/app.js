@@ -2986,7 +2986,9 @@ async function renderChat() {
         if (v && v.text && v.text.trim()) redo(m, { text: v.text, provider: v.provider }, `Resent to ${routeName(v.provider)}…`);
       } }, icon("note", "sm"), "Edit"));
       bits.push(h("button", { type: "button", class: "linkish msave", title: "Put this message in Build, where work runs in the project folder. Nothing starts until you press Start task.",
-        onclick: () => { ssSet("aesop.draft.build." + pid, buildDraft(ssGet("aesop.draft.build." + pid), m.content)); setTab("agent"); } }, icon("terminal", "sm"), "Build this"));
+        onclick: () => { ssSet("aesop.draft.build." + pid, buildDraft(ssGet("aesop.draft.build." + pid), m.content)); setTab("agent");
+          const n = (m.meta?.attachments || []).length;  // Builds read the project folder; uploads live in Studio's own data folder.
+          if (n) banner(`Your message is in Build, but its ${n === 1 ? "attachment is" : n + " attachments are"} not. Put what the build needs in the project folder before you press Start task.`, "bad"); } }, icon("terminal", "sm"), "Build this"));
     }
     return bits.length ? bits : null;
   };
