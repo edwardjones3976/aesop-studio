@@ -41,6 +41,7 @@ from . import (
     researcher,
     roundtable,
     roundtable_compare,
+    safety,
 )
 from .security import MAX_UPLOAD_BYTES, ScopeError, profile_user, redact
 from .services import Conflict, Services
@@ -105,6 +106,7 @@ class App:
         self.port = port
         self._instance_lock = _lock_data_dir(data_dir)
         try:
+            safety.check(Path(data_dir).resolve())
             self.store = Store(data_dir)
         except BaseException:
             self._instance_lock.close()
@@ -1180,7 +1182,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         srv = make_server(a.data, a.port, a.port_tries, fallback_ephemeral=a.port_tries > 1)
-    except (InstanceLockError, PortUnavailableError, PermissionError) as e:
+    except (InstanceLockError, PortUnavailableError, PermissionError, safety.DataDamagedError) as e:
         print(f"Aesop Studio not started: {e}", file=sys.stderr)
         raise SystemExit(2)
     a.port = srv.app.port
@@ -1229,7 +1231,16 @@ def main(argv=None):
                 print(f"background verification pass failed: {type(e).__name__}")
             time.sleep(600)
 
+    def copy_watch():
+        while True:
+            try:
+                safety.daily_copy(srv.app.store.data_dir)
+            except Exception as e:  # noqa: BLE001 - a full disk must not end the watcher; the log says why
+                Handler._log(f"The daily copy of the database was not made: {type(e).__name__}: {redact(str(e))}\n")
+            time.sleep(3600)
+
     threading.Thread(target=relogin_watch, daemon=True).start()
+    threading.Thread(target=copy_watch, daemon=True).start()
     threading.Thread(target=reverify_watch, daemon=True).start()
     if srv.app.reconciled:
         print(f"Reconciled {len(srv.app.reconciled)} unfinished task(s) from the previous run.")
