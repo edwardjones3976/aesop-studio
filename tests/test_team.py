@@ -105,10 +105,6 @@ class TestTeam(unittest.TestCase):
         self.assertNotIn("simulated", team.reviewers(self.store, "simulated"))  # never reviews its own work
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestBuildTests(TestTeam):
     def test_tests_run_after_build_and_reach_the_reviewer(self):
         (self.root / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -335,10 +331,10 @@ class TestAcceptSavesWork(TestTeam):
         (self.root / ".git" / "info" / "attributes").write_text("* filter=x diff=x\n", encoding="utf-8")
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "made-up"}):
             tid = self.reviewed()
-            self.assertIn("print('v2')", team._change_text(str(self.root), None)[1])
+            self.assertIn("print('v2')", str(team._change_files(str(self.root), None)[1][0][1]))
             self.git_out("config", "filter.x.clean", run)
             changed = {"modified": ["app.py"]}
-            self.assertIn("print('v2')", team._change_text(str(self.root), changed)[1])
+            self.assertIn("print('v2')", team._change_files(str(self.root), changed)[1][0][1])
             with self.assertRaisesRegex(ValueError, "filter.x.clean"):
                 self.accept(tid)
             self.assertFalse(ran.exists())
@@ -443,3 +439,190 @@ class TestAcceptSavesWork(TestTeam):
 # Each subclass above would otherwise repeat every test it inherits.
 for _name in [n for n in vars(TestTeam) if n.startswith("test_")]:
     setattr(TestAcceptSavesWork, _name, None)
+
+
+class FakeReviewer:
+    """Stands in for the task supervisor: `answer(prompt, n)` gives (state, error or reply) for the n-th turn."""
+
+    def __init__(self, build, answer):
+        self.build, self.answer, self.turns, self.cancelled = build, answer, [], []
+
+    def create(self, project, reviewer, prompt, mode, timeout):
+        n = len(self.turns)
+        self.turns.append(prompt)
+        state, said = self.answer(prompt, n)
+        self.last = {"id": f"t{n}", "state": state, "error": None if state == "COMPLETED" else said,
+                     "checkpoint": json.dumps({"result": said if state == "COMPLETED" else ""})}
+        return f"t{n}"
+
+    def final(self, tid):
+        return self.build if tid == self.build["id"] else self.last
+
+    get = final
+
+    def output(self, tid):
+        return "out", 0
+
+    def cancel(self, tid):
+        self.cancelled.append(tid)
+
+
+APPROVE = json.dumps({"verdict": "approve", "summary": "fine", "issues": []})
+
+
+class TestLongReviews(unittest.TestCase):
+    """2026-12-28: Antigravity and Local Brain refused to review a normal 31-file build, because it was too long."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aesop-long-"))
+        self.root = self.tmp / "p"
+        self.root.mkdir()
+        self.store = Store(self.tmp / "d")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(self.store.close)
+        for n in range(6):
+            (self.root / f"mod {n}.py").write_text(
+                "".join(f'print("module {n}", "line {i}", "C:\\\\x\\\\")\n' for i in range(150)), encoding="utf-8")
+        (self.root / "long.js").write_text("x" * 9000 + '"' * 3000, encoding="utf-8")
+        (self.root / "Cargo.lock").write_text("LOCKFILE\n" * 5000, encoding="utf-8")
+        (self.root / "tool.exe").write_bytes(b"MZ\0\0" * 5000)
+        self.changed = {"added": sorted(p.name for p in self.root.iterdir()), "modified": [], "removed": []}
+        self.build = {"id": "b", "state": "COMPLETED", "project_id": "p", "provider": "codex", "prompt": 'Do "it" \\" ' * 2000,
+                      "checkpoint": json.dumps({"result": '"' * 9000}), "changed_files": json.dumps(self.changed)}
+        self.project = {"id": "p", "name": "P", "root": str(self.root),
+                        "transfer_policy": dict.fromkeys(("antigravity", "local-brain", "claude", "paid"), True)}
+        self.enterContext(patch.object(team, "RETRY_WAITS", (0, 0)))
+
+    def review(self, answer, reviewer="antigravity", go_on=False):
+        sup = answer if isinstance(answer, FakeReviewer) else FakeReviewer(self.build, answer)
+        svc = type("Svc", (), {"project": lambda _, pid: self.project})()
+        if go_on:
+            rec = team.get(self.store, "b")
+            self.assertTrue(rec["can_continue"])
+            with patch.object(team, "watch"):
+                team.retry(self.store, sup, svc, "b", go_on=True)
+        else:
+            team._drop_work(self.store, "b")
+            team.plan(self.store, "b", reviewer)
+        return team.run_review(self.store, sup, svc, "b"), sup
+
+    def all_sent(self, prompts):
+        sent = "\n".join(prompts)
+        for n in range(6):
+            for i in range(150):
+                self.assertIn(f'print("module {n}", "line {i}",', sent)
+        self.assertGreaterEqual(sent.count("x"), 9000)
+        self.assertNotIn("LOCKFILE", sent)
+
+    def test_every_reviewer_gets_everything_in_prompts_that_fit(self):
+        for rid in ("antigravity", "local-brain", "claude"):
+            with self.subTest(rid):
+                r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE), rid)
+                self.assertEqual((r["state"], r["verdict"], r["note"], r["can_continue"]), ("DONE", "approve", None, False))
+                self.assertEqual((r["parts_done"], len(sup.turns)), (r["parts"], r["parts"] + 1))
+                self.all_sent(sup.turns)
+                for p in sup.turns:
+                    self.assertLessEqual(providers.prompt_size(rid, p), providers.prompt_limit(rid) or team.PROMPT_CHARS)
+                self.assertIn("tool.exe (not text)", sup.turns[0])
+                self.assertIn("judge the change as a whole", sup.turns[-1])
+                self.assertIsNone(team._load_work(self.store, "b"))
+
+    def test_a_reviewer_that_takes_less_than_expected_gets_smaller_parts(self):
+        for why in ("this part of the change is too long for Local Brain", "[WinError 206] The filename or extension is too long"):
+            r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE) if len(p) < 9000 else ("FAILED", why), "local-brain")
+            self.assertEqual((r["state"], r["verdict"]), ("DONE", "approve"), r["note"])
+            self.all_sent([p for p in sup.turns if len(p) < 9000])
+
+    def test_an_answer_cut_off_at_its_length_limit_gets_smaller_parts(self):
+        r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE if n else APPROVE[:30]))
+        self.assertEqual((r["verdict"], r["note"]), ("approve", None))
+        self.all_sent(sup.turns[1:])
+
+    def test_a_passing_fault_is_tried_again_and_a_lasting_one_keeps_the_finished_parts(self):
+        r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: busy") if n in (1, 2) else ("COMPLETED", APPROVE))
+        self.assertEqual((r["verdict"], len(sup.turns)), ("approve", r["parts"] + 3))
+
+        r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: gone") if n >= 2 else ("COMPLETED", APPROVE))
+        self.assertEqual((r["state"], r["verdict"], r["parts_done"], len(sup.turns)), ("DONE", "unclear", 2, 5))
+        self.assertIn("gone", r["note"])
+        r, more = self.review(lambda p, n: ("COMPLETED", APPROVE), go_on=True)
+        self.assertEqual((r["verdict"], r["note"], len(more.turns)), ("approve", None, r["parts"] - 2 + 1))
+        self.all_sent(sup.turns[:2] + more.turns)
+
+    def test_a_used_up_quota_is_not_tried_again(self):
+        r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: Individual quota reached"))
+        self.assertEqual((r["state"], len(sup.turns)), ("FAILED", 1))
+
+    def test_going_on_after_the_files_changed_starts_over(self):
+        self.review(lambda p, n: ("BLOCKED_OWNER", "route off") if n else ("COMPLETED", APPROVE))
+        (self.root / "mod 0.py").write_text("print('new')\n", encoding="utf-8")
+        r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE), go_on=True)
+        self.assertEqual(len(sup.turns), r["parts"] + 1)
+        self.assertIn("print('new')", sup.turns[0] + sup.turns[1])
+
+    def test_a_restart_goes_on_with_the_finished_parts(self):
+        class Crash(BaseException):
+            pass
+
+        def dies(p, n):
+            if n == 2:
+                raise Crash
+            return "COMPLETED", APPROVE
+        with self.assertRaises(Crash):
+            self.review(dies)
+        self.assertEqual(team.get(self.store, "b")["state"], "REVIEWING")
+        with patch.object(team, "watch") as watch:
+            self.assertEqual(team.resume(self.store, None, None), 1)
+        watch.assert_called_once()
+        sup = FakeReviewer(self.build, lambda p, n: ("COMPLETED", APPROVE))
+        r = team.run_review(self.store, sup, type("Svc", (), {"project": lambda _, pid: self.project})(), "b")
+        self.assertEqual((r["verdict"], len(sup.turns)), ("approve", r["parts"] - 2 + 1))
+
+    def test_the_owner_can_stop_a_long_review(self):
+        def answer(p, n):
+            if n == 1:
+                team.stop(self.store, sup, "b")
+            return "COMPLETED", APPROVE
+        sup = FakeReviewer(self.build, answer)
+        r, _ = self.review(sup)
+        self.assertEqual((r["state"], r["note"], r["parts_done"], len(sup.turns)), ("DONE", "you stopped it", 1, 2))
+        self.assertIn("t1", sup.cancelled)
+        with self.assertRaises(ValueError):
+            team.stop(self.store, sup, "b")
+        r, _ = self.review(lambda p, n: ("COMPLETED", APPROVE), go_on=True)
+        self.assertEqual(r["verdict"], "approve")
+
+    def test_many_turns_and_paid_turns_wait_for_a_yes(self):
+        with patch.object(team, "TURNS_BEFORE_ASKING", 2):
+            r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE))
+            self.assertEqual((len(sup.turns), r["parts_done"], r["verdict"], r["can_continue"]), (2, 2, "unclear", True))
+        routes = {"paid": {"billing_basis": "metered"}}
+        with patch.object(providers, "cached", return_value=routes):
+            r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE), "paid")
+            self.assertEqual((len(sup.turns), r["parts_done"], r["can_continue"]), (1, 1, True))
+            r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: 503"), "paid")
+            self.assertEqual((len(sup.turns), r["state"]), (1, "FAILED"))
+
+    def test_an_outage_does_not_split_for_ever(self):
+        r, sup = self.review(lambda p, n: ("FAILED", "timed out after 300s"))
+        self.assertEqual((r["state"], len(sup.turns)), ("FAILED", 2))
+
+    def test_unread_files_are_named_and_stop_an_approval(self):
+        with patch.object(team, "MAX_FILE_BYTES", 11_000):
+            r, sup = self.review(lambda p, n: ("COMPLETED", APPROVE))
+        self.assertEqual((r["verdict"], r["left_out"]), ("unclear", ["long.js (very large)"]))
+        self.assertIn("long.js (very large)", sup.turns[0])
+
+    def test_no_issue_is_dropped_and_the_last_look_counts(self):
+        def answer(p, n):
+            whole = "judge the change as a whole" in p
+            issue = {"file": "a.py", "line": n, "severity": "medium" if whole else "low", "problem": f"p{n}", "fix": ""}
+            return "COMPLETED", json.dumps({"verdict": "approve", "summary": "whole" if whole else "part", "issues": [issue]})
+        r, sup = self.review(answer)
+        self.assertEqual((r["verdict"], r["summary"], len(r["issues"])), ("changes", "whole", len(sup.turns)))
+        self.assertEqual(r["issues"][0]["severity"], "medium")
+        self.assertIn("p0", sup.turns[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

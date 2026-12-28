@@ -73,6 +73,15 @@ NOT_READ = "\n\n[Brain could not load again to finish this, so this is what it g
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
+REVIEW = "You are reviewing a change another AI"  # how every prompt of Studio's second opinion starts (team.py)
+REVIEW_REPLY = {
+    "type": "object", "additionalProperties": False, "required": ["verdict", "summary", "issues"], "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "changes"]}, "summary": {"type": "string"},
+        "issues": {"type": "array", "maxItems": 8, "items": {
+            "type": "object", "additionalProperties": False, "required": ["file", "severity", "problem", "fix"], "properties": {
+                "file": {"type": "string"}, "line": {"type": "integer"},
+                "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                "problem": {"type": "string"}, "fix": {"type": "string"}}}}}}
 SORT = (
     "Sort the latest user message into one kind. Do not answer it. Reply with JSON.\n"
     "'compute': counting, adding, dates, sorting or comparing, when everything needed is written in the message or an "
@@ -1385,6 +1394,28 @@ def start_when_free(engine) -> float:
         time.sleep(min(2, max(0.1, deadline - time.monotonic())))
 
 
+def _review(prompt: str) -> str:
+    """One part of a second opinion. It is read and judged, never sorted, run or tested as if it were a question."""
+    from LocalBrain.engine import DualGpuBrainEngine
+    engine = DualGpuBrainEngine(provider="lb-brain")
+    _widen(engine)
+    start_when_free(engine)
+    try:
+        reply = engine.chat([
+            {"role": "system", "content": "You are a careful code reviewer. You only have the text you are given: you can't open "
+             "files or run anything. Report only problems you can point to in that text. Reply with JSON."},
+            {"role": "user", "content": prompt}], max_tokens=MAX_ANSWER_TOKENS, json_schema=REVIEW_REPLY)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            raise ValueError("this part of the change is too long for Local Brain") from exc
+        raise
+    finally:
+        engine.stop()
+    if not reply["content"]:
+        raise ValueError("Local Brain returned no text")
+    return reply["content"]
+
+
 def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str:
     """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all.
     With may_ask it raises Asking, once Brain is unloaded, when Brain wants to ask the other assistants first."""
@@ -1559,7 +1590,8 @@ def main() -> int:
         if sys.argv[1] == "overview":
             print(json.dumps(_overview()), flush=True)
         else:
-            text = _answer(sys.stdin.read())
+            prompt = sys.stdin.read()
+            text = _review(prompt) if prompt.startswith(REVIEW) else _answer(prompt)
             print(text, flush=True)
             Path(sys.argv[2]).write_text(text, encoding="utf-8")
         return 0

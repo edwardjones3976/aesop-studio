@@ -65,6 +65,21 @@ def _agy_cmd() -> list[str] | None:
 # 32,767 characters, so longer prompts are refused rather than truncated).
 ARGV_PROMPT_ROUTES = {"antigravity"}
 MAX_ARGV_PROMPT = 24_000
+
+
+def prompt_limit(rid: str) -> int | None:
+    """The largest prompt, by prompt_size, that this route takes in one turn, or None when it has no limit of its own."""
+    from . import local_brain_client
+    return {"antigravity": MAX_ARGV_PROMPT, "local-brain": local_brain_client.MAX_PROMPT}.get(rid)
+
+
+def prompt_size(rid: str, text: str) -> int:
+    """Characters, or what they take up on a Windows command line, where a quote needs a backslash of its own."""
+    if rid in ARGV_PROMPT_ROUTES:
+        return len(subprocess.list2cmdline([text]).encode("utf-16-le", "surrogatepass")) // 2
+    return len(text)
+
+
 # Live-verified CLI routes: an owner-triggered minimal call is the only proof of usable access + quota.
 LIVE_VERIFY_ROUTES = {"cursor", "antigravity"}
 VERIFY_MAX_AGE_S = 7 * 24 * 3600

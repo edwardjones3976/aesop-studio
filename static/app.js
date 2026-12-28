@@ -3341,7 +3341,14 @@ function reviewPanel(tid, box, openTask, rv) {
     }
     box.hidden = false;
     if (r.state === "WAITING_FOR_BUILD") { put(head, tv, h("p", { class: "muted" }, done ? `${who} is about to review…` : `${who} reviews the change as soon as the build finishes.`)); return; }
-    if (r.state === "REVIEWING") { put(head, tv, h("p", { class: "muted" }, `${who} is reviewing the change (${r.change_kind || "changes"}, ${Number(r.change_chars || 0).toLocaleString()} chars)…`)); return; }
+    if (r.state === "REVIEWING") {
+      const where = r.parts > 1 ? (r.parts_done < r.parts ? ` Part ${r.parts_done + 1} of ${r.parts}.` : " Last look at the whole change.") : "";
+      put(head, tv, h("p", { class: "muted" }, `${who} is reviewing the change (${r.change_kind || "changes"}, ${Number(r.change_chars || 0).toLocaleString()} chars)…${where}`),
+        h("div", { class: "row" }, abtn("Stop review", async () => {
+          try { await api("POST", `/api/tasks/${tid}/review/stop`); sig = ""; setTimeout(tick, 800); } catch (e) { banner(e.message, "bad"); }
+        }, "ghost sm", "x")));
+      return;
+    }
     if (r.state !== "DONE") {
       const sel = reviewerPick(r.reviewer);
       const fix = r.state === "BLOCKED" ? abtn(`Allow files to ${who}`, async () => {
@@ -3354,7 +3361,8 @@ function reviewPanel(tid, box, openTask, rv) {
         h("div", { class: "row" }, fix, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null));
       return;
     }
-    const [lbl, tone_] = RV_LABEL[r.verdict] || RV_LABEL.unclear;
+    const partial = r.verdict === "unclear" && (r.note || (r.left_out || []).length);
+    const [lbl, tone_] = partial ? ["Review incomplete", "warn"] : RV_LABEL[r.verdict] || RV_LABEL.unclear;
     const checks = (r.issues || []).map((it, n) => {
       const cb = h("input", { type: "checkbox", id: `rvi-${tid}-${n}` }); cb.checked = it.severity !== "low";
       return { cb, li: h("li", { class: "rvissue sev-" + it.severity }, h("label", { for: `rvi-${tid}-${n}` }, cb,
@@ -3375,14 +3383,22 @@ function reviewPanel(tid, box, openTask, rv) {
     }, "sm", "check");
     acceptBtn.disabled = !!r.accepted_at;
     const resel = r.accepted_at ? null : reviewerPick(r.reviewer);
-    const reviewText = () => [`${lbl} by ${who}`, r.summary, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
+    const some = (l) => l.slice(0, 8).join(", ") + (l.length > 8 ? ` and ${l.length - 8} more` : "");
+    const gaps = [
+      r.note ? `This review is not finished: ${who} did ${r.parts_done} of ${r.parts} parts${r.parts > 1 && r.parts_done === r.parts ? ", but not the last look at the whole change" : ""}. Reason: ${r.note}. Finished parts are kept.` : "",
+      (r.left_out || []).length ? `Studio could not give these files to ${who}, so check them yourself: ${some(r.left_out)}.` : "",
+      (r.named_only || []).length ? `Named to the reviewer without their contents: ${some(r.named_only)}.` : ""].filter(Boolean);
+    const reviewText = () => [`${lbl} by ${who}`, r.summary, ...gaps, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
     put(head, tv,
       h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`), copyBtn(reviewText, "review")),
-      r.summary ? h("p", {}, r.summary) : null,
+      ...String(r.summary || "").split("\n").filter(Boolean).map((l) => h("p", {}, l)),
+      ...gaps.map((g) => h("p", { class: "faint" }, g)),
       checks.length ? h("ul", { class: "rvissues" }, ...checks.map((c) => c.li)) : h("p", { class: "muted" }, "No issues listed."),
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
       !r.fix_task && !last && r.verdict !== "approve" ? note : null,
-      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
+      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, r.can_continue && !r.accepted_at ? abtn("Continue review", async () => {
+        try { await api("POST", `/api/tasks/${tid}/review`, { continue: true }); sig = ""; tick(); } catch (e) { banner(e.message, "bad"); }
+      }, "sm", "eye") : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
         r.saved ? h("span", { class: "faint" }, r.saved.state === "SAVED"
           ? `Saved ${r.saved.files} file${r.saved.files === 1 ? "" : "s"} on this PC, branch ${r.saved.branch} (${r.saved.commit.slice(0, 7)}). Nothing was uploaded.` : `Accepted: ${r.saved.note}.`) : null,
         last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null));
