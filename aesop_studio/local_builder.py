@@ -210,6 +210,19 @@ def import_line(lines: list[str], python: bool) -> int:
     return head[0].count("\n")
 
 
+def whole_import(code: str, python: bool) -> bool:
+    """Whether an import that may go on over several lines is complete and holds nothing else."""
+    if python:
+        try:
+            return all(isinstance(n, (ast.Import, ast.ImportFrom)) for n in ast.parse(code).body)
+        except (SyntaxError, ValueError):
+            return False
+    bare = NOT_CODE.sub(lambda m: " " if m[0][0] == "/" else "0", code)  # every text is now a 0
+    if "\n" not in code:
+        return bare.count("{") == bare.count("}")
+    return bool(re.fullmatch(r"import\b[\w\s$,*]*\{[\w\s$,]*\}\s*from\s*0\s*(?:(?:with|assert)\s*\{[^{}]*\}\s*)?;?\s*", bare))
+
+
 def merge(old: str, new: str, name: str) -> str:
     """old with the definitions in new put in place of those with the same names, and the others added after the last
     definition, or earlier when code that runs as the file loads needs them."""
@@ -221,10 +234,18 @@ def merge(old: str, new: str, name: str) -> str:
     present = set().union(*(bindings(code, python) for _, code in given), (n for n, _ in given))
     for piece, code in given:
         if not piece:
-            loose = [x for x in code.splitlines() if x.strip()]
+            loose: list[str] = []
+            for line in code.splitlines():  # an import may go on until its brackets close
+                last = re.sub(r"(#|//).*", "", loose[-1]) if loose else ""
+                if IMPORT.match(last) and (last.endswith("\\") or sum(map(last.count, "({")) > sum(map(last.count, ")}"))):
+                    loose[-1] += "\n" + line
+                elif line.strip():
+                    loose.append(line)
+            if broken := next((x for x in loose if IMPORT.match(x) and not whole_import(x, python)), None):
+                raise ValueError(f"the answer for {name} holds an import that is not complete: {broken.splitlines()[0][:80]}")
             if any(not IMPORT.match(x) and not re.match(r"\s*(//|/?\*|#)", x) for x in loose):
                 raise ValueError(f"the answer for {name} holds code outside any function or definition: {loose[0][:80]}")
-            imports += [x for x in loose if IMPORT.match(x) and x not in old.split("\n")]
+            imports += [x for x in loose if IMPORT.match(x) and f"\n{x}\n" not in f"\n{old}\n"]
         elif names.count(piece) > 1:
             raise ValueError(f"{name} defines {piece} more than once, so it is not clear which one to replace")
         elif piece in names:
