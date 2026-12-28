@@ -212,18 +212,27 @@ def _is_link(path: str) -> bool:
 
 
 def snapshot(root: str) -> tuple[dict[str, str], bool]:
-    """Bounded, deterministic mtime+size fingerprint of a project root. Returns (entries, truncated)."""
+    """Bounded, deterministic mtime+size+executable fingerprint of a project root. Returns (entries, truncated)."""
     out: dict[str, str] = {}
     deadline = time.monotonic() + SNAPSHOT_SECONDS
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not _is_link(os.path.join(dirpath, d)))
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for d in [d for d in dirnames if _is_link(os.path.join(dirpath, d))]:  # listed itself, but never followed
+            dirnames.remove(d)
+            p = os.path.join(dirpath, d)
+            try:
+                out[os.path.relpath(p, root)] = "link:" + os.readlink(p)
+            except OSError:
+                out[os.path.relpath(p, root)] = "link:"
         for f in sorted(filenames):
             p = os.path.join(dirpath, f)
             try:
                 st = os.stat(p, follow_symlinks=False)
             except OSError:
                 continue
-            out[os.path.relpath(p, root)] = f"{st.st_mtime_ns}:{st.st_size}"
+            # git records the executable permission, and changing it leaves time and size alone; Windows has none
+            program = ":program" if os.name != "nt" and st.st_mode & 0o100 else ""
+            out[os.path.relpath(p, root)] = f"{st.st_mtime_ns}:{st.st_size}{program}"
             if len(out) >= SNAPSHOT_LIMIT:
                 return out, True
         if time.monotonic() > deadline:
@@ -266,6 +275,14 @@ def pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _same_process(pid: int, identity: str | None) -> bool:
+    """False only when the PID is free or provably belongs to a process that started at another time."""
+    if not pid_alive(pid):
+        return False
+    now = winjob.process_identity(pid) if identity else None
+    return not now or now == identity
 
 
 def _remove_chat_dir(cwd: str | None) -> None:
@@ -351,6 +368,7 @@ class Supervisor:
         self.jobs: dict[str, object] = {}
         self.api_cancel: dict[str, threading.Event] = {}
         self.cancel_flags: set[str] = set()
+        self.saving: set[str] = set()  # projects whose accepted work is being committed; changed inside store.tx()
         self.retry_successors: dict[str, str] = {}  # original task id -> its automatic retry, so Stop reaches both
         self.lock = threading.Lock()
 
@@ -490,7 +508,8 @@ class Supervisor:
         now = time.time()
         out_path = str(self.store.data_dir / "task-output" / f"{tid}.log")
         with self.store.tx() as c:  # busy check + insert are atomic
-            busy = mode == "agent" and self._busy(c, project["id"])
+            busy = mode == "agent" and (self._busy(c, project["id"])
+                                        or project["id"] in self.saving and ("saving accepted work",))
             c.execute("INSERT INTO tasks(id,project_id,provider,prompt,state,cwd,output_path,created,checkpoint) "
                       "VALUES(?,?,?,?,?,?,?,?,?)",
                       (tid, project["id"], route_id, prompt, "CREATED", project["root"] if mode == "agent" else None,
@@ -801,7 +820,9 @@ class Supervisor:
 
                 wt = threading.Thread(target=writer, daemon=True)
                 wt.start()
-                self._set(tid, "RUNNING", pid=proc.pid)
+                running_cp = json.loads(self.get(tid)["checkpoint"] or "{}")
+                running_cp["process_identity"] = winjob.process_identity(proc.pid)  # reconcile(): PIDs get reused
+                self._set(tid, "RUNNING", pid=proc.pid, checkpoint=json.dumps(running_cp))
                 code = proc.wait()
                 timer.cancel()
                 wt.join(5)
@@ -1030,13 +1051,13 @@ class Supervisor:
         outcomes = []
         for t in self.store.q("SELECT * FROM tasks WHERE state NOT IN (%s)" % ",".join("?" * len(TERMINAL)),
                               tuple(TERMINAL)):
+            cp = json.loads(t["checkpoint"] or "{}")
             if t["state"] in ("CREATED", "RESERVED"):
                 new_state, note = "INTERRUPTED", "no process was started; safe to resubmit manually"
-            elif t["pid"] and pid_alive(t["pid"]):
+            elif t["pid"] and _same_process(t["pid"], cp.get("process_identity")):
                 new_state, note = "EFFECT_UNKNOWN", "a process with the recorded PID is alive but ownership is unproven"
             else:
                 new_state, note = "INTERRUPTED", "process ended while Studio was down; effects need review"
-            cp = json.loads(t["checkpoint"] or "{}")
             metered_started = bool(cp.get("reservation_usd")) and t["state"] in ("STARTING", "RUNNING")
             billed = None if (metered_started or new_state == "EFFECT_UNKNOWN") else 0
             self._end(t["id"], new_state, cp.get("ledger_id"), billed, error=note)

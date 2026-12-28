@@ -219,6 +219,25 @@ class TestSupervision(Base):
         t2 = wait(self.sup, self.sup.create(self.p, "simulated", "WRITE", mode="agent"))
         self.assertEqual(t2["state"], "COMPLETED")
 
+    def _crashed_build(self, tid, pid, identity):
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,pid,output_path,created,checkpoint) "
+                     "VALUES(?,?,'simulated','x','RUNNING',?,'',?,?)",
+                     (tid, self.p["id"], pid, time.time(), json.dumps({"mode": "agent", "process_identity": identity})))
+        return {o.get("task_id"): o["to"] for o in Supervisor(self.store).reconcile()}[tid]
+
+    def test_reused_pid_is_not_the_crashed_task(self):
+        from aesop_studio import winjob
+        me = winjob.process_identity(os.getpid())
+        self.assertTrue(me)
+        self.assertEqual(me, winjob.process_identity(os.getpid()))
+        self.assertEqual(self._crashed_build("task_reused", os.getpid(), "started at another time"), "INTERRUPTED")
+        t = wait(self.sup, self.sup.create(self.p, "simulated", "WRITE"))
+        self.assertEqual(t["state"], "COMPLETED")
+        self.assertTrue(json.loads(t["checkpoint"])["process_identity"])
+        # the same process, or a task saved before the start time was recorded, stays uncertain
+        self.assertEqual(self._crashed_build("task_same", os.getpid(), me), "EFFECT_UNKNOWN")
+        self.assertEqual(self._crashed_build("task_older", os.getpid(), None), "EFFECT_UNKNOWN")
+
     def test_reconcile_sweeps_orphaned_reservations(self):  # stability-04
         now = time.time()
         self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,created,checkpoint) VALUES(?,?,?,?,?,?,?)",
@@ -354,6 +373,21 @@ class TestPersistentSessions(unittest.TestCase):  # owner: sign-in must work fre
 
 
 class TestInstanceLock(unittest.TestCase):  # stability-03
+    @unittest.skipIf(os.name == "nt", "links need a permission on Windows")
+    def test_a_linked_data_folder_is_refused_with_the_way_out(self):
+        import contextlib
+        import io
+        from aesop_studio.server import main
+        d = Path(tempfile.mkdtemp(prefix="aesop-link-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "real").mkdir()
+        (d / "link").symlink_to(d / "real")
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            main(["--data", str(d / "link"), "--port", "0"])
+        self.assertIn("not started", said.getvalue())  # the login app shows the line that says this
+        self.assertIn("set AESOP_DATA to the real one", said.getvalue())
+
     def test_second_server_refused(self):
         d = tempfile.mkdtemp(prefix="aesop-lock-")
         a = App(d, 0)
