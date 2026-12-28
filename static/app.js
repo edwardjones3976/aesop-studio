@@ -195,6 +195,70 @@ function localStorageGet(k) { try { return localStorage.getItem(k); } catch { re
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch { /* optional */ } }
 function loadJSON(k, d) { try { const v = JSON.parse(localStorageGet(k) || "null"); return v && typeof v === "object" ? v : d; } catch { return d; } }
 
+// ---------- copying ----------
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall back to the older command */ }
+  const opener = document.activeElement;
+  const ta = h("textarea", { class: "sr-only", readonly: true, "aria-hidden": "true" }); ta.value = text;
+  ([...document.querySelectorAll("dialog[open]")].pop() || document.body).append(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch { /* reported by the caller */ }
+  ta.remove(); if (opener && opener.focus) opener.focus({ preventScroll: true });
+  return ok;
+}
+// Copies exactly what `get` returns. The result shows on the button itself, so it is also seen inside dialogs.
+function copyBtn(get, what, { label = "Copy", cls = "linkish msave" } = {}) {
+  const name = label === "Copy" ? `Copy ${what}` : label; let timer = null;
+  const t = h("span", {}, label);
+  const b = h("button", { type: "button", class: cls + " copybtn", "aria-label": name, title: name }, icon("copy", "sm"), t);
+  const say = (text, state) => {
+    t.textContent = text; b.setAttribute("aria-label", state ? text : name); b.dataset.copy = state;
+    b.querySelector("svg").replaceWith(icon(state === "ok" ? "check" : state ? "alert" : "copy", "sm"));
+  };
+  b.onclick = async (e) => {
+    e.preventDefault(); // inside a <summary> a click would also open or close it
+    const text = String(get() || "");
+    const ok = !!text && await copyText(text);
+    say(ok ? "Copied" : text ? "Copy blocked" : "Nothing to copy", ok ? "ok" : "bad");
+    clearTimeout(timer); timer = setTimeout(() => say(label, ""), 1800);
+  };
+  return b;
+}
+// Splits an answer into plain text and fenced code: [{ text }] or [{ code, lang }], in order.
+function splitFences(src) {
+  const out = []; let text = [], code = null;
+  const flush = () => { if (text.length) out.push({ text: text.join("\n") }); text = []; };
+  for (const line of String(src || "").replace(/\r\n?/g, "\n").split("\n")) {
+    if (code) {
+      const end = line.trim();
+      if (end.length >= code.fence.length && end === code.fence[0].repeat(end.length)) { out.push({ code: code.lines.join("\n"), lang: code.lang }); code = null; }
+      else code.lines.push(line.startsWith(code.indent) ? line.slice(code.indent.length) : line);
+      continue;
+    }
+    const m = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/.exec(line);
+    if (m) { flush(); code = { indent: m[1], fence: m[2], lang: m[3], lines: [] }; } else text.push(line);
+  }
+  if (code) out.push({ code: code.lines.join("\n"), lang: code.lang });
+  flush();
+  return out;
+}
+function answerBody(text) {
+  return splitFences(text).map((p) => (p.code === undefined ? h("div", {}, p.text)
+    : h("div", { class: "codebox" }, h("div", { class: "codebar" }, h("span", {}, p.lang || "code"), copyBtn(() => p.code, "code", { label: "Copy code" })), h("pre", { tabindex: "0" }, p.code))));
+}
+// Text that grows is added to, not replaced, so a selection made while it streams stays selected.
+function growText(el, text) {
+  const cur = el.textContent;
+  if (text === cur) return;
+  if (cur && text.startsWith(cur)) el.append(text.slice(cur.length)); else el.textContent = text;
+}
+// Redraws a list from [key, make] pairs. An item whose key is unchanged keeps its element, and with it any selected text.
+function syncList(parent, items) {
+  const have = new Map([...parent.children].map((el) => [el._key, el]));
+  const next = items.map(([key, make]) => { let el = have.get(key); if (!el) { el = make(); el._key = key; } return el; });
+  for (const el of [...parent.children]) if (!next.includes(el)) el.remove();
+  next.forEach((el, i) => { if (parent.children[i] !== el) parent.insertBefore(el, parent.children[i] || null); });
+}
+
 // ---------- dialogs ----------
 function dialog(title, fields, submitLabel = "Save") {
   const d = $("dlg");
@@ -520,7 +584,7 @@ function rtCompareRender() {
     for (const r of cmp.results || []) {
       kids.push(h("div", { class: "rt-answer" },
         h("div", { class: "card-head" }, h("strong", {}, r.name || r.lane), statePill(r.state || "—"),
-          h("span", { class: "faint" }, r.latency_s != null ? `${r.latency_s}s` : "")),
+          h("span", { class: "faint" }, r.latency_s != null ? `${r.latency_s}s` : ""), r.text ? copyBtn(() => r.text, "answer") : null),
         r.error ? h("p", { class: "muted" }, r.error) : null,
         h("pre", { class: "out" }, r.text || "(no text returned)")));
     }
@@ -1098,7 +1162,7 @@ function rtEvent(ev, sps, room) {
     h("div", { class: "evh" },
       ev.speaker === "researcher" ? h("span", { class: "evav", "aria-hidden": "true" }, icon("search")) : h("span", { class: "evav", "aria-hidden": "true" }, ev.kind === "system" ? "AS" : ev.speaker === "owner" ? "You" : initials(name)),
       h("strong", { class: "evname" }, name), kind ? h("span", { class: "evkind" + (ev.kind === "gap" ? " warn" : "") }, kind) : null, ...mentions,
-      h("span", { class: "evmeta" }, h("code", {}, label), ev.latency_s != null ? ` · ${ev.latency_s}s` : "", ev.seen_label ? ` · saw up to ${ev.seen_label}` : "")),
+      h("span", { class: "evmeta" }, h("code", {}, label), ev.latency_s != null ? ` · ${ev.latency_s}s` : "", ev.seen_label ? ` · saw up to ${ev.seen_label}` : ""), text ? copyBtn(() => text, `message ${label}`) : null),
     body);
   if (more) li.append(more);
   return rtApplyFilter(room, li);
@@ -1225,7 +1289,7 @@ function rtRoom(id, readOnly) {
         h("span", { class: "dot " + (SP_TONE[v.state] || ""), "aria-hidden": "true" }))));
     }
     const ms = st.memo ? (typeof st.memo === "string" ? st.memo : JSON.stringify(st.memo, null, 1)) : "";
-    if (ms && ms !== memoSig) { memoSig = ms; memo.replaceChildren(h("h3", {}, "Memo"), typeof st.memo === "string" ? h("div", { class: "evb rt-memob" }, ...rtMd(ms, room)) : h("pre", { class: "out" }, ms)); }
+    if (ms && ms !== memoSig) { memoSig = ms; memo.replaceChildren(h("div", { class: "row between" }, h("h3", {}, "Memo"), copyBtn(() => ms, "memo")), typeof st.memo === "string" ? h("div", { class: "evb rt-memob" }, ...rtMd(ms, room)) : h("pre", { class: "out" }, ms)); }
     const ended = LIVE_END.includes(st.live_status);
     const focused = document.activeElement;
     pauseBtn.hidden = readOnly || ended || st.live_status === "PAUSED";
@@ -1949,7 +2013,7 @@ async function inspPreview(body, pid, gen) {
   if (gen !== inspGen) return;
   const a = arts.find((x) => x.id === S.preview) || arts[0];
   if (!a) { body.replaceChildren(empty("eye", "Nothing to preview", "Save a chat answer or a task result. Saved items are previewed here as plain text.")); return; }
-  body.replaceChildren(h("div", { class: "card-head" }, h("div", { class: "ttl" }, statePill(a.kind)), h("span", { class: "faint" }, a.id === S.preview ? fmtTime(a.created) : "Most recent saved item · " + fmtTime(a.created))),
+  body.replaceChildren(h("div", { class: "card-head" }, h("div", { class: "ttl" }, statePill(a.kind), copyBtn(() => a.content, "saved item")), h("span", { class: "faint" }, a.id === S.preview ? fmtTime(a.created) : "Most recent saved item · " + fmtTime(a.created))),
     h("h2", {}, a.title), h("p", { class: "faint" }, "Shown as plain text. HTML in saved items is never rendered or executed."), h("pre", { class: "out" }, a.content));
 }
 // The Plan tab: a live checklist. Build tasks file their own items and follow them (doing -> done/failed); the
@@ -2082,7 +2146,7 @@ function inspTerminal(body, tid, auto) {
   const bar = h("span", { class: "grow" }, `task ${tid}`); const st = h("span"); const errBox = h("div");
   pre.textContent = W.tid === tid ? W.text : "";
   body.replaceChildren(auto ? h("p", { class: "faint" }, "Most recent task. Select another in Build.") : null, errBox,
-    h("div", { class: "term" }, h("div", { class: "term-bar" }, icon("terminal", "sm"), bar, st), pre));
+    h("div", { class: "term" }, h("div", { class: "term-bar" }, icon("terminal", "sm"), bar, copyBtn(() => pre.textContent, "output"), st), pre));
   let errShown = null;
   const upd = (chunk) => {
     if (W.tid !== tid) return;
@@ -2490,9 +2554,7 @@ function promptResultDialog(text, tips) {
     const f = $("dlgForm"); const opener = document.activeElement;
     const ta = h("textarea", { name: "prompt", class: "tall", "aria-label": "Shaped prompt" }, text || "");
     const status = h("p", { class: "muted", role: "status", "aria-live": "polite" }, tips.length ? tips.join(" · ") : "Built offline; nothing was sent to a provider.");
-    const copy = h("button", { type: "button", class: "btn ghost", onclick: async () => {
-      try { await navigator.clipboard.writeText(ta.value); status.textContent = "Copied to the clipboard."; } catch { ta.select(); status.textContent = "Select and copy the text (clipboard blocked)."; }
-    } }, icon("copy"), "Copy");
+    const copy = copyBtn(() => ta.value, "prompt", { cls: "btn ghost" });
     const enh = h("button", { type: "button", class: "btn ghost", disabled: !S.project,
       title: S.project ? "Polish with an included, local or simulated route (never metered)" : "Open a project to enhance (needs a route to run on)",
       onclick: async () => {
@@ -2749,6 +2811,8 @@ async function renderChat() {
     if (S.tab !== "chat" || !document.body.contains(ta) || document.querySelector("dialog[open]")) return;
     const got = [...(e.clipboardData ? e.clipboardData.items : [])].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter(Boolean);
     if (!got.length) return; // plain text pastes normally
+    // Word and Excel put a picture of the copied text on the clipboard beside the text: the text is what was copied.
+    if (e.clipboardData.getData("text/plain").trim() && got.every((f) => f.name === "image.png")) return;
     e.preventDefault(); addFiles(got.map((f) => ({ file: f, path: f.name })));
   };
   let sending = false, working = false, stopping = false;
@@ -2892,7 +2956,7 @@ async function renderChat() {
   const scroller = $("main");
   const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
   const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; };
-  let lastIds = {};
+  let lastIds = {}; const redoUpd = {};
   const redo = async (m, body, label) => {
     try {
       await api("POST", `/api/projects/${pid}/conversations/${cid}/messages/${m.id}/redo`, body);
@@ -2939,12 +3003,12 @@ async function renderChat() {
         ? "Waiting for the provider. API routes show partial text here as it arrives; CLI routes show the answer only when they finish."
         : "Waiting for the provider. The answer appears here when it finishes.");
       const upd = () => {
-        const has = !!st.text; stream.textContent = st.text; lbl.hidden = !has; wait.hidden = has;
+        const has = !!st.text; growText(stream, st.text); lbl.hidden = !has; wait.hidden = has;
         if (m.created) waited.textContent = `Submitted ${Math.max(0, Math.round(Date.now() / 1000 - m.created))}s ago`;
       };
       upd(); S.streamUpd[m.id] = upd;
       body = h("div", { class: "pending" }, waited, lbl, stream, wait);
-    } else body = h("div", { class: "mbody" + (tone(m.status) === "bad" ? " err" : "") }, m.content);
+    } else body = h("div", { class: "mbody" + (tone(m.status) === "bad" ? " err" : "") }, ...(user ? [m.content] : answerBody(m.content)));
     if (user && Array.isArray(meta.attachments) && meta.attachments.length) {
       const strip = h("div", { class: "mphotos" });
       body = h("div", {}, strip, body);
@@ -2958,6 +3022,11 @@ async function renderChat() {
         if (stick) toBottom();
       });
     }
+    // Regenerate and Edit belong to the newest messages only, so they are redrawn without touching the text.
+    const redoEl = h("span", { class: "mredo" }); let newest = null;
+    redoUpd[m.id] = () => { const now = m.id === lastIds.user || m.id === lastIds.asst; if (now !== newest) { newest = now; redoEl.replaceChildren(...(redoActions(m) || [])); } };
+    const copy = () => (m.status !== "submitted" && m.content ? copyBtn(() => m.content, user ? "message" : "answer") : null);
+    const long = !user && (m.content || "").length > 1200 || (m.content || "").split("\n").length > 18;
     let save = null;
     if (m.role === "assistant" && m.status === "generated") {
       save = h("button", { type: "button", class: "linkish msave", "aria-label": "Save this answer to the project" }, icon("bookmark", "sm"), "Save");
@@ -3010,11 +3079,11 @@ async function renderChat() {
         h("div", { class: "mhead" },
           h("div", { class: "who" }, h("strong", {}, user ? "You" : routeName(m.provider) || "Assistant"), !user ? routeTag(r) : null,
             user && m.status === "saved" ? null : statePill(m.status), user ? h("span", { class: "mdot" }, "saved locally") : null),
-          h("span", { class: "macts" }, save, redoActions(m),
+          h("span", { class: "macts" }, copy(), save, redoEl,
             m.role === "assistant" && m.status === "generated" && URLS_IN(m.content).length ? h("button", { type: "button", class: "linkish msave", title: "Fetch the pages this answer cites into the research notebook", onclick: () => guard(() => addLinksAsSources(pid, m.content)) }, icon("link", "sm"), "Add links as sources") : null,
             m.role === "assistant" && m.status === "generated" ? h("button", { type: "button", class: "linkish msave", title: "Prefill a finding in the research notebook", onclick: () => saveAsFinding(pid, m.content) }, icon("note", "sm"), "Save as finding") : null)),
         body,
-        h("div", { class: "mtime" }, fmtClock(m.created), meta.duration_s ? ` · ${meta.duration_s}s provider wait` : ""),
+        h("div", { class: "mtime" }, fmtClock(m.created), meta.duration_s ? ` · ${meta.duration_s}s provider wait` : "", long ? copy() : null),
         costBits.length ? h("div", { class: "costline" }, icon("dollar", "sm"), costBits.join(" · ")) : null));
   }
   let fails = 0;
@@ -3035,11 +3104,12 @@ async function renderChat() {
     const sig = msgs.map((m) => m.id + ":" + m.status).join("|");
     if (sig !== S.msgSig) {
       const stick = !S.msgSig || nearBottom();
-      S.msgSig = sig; S.streamUpd = {};
+      S.msgSig = sig;
       lastIds = { user: (msgs.filter((x) => x.role === "user").pop() || {}).id, asst: (msgs.filter((x) => x.role === "assistant").pop() || {}).id };
-      msgsEl.replaceChildren(...(msgs.length ? msgs.map(msgView) : [h("div", { class: "empty" }, h("div", { class: "eico" }, icon("sparkle")), h("div", { class: "et" }, h("strong", {}, "Ask your first question"),
+      if (msgs.length) { syncList(msgsEl, msgs.map((m) => [JSON.stringify(m), () => msgView(m)])); msgs.forEach((m) => redoUpd[m.id]()); }
+      else msgsEl.replaceChildren(h("div", { class: "empty" }, h("div", { class: "eico" }, icon("sparkle")), h("div", { class: "et" }, h("strong", {}, "Ask your first question"),
         h("p", {}, "Your message is saved locally first, then sent with this project's context. Try one of these:"),
-        h("div", { class: "suggest" }, ...SUGGESTIONS.map(([ic, s]) => h("button", { type: "button", onclick: () => { ta.value = s; ssSet(draftKey, s); grow(); ta.focus(); } }, icon(ic), h("span", {}, s))))))]));
+        h("div", { class: "suggest" }, ...SUGGESTIONS.map(([ic, s]) => h("button", { type: "button", onclick: () => { ta.value = s; ssSet(draftKey, s); grow(); ta.focus(); } }, icon(ic), h("span", {}, s)))))));
       if (stick) toBottom();
     }
     clearInterval(S.poll);
@@ -3175,7 +3245,8 @@ function showTask(tid, el, openTask, rv) {
   const title = h("h3", {}, `Task ${tid}`); const pill = h("span");
   const cancelBtn = abtn("Cancel", () => guard(async () => { const c = await api("POST", `/api/tasks/${tid}/cancel`); banner(c.note, ""); }), "danger sm", "stop");
   const saveBtn = abtn("Save result", () => guard(async () => { const a = await api("POST", `/api/tasks/${tid}/save`); S.preview = a && a.id; banner("Task result saved to project.", "ok"); }), "sm", "bookmark");
-  cancelBtn.hidden = true; saveBtn.hidden = true;
+  const copyResult = copyBtn(() => arenaParseCheckpoint(W.tid === tid && W.task).result || (W.tid === tid ? W.text : ""), "result", { label: "Copy result", cls: "btn sm" });
+  cancelBtn.hidden = true; saveBtn.hidden = true; copyResult.hidden = true;
   const fProv = h("b"), fCwd = h("b"), fStart = h("b"), fEnd = h("b"), fExit = h("b");
   const exitSpan = h("span", {}, "exit ", fExit);
   const facts = h("div", { class: "facts" }, h("span", {}, "Provider ", fProv), h("span", {}, "cwd ", fCwd), h("span", {}, "started ", fStart), h("span", {}, "ended ", fEnd), exitSpan);
@@ -3185,7 +3256,7 @@ function showTask(tid, el, openTask, rv) {
     h("button", { type: "button", class: "linkish", onclick: (e) => openInspector("changes", e.currentTarget) }, icon("diff", "sm"), "View changes"));
   facts.hidden = true; chLine.hidden = true;
   const review = h("section", { class: "rvbox", "aria-label": "Review", "aria-live": "polite" });
-  el.replaceChildren(h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "ttl" }, title, pill), h("div", { class: "row" }, cancelBtn, saveBtn)),
+  el.replaceChildren(h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "ttl" }, title, pill), h("div", { class: "row" }, cancelBtn, copyResult, saveBtn)),
     h("div", { class: "section" }, loading, facts, errBox, chLine, views)), review);
   reviewPanel(tid, review, openTask, rv);
   let wasDone = null; let errSig = null; let pillState = null;
@@ -3204,7 +3275,7 @@ function showTask(tid, el, openTask, rv) {
     chLine.hidden = !ch; if (ch) chLine.textContent = `Changed files — added: ${(ch.added || []).length}, modified: ${(ch.modified || []).length}, removed: ${(ch.removed || []).length}.`;
     if (wasDone !== done) {
       const hadFocus = document.activeElement === cancelBtn;
-      cancelBtn.hidden = done; saveBtn.hidden = !done; wasDone = done;
+      cancelBtn.hidden = done; saveBtn.hidden = copyResult.hidden = !done; wasDone = done;
       if (hadFocus && done) saveBtn.focus();
     }
   };
@@ -3297,8 +3368,9 @@ function reviewPanel(tid, box, openTask, rv) {
     }, "sm", "check");
     acceptBtn.disabled = !!r.accepted_at;
     const resel = r.accepted_at ? null : reviewerPick(r.reviewer);
+    const reviewText = () => [`${lbl} by ${who}`, r.summary, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
     put(head, tv,
-      h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`)),
+      h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`), copyBtn(reviewText, "review")),
       r.summary ? h("p", {}, r.summary) : null,
       checks.length ? h("ul", { class: "rvissues" }, ...checks.map((c) => c.li)) : h("p", { class: "muted" }, "No issues listed."),
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
@@ -3639,10 +3711,14 @@ function arenaPaintResult(side, lane) {
   const name = routeName(lane.route_id) || lane.route_id || "Lane";
   const st = lane.state || (lane.error ? "FAILED" : "…");
   const body = lane.text || lane.error || (DONE.includes(st) ? "(no text)" : "Waiting for the provider…");
+  const has = !!(lane.text || lane.error); const key = JSON.stringify([name, st, !!lane.error, has]);
+  const old = el.querySelector(".arena-result-body");
+  if (old && el._key === key) { growText(old, body); return; } // keep a selection while the text streams
+  const pre = h("pre", { class: "arena-result-body" + (lane.error ? " err" : "") }, body);
+  el._key = key;
   el.replaceChildren(
     h("div", { class: "arena-result-head" },
-      h("strong", {}, name), statePill(st)),
-    h("pre", { class: "arena-result-body" + (lane.error ? " err" : "") }, body));
+      h("strong", {}, name), has ? copyBtn(() => pre.textContent, `${name} answer`) : null, statePill(st)), pre);
 }
 function arenaParseCheckpoint(task) {
   if (!task) return {};
@@ -4165,7 +4241,7 @@ async function renderArtifacts() {
         if (S.project && S.project.id === pid) { S.project = null; stopWatch(); renderHeader(); await loadProjects(); renderWelcome(); } else loadProjects();
       }), "danger", "archive"))),
     ...(arts.length ? arts.map((a) => h("details", { class: "card" }, h("summary", {}, statePill(a.kind), h("span", { class: "st" }, a.title), h("span", { class: "faint" }, fmtTime(a.created)),
-      h("button", { type: "button", class: "linkish", onclick: (e) => { e.preventDefault(); S.preview = a.id; openInspector("preview", e.currentTarget); } }, icon("eye", "sm"), "Preview")), h("pre", { class: "out" }, a.content)))
+      h("button", { type: "button", class: "linkish", onclick: (e) => { e.preventDefault(); S.preview = a.id; openInspector("preview", e.currentTarget); } }, icon("eye", "sm"), "Preview"), copyBtn(() => a.content, "saved item")), h("pre", { class: "out" }, a.content)))
       : [empty("bookmark", "Nothing saved yet", "Save chat answers or task results to keep them here.")]),
     hist);
   loadRtHistory(hist, gen);
