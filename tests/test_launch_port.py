@@ -204,6 +204,31 @@ class TestMakeServerFallback(unittest.TestCase):
             srv.server_close()
             srv.app._instance_lock.close()
 
+    def test_the_next_start_reports_a_run_that_was_not_stopped(self):
+        data_dir = self.tmp / "crash"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, AESOP_PROBE_OFFLINE="1", AESOP_SIMULATED_ROUTE="1")
+        logs = []
+        for run in range(3):
+            log = data_dir / f"run{run}.log"
+            with log.open("w", encoding="utf-8") as fh:
+                proc = subprocess.Popen([sys.executable, "-u", "-m", "aesop_studio", "--port", "0", "--data", str(data_dir)],
+                                        cwd=str(Path(__file__).resolve().parent.parent), stdout=fh, stderr=fh, env=env)
+            try:
+                link, deadline = data_dir / "launch-link.txt", time.time() + 15
+                while time.time() < deadline and not link.is_file():
+                    time.sleep(0.1)
+                self.assertTrue(link.is_file(), log.read_text(encoding="utf-8"))
+            finally:
+                proc.kill()
+                proc.wait()
+            link.unlink()
+            logs.append(log.read_text(encoding="utf-8"))
+            if run == 1:  # what a wanted stop does
+                (data_dir / "server.running").unlink()
+        told = ["The last run was not stopped by the owner: started 2" in text for text in logs]
+        self.assertEqual(told, [False, True, False], logs)
+
     def test_cli_startup_clears_stale_relogin_request(self):
         data_dir = self.tmp / "cli"
         data_dir.mkdir(parents=True, exist_ok=True)

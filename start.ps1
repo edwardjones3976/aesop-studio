@@ -16,10 +16,10 @@ if ($state.Running) {
 $link = Join-Path $Data "launch-link.txt"
 Remove-Item $link, (Join-Path $Data "server.port"), (Join-Path $Data "server.pid"), (Join-Path $Data "relogin.request") -ErrorAction SilentlyContinue
 $log = Join-Path $Data "server.log"
-# Keep the last five runs' logs: a crash is explained only there. Same scheme as keep_old_logs in tools\login_app.py.
+# Keep the last ten runs' logs: a crash is explained only there. Same scheme as keep_old_logs in tools\login_app.py.
 foreach ($old in $log, "$log.err") {
   if ((Test-Path $old) -and (Get-Item $old).Length -gt 0) {
-    for ($i = 4; $i -ge 1; $i--) {
+    for ($i = 9; $i -ge 1; $i--) {
       if (Test-Path "$old.$i") { Move-Item "$old.$i" "$old.$($i + 1)" -Force -ErrorAction SilentlyContinue }
     }
     Move-Item $old "$old.1" -Force -ErrorAction SilentlyContinue

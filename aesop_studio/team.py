@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 
 from . import providers, testrun
 from .security import redact
-from .tasks import TERMINAL, _is_link
+from .tasks import BUILD_TIMEOUT, TERMINAL, _is_link
 
 DIFF_CHARS = 40_000
 MAX_ROUNDS = 3
@@ -304,7 +304,7 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
         if room < min(200, len(build["prompt"])):
             raise ValueError("these points are too long for Local Brain in one go; pick fewer, or shorten your note")
     prompt = opening + build["prompt"][:room] + points
-    tid = sup.create(project, build["provider"], prompt, mode="agent", timeout=900)
+    tid = sup.create(project, build["provider"], prompt, mode="agent", timeout=BUILD_TIMEOUT)
     nxt = plan(store, tid, rec["reviewer"], rec.get("round", 1) + 1, parent=build_tid)
     if sup.get(tid)["state"] not in TERMINAL:
         watch(store, sup, svc, tid)

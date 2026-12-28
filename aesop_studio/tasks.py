@@ -32,6 +32,7 @@ MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # production full-reply capture ceiling (was
 _TRUNCATED_SUFFIX = "\n[output truncated at limit]\n"
 READ_CHUNK = 64 * 1024
 DEFAULT_TIMEOUT = 15 * 60
+BUILD_TIMEOUT = 60 * 60  # a real build ran into 15 minutes while it was still working; the owner can cancel at any time
 SNAPSHOT_LIMIT = 5000
 SNAPSHOT_SECONDS = 20
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".aesop"}
@@ -524,6 +525,7 @@ class Supervisor:
             state = route["state"] if route else "UNKNOWN_ROUTE"
             self._end(tid, "BLOCKED_OWNER", None, None,
                       error=providers.CURSOR_SIGN_IN if route_id == "cursor" and state == "AUTH_REQUIRED"
+                      else f"route {route_id} can't be used for {mode}" if state in providers.READY_STATES
                       else f"route {route_id} not usable for {mode}: {state}")
             return tid
         if mode == "agent":
