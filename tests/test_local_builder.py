@@ -240,7 +240,7 @@ class Builder(unittest.TestCase):
 
     def test_imports_over_several_lines(self):
         f = "def f():\n    return pi"
-        for many in ("from math import (\n    e,  # one\n    pi,\n)", "from math import (e,\n    pi)"):
+        for many in ("from math import (\n    e,  # one\n    pi,\n)", "from math import (e,\n    pi)", "from math import e, \\\n    pi"):
             for old in ("", "def f():\n    return 1\n", "import os\n\n\ndef f():\n    return 1\n", many + "\n\n\ndef f():\n    return 1\n"):
                 with self.subTest(many=many, old=old):
                     space: dict = {}
@@ -253,6 +253,8 @@ class Builder(unittest.TestCase):
                          many + '\nimport c from "c";\nconst X = a;\n')
         with self.assertRaisesRegex(ValueError, "outside any function"):
             local_builder.merge("X = 1\n", "from math import (\n    pi,\n)\nprint(pi)\nX = 2", "m.py")
+        with self.assertRaisesRegex(ValueError, "outside any function"):
+            local_builder.merge("X = 1\n", "import math  # (the module\nprint(math)\nX = 2", "m.py")
 
     def test_the_first_import_of_a_file(self):
         use = "import math\n\n\ndef root(n):\n    return math.sqrt(n)"

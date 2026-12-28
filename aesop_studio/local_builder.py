@@ -223,8 +223,8 @@ def merge(old: str, new: str, name: str) -> str:
         if not piece:
             loose: list[str] = []
             for line in filter(str.strip, code.splitlines()):  # an import may go on until its brackets close
-                last = loose[-1] if loose else ""
-                if IMPORT.match(last) and sum(map(last.count, "({")) > sum(map(last.count, ")}")):
+                last = re.sub(r"(#|//).*", "", loose[-1]) if loose else ""
+                if IMPORT.match(last) and (last.endswith("\\") or sum(map(last.count, "({")) > sum(map(last.count, ")}"))):
                     loose[-1] += "\n" + line
                 else:
                     loose.append(line)
