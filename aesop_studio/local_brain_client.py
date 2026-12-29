@@ -909,7 +909,7 @@ def _new_import(piece: str, held: set[str]) -> str:
 
 def _imports(code: str) -> list[str]:
     """The names that the imports of web code bring in."""
-    return [part.split()[-1] for names in re.findall(r"^import\s+(?:type\s+)?([^'\"#]*?)\s*\bfrom\s*['\"]", code, re.M)
+    return [part.split()[-1] for names in re.findall(r"^import\s+(?:type\s+)?([^'\"#]*?)\s*\bfrom\s*['\"]", _bare(code), re.M)
             for part in re.split(r"[{},]", names) if part.strip()]
 
 

@@ -559,6 +559,9 @@ class LocalBrain(unittest.TestCase):
                 ("import math", "from os import path", "import math\n")):
             self.assertEqual(joined(before + last, after + last), want + after + last, before)
 
+        text = "const help = `\nimport { join } from 'node:path';\n`;"  # an import inside a text brings nothing in
+        self.assertIn("function join", joined("function join(a, b) { return a + b; }" + last, text + last))
+
     def test_votes_tell_python_texts_apart(self):
         code = "def f():\n    return \"\"\"a\n%s\nb\"\"\""
         plain = local_brain_client._plain
