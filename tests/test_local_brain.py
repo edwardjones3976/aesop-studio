@@ -1031,6 +1031,19 @@ class LocalBrain(unittest.TestCase):
         self.talker(stopped, code=1)
         self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
 
+    def test_the_owner_says_who_is_asked(self):
+        def wish(question, to="any"):
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"ask": True, "to": to, "goal": "Is it?"})})
+            return local_brain_client._wish(engine, "[user]\nAsk Claude\n\n[assistant]\nNo.\n\n[user]\n" + question)
+        for question in ("Ask Codex: is WAL good?", "Is it good? Please check with codex.", "I'd like a second opinion from Codex."):
+            self.assertEqual(wish(question), {"goal": "Is it?", "to": "codex"}, question)
+        self.assertEqual(wish("Ask Codex", to="claude")["to"], "codex")
+        self.assertEqual(wish("Get help", to="claude")["to"], "claude")
+        both = wish("Ask both Codex and Claude which is faster.", to="codex")
+        self.assertEqual((both.get("to"), both["goal"].split("\n")[1]), (None, "The owner told you to ask Codex and Claude about this, so do that."))
+        self.assertIn("ask another assistant", wish("I want a second opinion on this.")["goal"])
+        self.assertEqual(wish("Which is better today, Claude or Codex?"), {"goal": "Is it?"})  # only mentioned
+
     def test_brain_may_end_a_talk_without_an_answer_from_anyone(self):
         silent, done = {"event": "no_answer", "to": "codex", "reason": "limit"}, {"event": "done", "conclusion": "B."}
         for lines, note in (([done], "answered this by itself.]"), ([silent, done], "by itself. Codex did not answer.]")):

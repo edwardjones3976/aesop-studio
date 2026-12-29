@@ -336,6 +336,8 @@ def _kind(engine, prompt: str) -> str:
 
 
 ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
+WANTS_HELPER = re.compile(r"\b(?:ask|asking|consult|check with|hear from|opinion (?:from|of))\s+(?:(?:both|codex|antigravity|claude|and|or)\b[\s,&]*)+", re.I)
+WANTS_ANYONE = re.compile(r"\bsecond opinion\b|\bask\s+(?:\w+\s+)?(?:other|another|someone|the others)\b", re.I)
 WISH = (
     "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
     "You have no internet and your knowledge is old; the others can look things up. They take minutes and have usage limits, so "
@@ -379,7 +381,15 @@ def _wish(engine, prompt: str) -> dict | None:
     try:
         wish = json.loads(reply["content"])
         goal = wish["goal"].strip().encode()[:2400].decode(errors="ignore")
-        return {"goal": goal, **({"to": wish["to"]} if wish["to"] in HELPERS else {})} if wish["ask"] is True and goal else None
+        if wish["ask"] is not True or not goal:
+            return None
+        # Told "Ask Codex: ...", Brain once named nobody here, and then nobody was asked. So the owner's own words count first.
+        question = prompt.rsplit("[user]\n", 1)[-1]
+        named = [key for key in HELPERS if re.search(rf"\b{key}\b", " ".join(m[0] for m in WANTS_HELPER.finditer(question)), re.I)]
+        to = named[0] if len(named) == 1 else wish["to"] if wish["to"] in HELPERS and not named else None
+        if not to and (named or WANTS_ANYONE.search(question)):
+            goal += f"\nThe owner told you to ask {_listed([HELPERS[key] for key in named]) or 'another assistant'} about this, so do that."
+        return {"goal": goal, **({"to": to} if to else {})}
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
