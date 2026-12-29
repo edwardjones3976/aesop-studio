@@ -531,7 +531,8 @@ class _Count(ast.NodeTransformer):
     """Counts the checks that run. A test for an error is a try, whose own assert must not run."""
     def visit_Assert(self, node: ast.Assert) -> list[ast.stmt]:
         if node.msg is None and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq):
-            node.msg = ast.Tuple([ast.Constant(ast.unparse(node.test)), ast.Constant("got"), node.test.left], ast.Load())  # or it only learns that a line failed
+            node.msg = ast.Tuple([ast.Constant(ast.unparse(node.test)), ast.Constant("got"), ast.Name("__got", ast.Load())], ast.Load())  # or it only learns that a line failed
+            node.test.left = ast.NamedExpr(ast.Name("__got", ast.Store()), node.test.left)  # worked out once: a second time it can differ
         return [*ast.parse("__ran.append(1)").body, node]
 
     def visit_Try(self, node: ast.Try) -> ast.stmt:
@@ -894,6 +895,24 @@ def _only_code(text: str) -> bool:
         return bool(parts) and not any(_still_open(text).values()) and all(PIECE.match(_bare(part).strip()) and re.search("[={]", _bare(part)) or re.match(r"import\b[^\n]*['\"]", part) for part in parts)
 
 
+def _new_import(piece: str, held: set[str]) -> str:
+    """A web import without the names that are held already: Node refuses the same name twice. Any other import as it is."""
+    found = re.match(r"import\s+(?:type\s+)?([^'\"#]*?)\s*\bfrom\s*['\"]", piece)
+    if not found or not held.intersection(_imports(piece)):
+        return piece
+    named = re.search(r"\{([^}]*)\}", found[1])
+    rest, items = ([part.strip() for part in text.split(",") if part.strip() and part.split()[-1] not in held]
+                   for text in (re.sub(r"\{[^}]*\}", "", found[1]), named[1] if named else ""))
+    kept = ", ".join([*rest, *(["{ " + ", ".join(items) + " }"] if items else [])])
+    return piece[:found.start(1)] + kept + piece[found.end(1):] if kept else ""
+
+
+def _imports(code: str) -> list[str]:
+    """The names that the imports of web code bring in."""
+    return [part.split()[-1] for names in re.findall(r"^import\s+(?:type\s+)?([^'\"#]*?)\s*\bfrom\s*['\"]", _bare(code), re.M)
+            for part in re.split(r"[{},]", names) if part.strip()]
+
+
 def _code_of(answer: dict | None) -> str:
     """The code an answer ends with, with the imports and definitions of its earlier blocks that the last one leaves out,
     or "" when it holds none: something is missing, impossible or right already."""
@@ -903,6 +922,7 @@ def _code_of(answer: dict | None) -> str:
     code = blocks[-1].strip("\n") if blocks else ""
     for block in reversed(blocks[:-1]):
         held = {m[2] or m[3] for line in code.split("\n") if (m := STARTS.match(line))}
+        held.update(_imports(code))
         kept, marks = [], ""
         for piece in re.split(r"^(?=[\w@])", block, flags=re.M):
             start = STARTS.match(piece)
@@ -910,7 +930,7 @@ def _code_of(answer: dict | None) -> str:
                 marks += piece
                 continue
             if re.match(r"(?:import|from)\s", piece) or start and (start[2] or start[3]) not in held:
-                kept.append(marks + piece)
+                kept += filter(None, [marks + _new_import(piece, held)])
             marks = ""
         code = "".join([*kept, code]) if not kept or kept[-1].endswith("\n") else "".join(kept) + "\n" + code
     return code
@@ -932,7 +952,10 @@ def _said(output: str) -> dict[str, str]:
 def _plain(code: str) -> str:
     """Code without its comments, spaces, exports and last semicolons: what is the same here gives the same results."""
     if re.search(r"^\s*(?:async )?(?:def\s+\w+\s*[(\[]|class\s+\w+[^{\n]*:)", code, re.M):  # Python
-        return "\n".join(_code_lines(code, False))
+        try:
+            return ast.dump(ast.parse(textwrap.dedent(code)))
+        except (SyntaxError, ValueError):
+            return "\n".join(_code_lines(code, False))
     texts: list[str] = []  # spaces inside a text or a pattern change what the code does
     def held(part: re.Match) -> str:
         if not part[1] and part[2] is None:

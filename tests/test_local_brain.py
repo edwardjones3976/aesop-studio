@@ -533,6 +533,42 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(ran.returncode, 1 if said else 0, ran.stderr)
             self.assertIn(said or "", ran.stderr)
 
+    def test_a_failed_assert_works_out_its_left_side_once(self):
+        code = "it = iter([10, 20, 30, 40])\n" + local_brain_client._counted("assert next(it) == 0\n" * 3)
+        ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 1, ran.stderr)
+        self.assertIn("('next(it) == 0', 'got', 10)", ran.stderr)
+        fine = "it = iter([1, 2, 3])\n" + local_brain_client._counted("".join(f"assert next(it) == {n}\n" for n in (1, 2, 3)))
+        ran = subprocess.run([sys.executable, "-c", fine], capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def test_an_import_is_not_repeated_when_blocks_are_joined(self):
+        def joined(*blocks: str) -> str:
+            return local_brain_client._code_of({"content": "".join(f"```ts\n{block}\n```\n" for block in blocks)})
+        last = "\nexport function f() { return 1; }"
+        for before, after, want in (
+                ("import { basename } from 'node:path';", "import { basename } from 'node:path';", ""),
+                ("import { basename, join as glue } from 'node:path';", "import { basename } from 'node:path';", "import { join as glue } from 'node:path';\n"),
+                ("import {\n  basename,\n  join,\n} from 'node:path';", "import { join } from 'node:path';", "import { basename } from 'node:path';\n"),
+                ("import path, { join } from 'node:path';", "import path from 'node:path';", "import { join } from 'node:path';\n"),
+                ("import path, { join } from 'node:path';", "import { join } from 'node:path';", "import path from 'node:path';\n"),
+                ("import * as path from 'node:path';", "import * as path from 'node:path';", ""),
+                ("import type { T } from './t';", "import type { T } from './t';", ""),
+                ("import './side';", "import { T } from './t';", "import './side';\n"),
+                ("import { a } from './a';", "import { b } from './b';", "import { a } from './a';\n"),
+                ("import math", "from os import path", "import math\n")):
+            self.assertEqual(joined(before + last, after + last), want + after + last, before)
+
+        text = "const help = `\nimport { join } from 'node:path';\n`;"  # an import inside a text brings nothing in
+        self.assertIn("function join", joined("function join(a, b) { return a + b; }" + last, text + last))
+
+    def test_votes_tell_python_texts_apart(self):
+        code = "def f():\n    return \"\"\"a\n%s\nb\"\"\""
+        plain = local_brain_client._plain
+        self.assertNotEqual(plain(code % "#bad"), plain(code % "#good"))
+        self.assertNotEqual(plain(code % "#bad"), plain(code % ""))
+        self.assertEqual(plain(code % "x"), plain((code % "x").replace("return", "# a note\n\n    return  ")))
+
     def test_a_request_for_new_code_reports_no_fault(self):
         given = "\n```ts\ninterface Item { label: string }\nfunction old() {}\n```"
         for text, fault in (("Write a TypeScript function repair(x: Item) to fix broken labels.", False), ("Write repair(x: Item): Item, which fixes the broken label.", False),
