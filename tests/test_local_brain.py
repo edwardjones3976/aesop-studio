@@ -381,6 +381,11 @@ class LocalBrain(unittest.TestCase):
         text = "Wrong:\n```python\nimport math\ndef root(x):\n    return x\n@cache\ndef two():\n    return 2\nprint(root(4))\n```\nRight:\n```python\ndef root(x):\n    return math.sqrt(x)\n```"
         self.assertEqual(local_brain_client._code_of({"content": text}), "import math\n@cache\ndef two():\n    return 2\ndef root(x):\n    return math.sqrt(x)")
         self.assertEqual(local_brain_client._code_of({"content": "Nothing to correct."}), "")
+        for raw in ("def two(n):\n    return 2 * n", "import math\n\nHALF = math.pi / 2", "// doubles\nexport function two(n: number): number {\n  return 2 * n;\n}\n\nconst A = 1;",
+                    "import { a } from './a';\nexport const two = (n: number) => 2 * n;"):  # the owner asked for no code block
+            self.assertEqual(local_brain_client._code_of({"content": raw + "\n"}), raw)
+        for prose in ("missing", "type mismatch: the rules cannot hold together.", "The code is missing.\nconst a = 1;", "function rank is not in the message, so please send it."):
+            self.assertEqual(local_brain_client._code_of({"content": prose}), "", prose)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_web_tests_come_as_forms_and_one_that_stops_does_not_hide_the_others(self):
@@ -406,7 +411,9 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n    return n * 2\n}"))
         self.assertNotEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n  return n + 2;\n}"))
         self.assertNotEqual(local_brain_client._plain("def f(a):\n    return a // 2"), local_brain_client._plain("def f(a):\n    return a // 3"))
-        for one, other in (('return "a  b";', 'return "a b";'), ("return /a  b/.test(s);", "return /a b/.test(s);"), ("return `a\n  b`;", "return `a\nb`;")):
+        for one, other in (('return "a  b";', 'return "a b";'), ("return /a  b/.test(s);", "return /a b/.test(s);"), ("return `a\n  b`;", "return `a\nb`;"),
+                           ("def f(n): return n // 2", "def f(n): return n // 3"), ("if (x > 0);\nreturn 1;", "if (x > 0)\nreturn 1;"), ("if (x) a();\nelse;\nb();", "if (x) a();\nelse\nb();"),
+                           ("while (\nnext()\n);\nb();", "while (\nnext()\n)\nb();")):
             self.assertNotEqual(local_brain_client._plain(one), local_brain_client._plain(other), one)
         self.assertEqual(local_brain_client._plain('return  "a  b"; // twice'), local_brain_client._plain('return "a  b"'))
         self.assertEqual(proved(*good, form("rank(level)", "'low, 1'"), form("rank(a.b)", "'top'", "a={b:7},c=1"), form("rank(list.length)", "low, 1", "[7]"),

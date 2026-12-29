@@ -829,10 +829,21 @@ def _thoughts(engine, asks: list[str], room: int, new: bool, seed: int) -> list[
         return list(pool.map(lambda n: _think(engine, asks[n], room, new, seed=seed + n), range(len(asks))))
 
 
+def _only_code(text: str) -> bool:
+    """Whether an answer is code and nothing else, as when the owner asked for it without a code block."""
+    try:
+        return any(isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.Assign)) for part in ast.parse(text).body)
+    except (SyntaxError, ValueError):
+        parts = [part for part in _statements(text) if _bare(part).strip(" ;\n")]
+        return bool(parts) and not any(_still_open(text).values()) and all(PIECE.match(_bare(part).strip()) and re.search("[={]", _bare(part)) or re.match(r"import\b[^\n]*['\"]", part) for part in parts)
+
+
 def _code_of(answer: dict | None) -> str:
     """The code an answer ends with, with the imports and definitions of its earlier blocks that the last one leaves out,
     or "" when it holds none: something is missing, impossible or right already."""
     blocks = [] if answer is None else re.findall(r"```\w*\n(.*?)```", answer["content"], re.S)
+    if answer is not None and not blocks and _only_code(answer["content"]):
+        return answer["content"].strip("\n")
     code = blocks[-1].strip("\n") if blocks else ""
     for block in reversed(blocks[:-1]):
         held = {m[2] or m[3] for line in code.split("\n") if (m := STARTS.match(line))}
@@ -864,7 +875,7 @@ def _said(output: str) -> dict[str, str]:
 
 def _plain(code: str) -> str:
     """Code without its comments, spaces, exports and last semicolons: what is the same here gives the same results."""
-    if re.search(r"^\s*(?:async )?(?:def|class)\b.*:\s*(?:#.*)?$", code, re.M):  # Python
+    if re.search(r"^\s*(?:async )?(?:def\s+\w+\s*[(\[]|class\s+\w+[^{\n]*:)", code, re.M):  # Python
         return "\n".join(_code_lines(code, False))
     texts: list[str] = []  # spaces inside a text or a pattern change what the code does
     def held(part: re.Match) -> str:
@@ -874,7 +885,11 @@ def _plain(code: str) -> str:
         texts.append(part[0][len(before):])
         return f"{before}\0{len(texts) - 1}\0"
     code = TEXTS.sub(held, code)
-    code = re.sub(r"\bexport\s+|;(?=\s*(?:\n|$|\}))", "", re.sub(r"[ \t]+", " ", "\n".join(line.strip() for line in code.split("\n") if line.strip())))
+    def ended(line: str) -> str:
+        """The line without its last semicolon, unless that semicolon is the whole body of an if or a loop."""
+        cut = re.sub(r"\s*;(?=\s*(?:$|\}))", "", line)
+        return line if re.search(r"\b(?:if|for|while)\s*\(.*\)\s*;|\belse\s*;|^[^(]*\)\s*;|^;", line) else cut
+    code = re.sub(r"\bexport\s+", "", "\n".join(ended(re.sub(r"[ \t]+", " ", line.strip())) for line in code.split("\n") if line.strip()))
     return re.sub("\0(\\d+)\0", lambda part: texts[int(part[1])], code)
 
 
