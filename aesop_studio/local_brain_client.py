@@ -17,7 +17,8 @@ Only one model fits on the graphics cards, so Brain is unloaded first. Without t
 
 Brain can also ask the owner's other assistants (Codex, Antigravity, Claude) and answer with what they said. A separate
 program holds that conversation; conversations.json in Local Brain's folder names it: {"program": "<full path>"}, and "python"
-for another Python than Studio's. It has its own spending limit. What it gets is the question that Brain writes, never an attached file. Without that file Brain asks nobody.
+for another Python than Studio's. It has its own spending limit, and it alone decides which tools Brain may use on the PC meanwhile;
+each step is shown. What it gets is the question that Brain writes, never an attached file. Without that file Brain asks nobody.
 """
 from __future__ import annotations
 
@@ -377,10 +378,14 @@ def _wish(engine, prompt: str) -> dict | None:
         return None
 
 
+def _listed(names: list[str]) -> str:
+    return " and ".join(filter(None, [", ".join(names[:-1]), *names[-1:]]))
+
+
 def _talk(wish: dict) -> tuple[str, str]:
     """(the answer, "") from a conversation with the other assistants, or ("", why there is none). Brain must be unloaded: the
     program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
-    asked, last, why = [], "", "no conclusion"
+    asked, did, last, why = [], [], "", "no conclusion"
     python, program = _talker() or ("", "")
     with tempfile.TemporaryDirectory(prefix="brain-talk-", ignore_cleanup_errors=True) as folder:
         order = Path(folder) / "talk.json"
@@ -413,6 +418,10 @@ def _talk(wish: dict) -> tuple[str, str]:
                         asked += [who] if who not in asked else []
                     elif event == "no_answer":
                         print(f"{name} did not answer.\n", flush=True)
+                    elif event == "doing":  # the program may let Brain use tools on this PC; the owner sees each step
+                        what = str(said["what"])[:40]
+                        print(f"Brain does: {what} {str(said.get('on') or '')[:200]}".rstrip() + "\n", flush=True)
+                        did += [what] if what not in did else []
                     elif event == "done":
                         last = said["conclusion"].strip()
                     elif event == "stopped":
@@ -425,8 +434,9 @@ def _talk(wish: dict) -> tuple[str, str]:
         finally:
             talk.kill()
             talk.wait()
-    if code == 0 and last and asked:
-        return f"{last}\n\n[Brain asked {' and '.join(filter(None, [', '.join(asked[:-1]), asked[-1]]))} before answering.]", ""
+    if code == 0 and last and (asked or did):
+        steps = [f"asked {_listed(asked)}"] * bool(asked) + [f"used its tools on this PC ({_listed(did)})"] * bool(did)
+        return f"{last}\n\n[Brain {' and '.join(steps)} before answering.]", ""
     return "", why
 
 

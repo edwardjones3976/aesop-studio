@@ -1012,6 +1012,16 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(log, again)
             self.assertTrue(answer.startswith("Caf\u00e9") and f"did not work ({why})" in answer, answer)
 
+    def test_the_owner_sees_what_brain_does_on_the_pc_during_a_talk(self):
+        read, write = ({"event": "doing", "what": what, "on": "notes.txt"} for what in ("READ", "WRITE"))
+        done = {"event": "done", "conclusion": "All set."}
+        with mock.patch("builtins.print") as shown:
+            self.talker(read, read, write, done)
+            self.assertEqual(local_brain_client._talk({"goal": "x"}), ("All set.\n\n[Brain used its tools on this PC (READ and WRITE) before answering.]", ""))
+            self.assertIn(mock.call("Brain does: WRITE notes.txt\n", flush=True), shown.mock_calls)
+            self.talker(*self.SAID[:2], read, done)
+            self.assertRegex(local_brain_client._talk({"goal": "x"})[0], r"\[Brain asked Codex \(its open chat\) and used its tools on this PC \(READ\) before")
+
     def test_a_talk_that_takes_too_long_is_ended(self):
         self.talker(*self.SAID, then="import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); time.sleep(60)")
         began = time.monotonic()
