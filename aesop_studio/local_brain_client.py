@@ -67,6 +67,7 @@ TALK_MINUTES = 12            # after these it asks nothing new and concludes; an
 FREE_AFTER_TALK = 150        # seconds; an ended conversation can hold the graphics cards for two more minutes
 HELPERS = {"codex": "Codex", "antigravity": "Antigravity", "claude": "Claude"}
 ALONE = "\n\n[Brain wanted to ask another assistant, but that did not work ({}), so it answered alone.]"
+NOT_READ = "\n\n[Brain could not load again to finish this, so this is what it got from them.]"
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -463,7 +464,10 @@ def _answer(prompt: str) -> str:
     # Brain answers with it in front of it: the others never saw the attached files, or the conversation broke off after they had answered.
     before, mark, question = prompt.rpartition("[user]\n")
     said = said[:max(0, MAX_PROMPT - len(prompt) - 100)]
-    return _chat(f'{before}<file name="what the other assistants said">\n{said}\n</file>\n\n{mark}{question}') + note
+    try:
+        return _chat(f'{before}<file name="what the other assistants said">\n{said}\n</file>\n\n{mark}{question}') + note
+    except Exception:  # noqa: BLE001 - another job may have the cards now; what they said took minutes and may have cost money
+        return said + note + NOT_READ
 
 
 def _shown(prompt: str) -> str:
@@ -1344,7 +1348,8 @@ def start_when_free(engine) -> float:
                     raise
         job = _current_job()
         started = job.get("start")
-        long_job = isinstance(started, (int, float)) and time.time() - started > LONG_JOB
+        # With a wait of its own it waits that long for any job: after a talk, the cards may still be held by the talk's own model.
+        long_job = not os.environ.get("AESOP_LOCAL_BRAIN_WAIT_S") and isinstance(started, (int, float)) and time.time() - started > LONG_JOB
         if long_job or time.monotonic() >= deadline:
             raise RuntimeError(_busy_message(job))
         time.sleep(min(2, max(0.1, deadline - time.monotonic())))

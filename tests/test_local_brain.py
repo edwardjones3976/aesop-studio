@@ -1019,6 +1019,15 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])
         self.assertIn('said">\nBrain asked Codex: Which one?\nCodex answered: B\n</file>\n\n[user]\nWhich?', answer)
         self.assertTrue(answer.endswith("[Brain asked Codex (its open chat) before answering.]"), answer)
+        busy = "(here / 'busy_checks.txt').write_text('{}'); (here / 'holder.json').write_text('{{\"start\": 1}}')"  # a job older than seven minutes, such as the talk itself
+        for looks, wait, ends in (("2", {}, "before answering.]"), ("99", {"AESOP_LOCAL_BRAIN_WAIT_S": "3"}, "what it got from them.]")):
+            self.talker(*self.SAID[:2], stopped, code=1, then=busy.format(looks))
+            out = self.tmp / "answer.txt"
+            proc = self.run_client("chat", str(out), prompt="[user]\nWhich? Ask Codex.", FAKE_WISH=self.WISH, **wait)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(out.read_text(encoding="utf-8").endswith(ends), looks)
+            (self.brain / "busy_checks.txt").unlink()
+            (self.brain / "holder.json").unlink()
         self.talker(stopped, code=1)
         self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
 
