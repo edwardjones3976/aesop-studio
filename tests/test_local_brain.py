@@ -565,6 +565,12 @@ class LocalBrain(unittest.TestCase):
         with mock.patch.object(local_brain_client, "_run_web", self.node):
             self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=code, fault=False)[0], "passed")
 
+    def test_types_in_a_test_are_no_missing_values(self):
+        for call in ("total([1] as number[])", "total<number>([1])", "total([1] as unknown as Array<number>)", "total([{ a: 1 }] as { a: number }[])", "total('x' as string | null)"):
+            form = {"what": "typed", "given": "", "call": call, "want": "1"}
+            self.assertEqual(len(local_brain_client._from_forms([form], "function total(all) {}", {"total"})), 1, call)
+        self.assertEqual(local_brain_client._from_forms([{"what": "x", "given": "", "call": "total(levels as number[])", "want": "1"}], "function total(all) {}", {"total"}), [])
+
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_an_import_from_the_message_reaches_the_tests(self):
         code = "function base(path: string) {\n  return posix.%s(path);\n}"
@@ -745,6 +751,9 @@ class LocalBrain(unittest.TestCase):
         for setup, wrong in (("SCALE = 3", "SCALE = 3"), ("SCALE = 2", ""), ("people = [1, 2]", ""), ("def rank(x):\n    return x", "def rank(x):"), ("", "")):
             self.assertEqual(missing(scale, setup, False, setup=True), wrong)
         self.assertEqual(missing(scale, "def rank(x):\n    return x * SCALE", False), "")  # without its comment
+        brought = "[user]\nFix it.\nfrom math import floor\nimport os.path\ndef rounded(x):\n    return floor(x)"
+        for setup, wrong in (("from math import ceil as floor", "import of floor"), ("from math import (\n    floor, ceil)\nimport os", ""), ("import json as os", "import of os"), ("import random", "")):
+            self.assertEqual(missing(brought, setup, False, setup=True), wrong)
         self.assertEqual(missing(prompt, "interface Card { id: string }\nconst b = (x: number) => 2 * x;", True, setup=True), "const b = (x: number) => 2 * x;")
         moved = [local_brain_client._code_lines(text, False) for text in ("if x:\n    a()\n    b()", "if x:\n    a()\nb()")]
         self.assertNotEqual(*moved)  # in Python that is another program

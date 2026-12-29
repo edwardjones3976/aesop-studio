@@ -461,6 +461,20 @@ def _code_lines(text: str, web: bool) -> list[str]:
 STARTS = re.compile(r"(?:export |default |async )*(?:(function\*?|const|let|var|class|interface|type|enum|def)\s+(\w+)|(\w+)(?=\s*(?::[^=\n]+)?=(?![=>])))|@")
 
 
+def _imported(text: str) -> dict[str, tuple[str, str]]:
+    """What each name stands for that the Python code in the text imports at its top level."""
+    found = {}
+    for line in re.findall(r"^(?:from\s+[\w.]+\s+import\s+(?:\([^)]*\)|[^\n(]+)|import\s+\w[^\n]*)", text, re.M):
+        try:
+            made = ast.parse(line.strip()).body[0]
+        except (SyntaxError, ValueError):
+            continue  # a sentence that starts with one of these words
+        for one in made.names:
+            name = one.asname or (one.name if isinstance(made, ast.ImportFrom) else one.name.split(".")[0])
+            found[name] = (made.module or "", one.name) if isinstance(made, ast.ImportFrom) else ("", one.name if one.asname else name)
+    return found
+
+
 def _not_given(prompt: str, code: str, web: bool, *, setup: bool = False) -> str:
     """The first line of a block of code that is not in the prompt as one whole block, or "". A copy with a line left
     out would fail the tests, and the fault would then be the copy's. In setup, only names that the prompt defines count."""
@@ -473,6 +487,11 @@ def _not_given(prompt: str, code: str, web: bool, *, setup: bool = False) -> str
         elif not blocks[-1]:
             blocks.pop()
     given = [line for line in prompt.expandtabs(4).split("\n") if _code_lines(line, web) not in ([], [""])]
+    if setup and not web:
+        meant = _imported(textwrap.dedent(prompt))
+        for name, what in _imported(textwrap.dedent(code)).items():
+            if meant.get(name, what) != what:
+                return f"import of {name}"
     known = {m[2] or m[3] for line in given if (m := STARTS.match(line))}  # not the names inside a function
     def indent(line: str) -> int:
         return len(line) - len(line.lstrip())
@@ -543,6 +562,9 @@ def _bare(code: str) -> str:
     return TEXTS.sub(lambda part: "''" if part[1] else (part[2] or "") + "0" if part[2] is not None else "", code)
 
 
+TYPE = r"\b(?:as|satisfies)\s+(?:readonly\s+)?(?:\{[^{}]*\}|[\w.]+(?:<[^<>]*>)?|'')(?:\[\])*(?:\s*\|\s*(?:[\w.]+|'')(?:\[\])*)*|(?<=\w)<[\w.\[\], |]+>(?=\()"  # a type, which is gone when the code runs
+
+
 def _pieces(prompt: str) -> dict[str, str]:
     """Every top-level definition of the web code in the prompt, by its name, and what is done with one before the next, in
     order. The last one with a name counts."""
@@ -591,7 +613,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
     def broken(part: str) -> bool:
         return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
     def names(part: str) -> list[str]:
-        bare = _bare(part)
+        bare = re.sub(TYPE, "", _bare(part))
         return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
     def declared(part: str) -> set[str]:
         return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)} | _unpacked(part)
