@@ -492,6 +492,23 @@ def _not_given(prompt: str, code: str, web: bool, *, setup: bool = False) -> str
         for name, what in _imported(textwrap.dedent(code)).items():
             if meant.get(name, what) != what:
                 return f"import of {name}"
+        defined = {n for line in code.split("\n") if (m := STARTS.match(line)) and (n := m[2] or m[3])}
+        kept = set(_code_lines(code, False))
+        for line in prompt.expandtabs(4).split("\n"):
+            if not line[:1].strip() or STARTS.match(line) or not (want := _code_lines(line, False)) or want[0] in kept:
+                continue
+            try:
+                tree = ast.parse(line)
+            except (SyntaxError, ValueError):
+                continue  # prose, not a statement
+            for part in ast.walk(tree):
+                named = part.func.value if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) else (
+                    part.value if isinstance(part, (ast.Attribute, ast.Subscript)) and isinstance(part.ctx, (ast.Store, ast.Del)) else
+                    part if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)) else None)
+                while isinstance(named, (ast.Attribute, ast.Subscript)):
+                    named = named.value
+                if isinstance(named, ast.Name) and named.id in defined:
+                    return line.strip()
     known = {m[2] or m[3] for line in given if (m := STARTS.match(line))}  # not the names inside a function
     def indent(line: str) -> int:
         return len(line) - len(line.lstrip())
@@ -605,8 +622,8 @@ def _still_open(line: str) -> dict[str, int]:
 def _statements(code: str) -> list[str]:
     """Web code cut into its top-level statements, at the ends of lines and after semicolons outside brackets and texts."""
     found, held = [], ""
-    for part in re.split(r"(?<=;)|\n", code):
-        held = f"{held}\n{part}" if held and not held.endswith(";") else held + part
+    for part in re.split(r"(?<=[;\n])", code):
+        held += part
         if part.strip() and not any(count > 0 for count in _still_open(held).values()) and len(re.findall(r"['\"`]", TEXTS.sub("", held))) == 0:
             found.append(held.strip())
             held = ""
@@ -762,7 +779,8 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
             imports = re.findall(r"""^import\b[^\n]*['"]node:[^\n]*""", prompt, re.M)  # the project's own files are not here
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         if forms:
-            part["tests"] = _from_forms(part["tests"], fixed, own.union(*(bound(name, code) for name, code in given.items())), "\n".join(given.values()))
+            brought = {n for line in imports for n in re.findall(r"\w+", re.split(r"['\"]", line)[0])} - {"import", "from", "type", "as"}
+            part["tests"] = _from_forms(part["tests"], fixed, own.union(*(bound(name, code) for name, code in given.items()), brought), "\n".join(given.values()))
         lines = part["tests"] if forms else [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
         if web and not forms:  # the model often drops the last bracket of a test, or starts to close the list inside its text
             lines = _whole(lines)
@@ -941,7 +959,7 @@ def _apart(one: tuple, other: tuple) -> int:
     return sum(a.get(what) != b.get(what) for what in a.keys() | b.keys()) if all(ran) else 99
 
 
-def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int, began: float, slots: int = 1, ask_brain=None) -> tuple[dict, str, str, str]:
+def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int, began: float, slots: int = 1, ask_brain=None, seed: int = 0) -> tuple[dict, str, str, str]:
     """(the answer to give, verdict, its tests, what they printed). first holds the answers so far, and slots is how many the
     coding agent can work out at once. The same tests judge them all. Tests are written without thinking and are often wrong;
     shown one, the model bends a right answer until it fits. So the answers see neither each other nor the tests, and those with
@@ -1019,7 +1037,7 @@ def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int,
         return reply, "brain", "", ""
     if ask_brain and not won:  # Brain gave nothing, and the coding agent is not loaded any more
         return (min(fresh, key=lambda entry: _against(entry[3]) if entry[1] == "refuted" else 99) if len(fresh) >= len(refused) and fresh else ((refused or first)[0], "", "", ""))
-    seed = max(1, len(first))
+    seed = seed or max(1, len(first))
     slowest = 20.0
     while seed <= 6 * slots + 4:
         if won := winner():
@@ -1190,8 +1208,10 @@ def _chat(prompt: str, began: float | None = None) -> str:
                 thinks, fault = int(found.get("think") or 0), bool(coder and _reports_fault(prompt))
                 if coder and thinks:
                     slots = max(1, int(found.get("slots") or 1))
-                    first = [answer for answer in _thoughts(engine, [prompt] * slots, thinks, not fault, 0) if answer] or [_think(engine, prompt, thinks, not fault, seed=slots)]
-                    draft = first[0]
+                    first = [answer for answer in _thoughts(engine, [prompt] * slots, thinks, not fault, 0) if answer]
+                    seed = slots if first else slots + 1  # after every seed already tried, the fallback with seed=slots included
+                    first = first or [answer for answer in [_think(engine, prompt, thinks, not fault, seed=slots)] if answer]
+                    draft = first[0] if first else None
             if draft:
                 how, note = "plain", UNCHECKED
                 def ask_brain() -> dict | None:
@@ -1207,7 +1227,7 @@ def _chat(prompt: str, began: float | None = None) -> str:
                     except Exception:  # noqa: BLE001 - another job may hold the cards; the coding agent's best answer is still there
                         brain.stop()
                         return None
-                draft, verdict, code, output = _test_answer(engine, prompt, first, fault, thinks, began, slots, ask_brain if found.get("team") else None)
+                draft, verdict, code, output = _test_answer(engine, prompt, first, fault, thinks, began, slots, ask_brain if found.get("team") else None, seed)
                 if verdict == "passed":
                     note = TESTED
                 elif verdict == "brain":

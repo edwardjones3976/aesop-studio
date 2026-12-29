@@ -597,6 +597,53 @@ class LocalBrain(unittest.TestCase):
         self.assertNotIn("They passed", answer)
         self.assertIn("could not run code to check", answer)
 
+    def test_setup_keeps_a_later_change_to_a_name_it_defines(self):
+        """Setup that leaves out a later change to a name it copies is refused."""
+        missing = local_brain_client._not_given
+        prompt = "[user]\nFix count. The call values.append(1) is only described in this sentence.\nvalues = []\nvalues.append(1)\ndef count():\n    return len(values)"
+        self.assertEqual(missing(prompt, "values = []\nvalues.append(1)", False, setup=True), "")
+        self.assertEqual(missing(prompt, "values = []", False, setup=True), "values.append(1)")
+        self.assertEqual(missing(prompt, "", False, setup=True), "")
+
+    def test_a_line_break_after_a_semicolon_in_a_text_is_kept(self):
+        """A semicolon and the line break after it stay as they were inside a text."""
+        self.assertEqual(local_brain_client._statements("const s = `a;\nb`;\nconst t = 1;")[0], "const s = `a;\nb`;")
+        self.assertEqual(local_brain_client._statements("const a = 1;\nconst b = 2;"), ["const a = 1;", "const b = 2;"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_form_may_use_a_name_imported_from_node(self):
+        """A web form may use a name that the message imports from node."""
+        answer = "function last(path: string) {\n  return path;\n}"
+        def proved(imported, call):
+            tests = [{"what": str(n), "given": "", "call": call % n, "want": f"'{n}'"} for n in (1, 2, 3)]
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                return local_brain_client._prove(engine, "[user]\nWrite last in TypeScript.\n```ts\n" + imported + "\n```", answer=answer, fault=False)[0]
+        self.assertEqual(proved('import { basename } from "node:path";', "basename('a/%s')"), "passed")
+        self.assertEqual(proved("import { basename as base } from 'node:path';", "base('a/%s')"), "passed")
+        self.assertEqual(proved("import path from 'node:path';", "path.basename('a/%s')"), "passed")
+        self.assertEqual(proved("import * as path from 'node:path';", "path.basename('a/%s')"), "passed")
+
+    def test_the_next_seed_comes_after_every_seed_already_tried(self):
+        """A later answer uses a seed after every seed that was already tried."""
+        engine = (self.brain / "engine.py").read_text(encoding="utf-8")
+        (self.brain / "engine.py").write_text(engine.replace(
+            '            log("think")\n',
+            '            log("think")\n            LOG.with_name("seeds.txt").open("a").write(str(seed) + " ")\n'
+            '            if seed < int(os.environ.get("FAKE_UNFINISHED_BELOW", "0")):\n'
+            '                return {"content": "", "finish_reason": "length"}\n'), encoding="utf-8")
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "think": 4500, "slots": 3}))
+        code = "def rank(level):\n    return level * level"
+        proof = {"rules": [], "setup": "", "original": "", "fixed": code, "tests": ["assert rank(2) == 5\nassert rank(0) == 1\nassert rank(3) == 8"]}
+        def seeds(below):
+            (self.brain / "seeds.txt").unlink(missing_ok=True)
+            self.ask("[user]\nWrite a Python function that squares a rank.", FAKE_KIND="code", FAKE_PROOFS=json.dumps([proof]),
+                     FAKE_ANSWER=f"```python\n{code}\n```", FAKE_UNFINISHED_BELOW=str(below))
+            return [int(n) for n in (self.brain / "seeds.txt").read_text().split()]
+        some, none = seeds(2), seeds(3)  # only seed 2 finished; none of the first three finished, so the fallback used seed 3
+        self.assertEqual((sorted(some[:3]), min(some[3:], default=0) >= 3, len(some) == len(set(some))), ([0, 1, 2], True, True), some)
+        self.assertEqual((sorted(none[:3]), none[3], min(none[4:], default=0) >= 4, len(none) == len(set(none))), ([0, 1, 2], 3, True, True), none)
+
     def test_types_in_a_test_are_no_missing_values(self):
         for call in ("total([1] as number[])", "total<number>([1])", "total([1] as unknown as Array<number>)", "total([{ a: 1 }] as { a: number }[])", "total('x' as string | null)"):
             form = {"what": "typed", "given": "", "call": call, "want": "1"}
