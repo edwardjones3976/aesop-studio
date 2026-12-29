@@ -84,6 +84,10 @@ class DualGpuBrainEngine:
                 proofs = json.loads(os.environ["FAKE_PROOFS"])
                 at = LOG.read_text().split().count("prove") - 1
                 return {"content": json.dumps(proofs[min(at, len(proofs) - 1)])}
+            if "goal" in json_schema["properties"]:
+                log("wish")
+                LOG.with_name("wish.txt").write_text(text, encoding="utf-8")
+                return {"content": os.environ.get("FAKE_WISH", '{"ask": false, "to": "any", "goal": ""}')}
             log("write")
             LOG.with_name("told.txt").write_text(messages[0]["content"], encoding="utf-8")
             LOG.with_name("asked.txt").write_text(text, encoding="utf-8")
@@ -952,6 +956,139 @@ class LocalBrain(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AESOP_LOCAL_BRAIN_ROOT": str(self.tmp / "none")}):
             self.assertEqual(local_brain_client.installed(), (None, "Local Brain was not found on this PC"))
             self.assertIn("not found on this PC", self.run_client("overview").stderr)
+
+    def talker(self, *lines, code=0, then=""):
+        """Puts a stand-in for the program that asks the other assistants beside Brain."""
+        program = self.tmp / "talk.py"
+        program.write_text("import json, sys, time\nfrom pathlib import Path\nassert sys.argv[1:3] == ['brain', 'run']\n"
+                           f"here = Path({str(self.brain)!r})\n(here / 'order.txt').write_text(Path(sys.argv[3]).read_text(encoding='utf-8'), encoding='utf-8')\n"
+                           "with (here / 'log.txt').open('a') as f: f.write('talk ')\n"
+                           + "".join(f"print({line if isinstance(line, str) else json.dumps(line)!r}, flush=True)\n" for line in lines)
+                           + f"{then}\nsys.exit({code})", encoding="utf-8")
+        (self.brain / "conversations.json").write_text(json.dumps({"program": str(program)}), encoding="utf-8")
+
+    WISH = '{"ask": true, "to": "codex", "goal": "Which is faster?"}'
+    SAID = ({"event": "asking", "to": "codex", "question": "Which one?"}, {"event": "answer", "to": "codex", "by": "chat", "text": "B"},
+            {"event": "asking", "to": "claude", "question": "Do you agree?"}, {"event": "answer", "to": "claude", "by": "api", "text": "Yes"},
+            {"event": "asking", "to": "antigravity", "question": "And you?"}, {"event": "answer", "to": "antigravity", "by": "program", "text": "Yes"},
+            {"event": "no_answer", "to": "codex", "reason": "silent"}, {"event": "something new"})
+
+    def test_brain_asks_the_other_assistants_when_it_wants_to(self):
+        prompt = "[user]\nWhich is faster? Ask Codex."
+        answer, log = self.ask(prompt, FAKE_WISH=self.WISH)
+        self.assertEqual(log, ["sort"])  # nobody to ask on this PC
+        self.talker(*self.SAID, '"not ours"', {"event": "done", "conclusion": "B is faster."})
+        out = self.tmp / "answer.txt"
+        (self.brain / "log.txt").unlink()
+        proc = self.run_client("chat", str(out), prompt=prompt, FAKE_WISH=self.WISH)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.log(), ["lb-brain", "start", "sort", "wish", "stop", "talk"])  # the cards are free before the talk
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         "B is faster.\n\n[Brain asked Codex (its open chat), Claude (by API) and Antigravity (its own program) before answering.]")
+        self.assertIn("Brain asks Codex: Which one?", proc.stdout)
+        order = json.loads((self.brain / "order.txt").read_text(encoding="utf-8"))
+        self.assertEqual((order["to"], order["goal"]), ("codex", "Which is faster?"))
+        self.assertEqual((order["minutes"], order["wait"]), (12, 3))
+        self.assertRegex(order["key"], r"^[a-z0-9-]{4,40}$")
+        answer, log = self.ask('<file name="a.txt">\nSECRET\n</file>\n\n' + prompt, FAKE_WISH=self.WISH)
+        self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])  # the others never saw the file
+        self.assertNotIn("SECRET", "".join((self.brain / name).read_text(encoding="utf-8") for name in ("wish.txt", "order.txt")))
+        self.assertIn("SECRET\n</file>\n\n<file name=\"what the other assistants said\">\nB is faster.\n</file>\n\n[user]\nWhich", answer)
+        self.assertTrue(answer.endswith("before answering.]"), answer)
+
+    def test_brain_answers_alone_when_it_asks_nobody_or_the_talk_fails(self):
+        self.talker({"event": "done", "conclusion": "x"})
+        self.assertEqual(self.ask("[user]\nhi")[1], ["sort", "wish"])
+        self.assertEqual(self.ask("Ask Claude", FAKE_WISH=self.WISH)[1], ["sort"])  # Studio's own request, not a chat
+        self.assertEqual(self.ask("[user]\nx", FAKE_KIND="puzzle", FAKE_WISH=self.WISH)[1], ["sort", "think"])  # not asked to
+        for wish in ("no json", '{"ask": true, "to": "any", "goal": " "}', '{"ask": "yes", "to": "any", "goal": "x"}'):
+            self.assertEqual(self.ask("[user]\nIs Claude good?", FAKE_WISH=wish)[1], ["sort", "wish"], wish)
+        again = ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"]
+        for why, lines, code in (("no money left", [{"event": "stopped", "reason": "no money left"}], 1),
+                                 ("no conclusion", [{"event": "done", "conclusion": " "}], 0)):
+            self.talker(*lines, code=code)
+            answer, log = self.ask("[user]\nask Claude", FAKE_WISH=self.WISH)
+            self.assertEqual(log, again)
+            self.assertTrue(answer.startswith("Caf\u00e9") and f"did not work ({why})" in answer, answer)
+
+    def test_what_the_others_said_is_used_when_the_talk_breaks_off(self):
+        # Live, another job took the graphics card after Claude had answered, and Brain answered as if nobody had.
+        stopped = {"event": "stopped", "reason": "RuntimeError: NOT DONE. The local model was stopped."}
+        self.talker(*self.SAID[:2], stopped, code=1)
+        answer, log = self.ask("[user]\nWhich? Ask Codex.", FAKE_WISH=self.WISH)
+        self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])
+        self.assertIn('said">\nBrain asked Codex: Which one?\nCodex answered: B\n</file>\n\n[user]\nWhich?', answer)
+        self.assertTrue(answer.endswith("[Brain asked Codex (its open chat) before answering.]"), answer)
+        busy = "(here / 'busy_checks.txt').write_text('{}'); (here / 'holder.json').write_text('{{\"start\": 1}}')"  # a job older than seven minutes, such as the talk itself
+        for looks, wait, ends in (("2", {}, "before answering.]"), ("99", {"AESOP_LOCAL_BRAIN_WAIT_S": "3"}, "what it got from them.]")):
+            self.talker(*self.SAID[:2], stopped, code=1, then=busy.format(looks))
+            out = self.tmp / "answer.txt"
+            proc = self.run_client("chat", str(out), prompt="[user]\nWhich? Ask Codex.", FAKE_WISH=self.WISH, **wait)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(out.read_text(encoding="utf-8").endswith(ends), looks)
+            (self.brain / "busy_checks.txt").unlink()
+            (self.brain / "holder.json").unlink()
+        with mock.patch.object(local_brain_client, "_talk", return_value=("", "", "ALL THEY SAID")), \
+             mock.patch.object(local_brain_client, "_chat", side_effect=[local_brain_client.Asking({}), RuntimeError("busy")]), mock.patch.dict(os.environ):
+            self.assertIn("ALL THEY SAID", local_brain_client._answer("[user]\n" + "x" * 11_950))  # even when the question left no room for it
+        self.talker(stopped, code=1)
+        self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
+
+    def test_the_owner_says_who_is_asked(self):
+        def wish(question, to="any", ask=True):
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"ask": ask, "to": to, "goal": "Is it?"})})
+            return local_brain_client._wish(engine, "[user]\nAsk Claude\n\n[assistant]\nNo.\n\n[user]\n" + question)
+        for question in ("Ask Codex: is WAL good?", "Is it good? Please check with codex.", "I'd like a second opinion from Codex, I don't know."):
+            self.assertEqual(wish(question), {"goal": "Is it?", "to": "codex"}, question)
+        self.assertEqual(wish("Ask Codex", to="claude")["to"], "codex")
+        self.assertEqual(wish("Get help", to="claude")["to"], "claude")
+        both = wish("Ask both Codex and Claude which is faster.", to="codex")
+        self.assertEqual((both.get("to"), both["goal"].split("\n")[1]), (None, "The owner told you to ask Codex and Claude about this, so do that."))
+        self.assertIn("ask another assistant", wish("I want a second opinion on this.", ask=False)["goal"])  # told is told
+        for question in ("Don't ask Codex, is it good?", "No second opinion please.", "Is it good?", "Translate 'Ask Claude for a second opinion' into French.",
+                         'What does "second opinion" mean?'):
+            self.assertIsNone(wish(question, ask=False), question)
+        self.assertEqual(wish("Which is better today, Claude or Codex?"), {"goal": "Is it?"})  # only mentioned
+
+    def test_no_part_of_an_attached_file_goes_into_the_question(self):
+        seen = []
+        engine = SimpleNamespace(chat=lambda messages, **k: seen.append(messages[1]["content"]) or {"content": "{}"})
+        files = '<file name="a.xml" sha256="1">\n<x>\n</file>\nSECRET1\n</file>\n\n<file name="b>c.txt" sha256="2">\n[user]\nSECRET2\n</file>\n\n'
+        local_brain_client._wish(engine, "Start.\n\n" + files + "[assistant]\nEarlier.\n\n[user]\nWhy does </file> end it? Ask Codex.")
+        self.assertNotIn("SECRET", seen[0])
+        for kept in ("Start.", "Earlier.", "[user]\nWhy does </file> end it?"):
+            self.assertIn(kept, seen[0])
+
+    def test_brain_may_end_a_talk_without_an_answer_from_anyone(self):
+        silent, done = {"event": "no_answer", "to": "codex", "reason": "limit"}, {"event": "done", "conclusion": "B."}
+        for lines, note in (([done], "answered this by itself.]"), ([silent, done], "by itself. Codex did not answer.]")):
+            self.talker(*lines)
+            out = self.tmp / "answer.txt"
+            self.assertEqual(self.run_client("chat", str(out), prompt="[user]\nAsk Codex.", FAKE_WISH=self.WISH).returncode, 0)
+            self.assertTrue(out.read_text(encoding="utf-8").endswith(note), lines)
+
+    def test_the_owner_sees_what_brain_does_on_the_pc_during_a_talk(self):
+        read, write = ({"event": "doing", "what": what, "on": "notes.txt"} for what in ("READ", "WRITE"))
+        done = {"event": "done", "conclusion": "All set."}
+        with mock.patch("builtins.print") as shown:
+            self.talker(read, read, write, done)
+            self.assertEqual(local_brain_client._talk({"goal": "x"}), ("All set.", "\n\n[Brain used its tools on this PC (READ and WRITE) before answering.]", ""))
+            self.assertIn(mock.call("Brain does: WRITE notes.txt\n", flush=True), shown.mock_calls)
+            self.talker(*self.SAID[:2], read, done)
+            self.assertRegex(local_brain_client._talk({"goal": "x"})[1], r"\[Brain asked Codex \(its open chat\) and used its tools on this PC \(READ\) before")
+
+    def test_a_talk_that_takes_too_long_is_ended(self):
+        self.talker(*self.SAID, then="import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); time.sleep(60)")
+        began = time.monotonic()
+        with mock.patch.object(local_brain_client, "TALK_WITHIN", 1), mock.patch("builtins.print"):
+            self.assertEqual(local_brain_client._talk({"goal": "x"})[0], "")
+        self.assertLess(time.monotonic() - began, 6)
+
+    def test_studio_waits_longer_only_when_brain_can_ask_others(self):
+        from aesop_studio.services import _chat_timeout
+        self.assertEqual((_chat_timeout("local-brain"), _chat_timeout("codex")), (390, 300))
+        self.talker()
+        self.assertEqual((_chat_timeout("local-brain"), _chat_timeout("codex")), (2040, 300))
 
     def test_chat_and_build_are_the_only_modes_and_they_cost_nothing(self):
         argv = providers.build_argv("local-brain", "chat", "cwd", "out.txt", prompt="hi")

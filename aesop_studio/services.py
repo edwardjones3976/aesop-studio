@@ -78,8 +78,8 @@ def _stored_matches(path: Path, data: bytes, sha: str) -> bool:
 
 
 def _chat_timeout(route: str) -> int:
-    """Seconds for one answer. Local Brain may first wait for another job, which must not cost it answer time."""
-    return 300 + (local_brain_client.WAIT_FOR_BRAIN if route == "local-brain" else 0)
+    """Seconds for one answer. Local Brain may first wait for another job or ask other assistants, which must not cost it answer time."""
+    return 300 + (local_brain_client.WAIT_FOR_BRAIN + local_brain_client.talk_time() if route == "local-brain" else 0)
 
 
 class Services:

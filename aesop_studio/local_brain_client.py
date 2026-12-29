@@ -14,16 +14,26 @@ TypeScript and JavaScript run there as they are, in a second Node with no files,
 
 Brain can hand code questions to a coding agent: another model, named in coding_agent.json in Local Brain's folder.
 Only one model fits on the graphics cards, so Brain is unloaded first. Without that file Brain answers everything itself.
+
+Brain can also ask the owner's other assistants (Codex, Antigravity, Claude) and answer with what they said. A separate
+program holds that conversation; conversations.json in Local Brain's folder names it: {"program": "<full path>"}, and "python"
+for another Python than Studio's. It has its own spending limit, and it alone decides which tools Brain may use on the PC meanwhile;
+each step is shown. What it gets is the question that Brain writes, never an attached file. Without that file Brain asks nobody.
 """
 from __future__ import annotations
 
 import ast
 import json
 import os
+import queue
 import re
+import secrets
 import shlex
+import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 import time
 import urllib.error
 from collections import Counter
@@ -52,6 +62,12 @@ UNSURE = "\n\n[The tests did not bear out what Brain's coding agent wrote, so Br
 TEAM_WITHIN = 175            # seconds since the start; after that Brain could not load again and answer in time
 TEAM_RETRY_WITHIN = 105      # with Brain behind it, the coding agent stops mending its tests here
 BRAIN_SPEED = 50             # tokens a second that Brain writes at least; its room must end before Studio's 300 seconds
+TALK_WITHIN = 1500           # seconds that a conversation with the other assistants may take; then Brain answers alone
+TALK_MINUTES = 12            # after these it asks nothing new and concludes; an answer that is under way can still take long
+FREE_AFTER_TALK = 150        # seconds; an ended conversation can hold the graphics cards for two more minutes
+HELPERS = {"codex": "Codex", "antigravity": "Antigravity", "claude": "Claude"}
+ALONE = "\n\n[Brain wanted to ask another assistant, but that did not work ({}), so it answered alone.]"
+NOT_READ = "\n\n[Brain could not load again to finish this, so this is what it got from them.]"
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -317,6 +333,167 @@ def _kind(engine, prompt: str) -> str:
                      or re.search(r':|["\u201d]\W*$', question[counting.end():])):  # not: count the photos in my "Trip" folder
         return "compute"
     return _reply(engine, SORT, prompt, "kind", {"type": "string", "enum": list(KINDS)}) or "other"
+
+
+ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
+TELLS_TO_ASK = re.compile(
+    r"\b(?:ask|asking|consult|check with|hear from|(?:second )?opinion (?:from|of))\s+(?:(?:both|codex|antigravity|claude|and|or)\b[\s,&]*)+"
+    r"|\bsecond opinion\b|\bask\s+(?:\w+\s+)?(?:other|another|someone|the others)\b", re.I)
+QUOTED = re.compile(r"""["\u201c`][^"\u201d`\n]*["\u201d`]|(?<!\w)['\u2018][^\n]*?['\u2019](?!\w)""")
+TELLS_NOT_TO = re.compile(r"\b(?:don['\u2019]?t|do not|never|not|no|without)\b[^.?!\n]{0,25}$", re.I)
+WISH = (
+    "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
+    "You have no internet and your knowledge is old; the others can look things up. They take minutes and have usage limits, so "
+    "ask only when it would really improve the answer.\n"
+    "ask: true when the owner tells you to ask, consult or check with another assistant or wants a second opinion. Also true when a "
+    "right answer depends on something that changes or that you may have wrong: the newest version of anything, how a certain product, "
+    "program, device or service behaves now, prices, laws, news, the meaning of a rare error message, or which of several products is "
+    "best today. Also true for a big decision, or when the owner says that it must be right.\n"
+    "false for small talk, writing and rewriting, ideas, well-known facts and basics of programming, what only the owner knows or what is "
+    "on this PC, a message that only mentions an assistant, and when the owner says not to ask.\n"
+    "to: the assistant the owner names, otherwise 'any'.\n"
+    "goal: what to find out, in a few full sentences. The assistants see nothing but this, so put in every fact from the "
+    "conversation that they need. Leave out passwords, keys, names of people, addresses and anything else private. Empty when ask is false.")
+
+
+class Asking(Exception):
+    """Brain wants the other assistants' help first. It holds what _talk needs, and is raised so that Brain is unloaded."""
+
+
+def _talker() -> list[str] | None:
+    """[Python, program] that holds conversations with the other assistants, or None when there is none on this PC."""
+    try:
+        spec = json.loads((root() / "conversations.json").read_text(encoding="utf-8"))
+        found = [spec.get("python") or sys.executable, spec["program"]]
+        return found if all(Path(part).is_absolute() and Path(part).is_file() for part in found) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def talk_time() -> int:
+    """Seconds that an answer may take longer because Brain can ask others."""
+    return TALK_WITHIN + FREE_AFTER_TALK if _talker() else 0
+
+
+def _told(prompt: str) -> tuple[bool, list[str]]:
+    """Whether the latest message tells Brain to ask someone, and whom it names. Live, Brain once answered such a message by itself."""
+    question = QUOTED.sub("", prompt.rsplit("[user]\n", 1)[-1])  # not: Translate "Ask Claude"
+    asks = [m[0] for m in TELLS_TO_ASK.finditer(question) if not TELLS_NOT_TO.search(question[:m.start()])]
+    return bool(asks), [key for key in HELPERS if re.search(rf"\b{key}\b", " ".join(asks), re.I)]
+
+
+def _wish(engine, prompt: str) -> dict | None:
+    """What Brain wants to ask and whom, or None. It decides without the attached files: sending those needs the owner's permission."""
+    told, named = _told(prompt)
+    # Up to the last end mark before the latest message, because a file can hold such a mark itself. Losing a bit of the chat is no harm.
+    before, mark, question = prompt.rpartition("[user]\n")
+    prompt = re.sub(r"(<file [^\n]*>\n).*(\n</file>)", r"\1[not shown here, and never sent to anyone]\2", before, flags=re.S) + mark + question
+    schema = {"type": "object", "additionalProperties": False, "required": ["ask", "to", "goal"], "properties": {
+        "ask": {"type": "boolean", **({"enum": [True]} if told else {})}, "to": {"type": "string", "enum": ["any", *HELPERS]}, "goal": {"type": "string"}}}
+    system = WISH + ("\nThis time the owner tells you to ask, so ask is true." if told else "")
+    reply = engine.chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}], json_schema=schema, max_tokens=900)
+    try:
+        wish = json.loads(reply["content"])
+        goal = wish["goal"].strip().encode()[:2300].decode(errors="ignore")
+        if not (told or wish["ask"] is True) or not goal:
+            return None
+        to = named[0] if len(named) == 1 else wish["to"] if wish["to"] in HELPERS and not named else None
+        if told and not to:
+            goal += f"\nThe owner told you to ask {_listed([HELPERS[key] for key in named]) or 'another assistant'} about this, so do that."
+        return {"goal": goal, **({"to": to} if to else {})}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _listed(names: list[str]) -> str:
+    return " and ".join(filter(None, [", ".join(names[:-1]), *names[-1:]]))
+
+
+def _talk(wish: dict) -> tuple[str, str, str]:
+    """A conversation with the other assistants: (Brain's conclusion, a note that says who was asked, ""). When it broke off, the first is
+    empty and the last holds what they had said by then, or "" when nobody answered, and then the note is why. Brain must be
+    unloaded: the program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
+    asked, did, silent, heard, question, last, why = [], [], [], [], "", "", "no conclusion"
+    python, program = _talker() or ("", "")
+    with tempfile.TemporaryDirectory(prefix="brain-talk-", ignore_cleanup_errors=True) as folder:
+        order = Path(folder) / "talk.json"
+        order.write_text(json.dumps({"key": "studio-" + secrets.token_hex(8), "background": "Asked by Local Brain from an Aesop Studio chat.",
+                                     "minutes": TALK_MINUTES, "wait": 3, **wish}), encoding="utf-8")
+        try:
+            talk = subprocess.Popen([python, "-I", "-B", "-X", "utf8", program, "brain", "run", str(order)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            return "", "its program did not start"
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def read() -> None:  # in a thread of its own: a program that the talk started could keep the pipe open for ever
+            for line in talk.stdout:
+                lines.put(line)
+            lines.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        end, code = time.monotonic() + TALK_WITHIN, None
+        try:
+            while (line := lines.get(timeout=max(0, end - time.monotonic()))) is not None:
+                try:
+                    said = json.loads(line)
+                    event, name = said["event"], HELPERS.get(said.get("to"), "another assistant")
+                    if event == "asking":
+                        question = said["question"]
+                        print(f"Brain asks {name}: {question}\n", flush=True)
+                    elif event == "answer":
+                        who = f"{name} ({ {'chat': 'its open chat', 'program': 'its own program'}.get(said['by'], 'by API') })"
+                        print(f"{who} answered.\n", flush=True)
+                        asked += [who] if who not in asked else []
+                        heard += [f"Brain asked {name}: {question}\n{name} answered: {said['text']}"]
+                    elif event == "no_answer":
+                        print(f"{name} did not answer.\n", flush=True)
+                        silent += [name] if name not in silent else []
+                    elif event == "doing":  # the program may let Brain use tools on this PC; the owner sees each step
+                        what = str(said["what"])[:40]
+                        print(f"Brain does: {what} {str(said.get('on') or '')[:200]}".rstrip() + "\n", flush=True)
+                        did += [what] if what not in did else []
+                    elif event == "done":
+                        last = said["conclusion"].strip()
+                    elif event == "stopped":
+                        why = re.sub(r"^(\w+: )?(NOT DONE\. )?", "", str(said["reason"]))[:200].rstrip(". ")
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue  # a line that is none of ours
+            code = talk.wait(30)
+        except (queue.Empty, subprocess.TimeoutExpired):
+            why = "it took too long"
+        finally:
+            talk.kill()
+            talk.wait()
+    steps = [f"asked {_listed(asked)}"] * bool(asked) + [f"used its tools on this PC ({_listed(did)})"] * bool(did)
+    if heard or code == 0 and last:
+        note = f"Brain {' and '.join(steps)} before answering." if steps else "Brain answered this by itself."
+        if silent and not asked:
+            note += f" {_listed(silent)} did not answer."
+        return last if code == 0 else "", f"\n\n[{note}]", "\n\n".join(heard)
+    return "", why, ""
+
+
+def _answer(prompt: str) -> str:
+    try:
+        # Only a chat with the owner has this mark. Studio's own requests, such as a roundtable turn or a review, wait minutes at most.
+        return _chat(prompt, may_ask="[user]\n" in prompt and _talker() is not None)
+    except Asking as asking:
+        wish = asking.args[0]
+    text, note, heard = _talk(wish)
+    os.environ.setdefault("AESOP_LOCAL_BRAIN_WAIT_S", str(FREE_AFTER_TALK))
+    said = (text or heard).replace("</file>", "")
+    if not said:
+        return _chat(prompt) + ALONE.format(note)
+    if text and ("<file " not in prompt or len(prompt) + len(said) + 100 > MAX_PROMPT):  # or both would not fit in front of it
+        return text + note
+    # Brain answers with it in front of it: the others never saw the attached files, or the conversation broke off after they had answered.
+    before, mark, question = prompt.rpartition("[user]\n")
+    shown = said[:max(0, MAX_PROMPT - len(prompt) - 100)]
+    try:
+        return _chat(f'{before}<file name="what the other assistants said">\n{shown}\n</file>\n\n{mark}{question}') + note
+    except Exception:  # noqa: BLE001 - another job may have the cards now; what they said took minutes and may have cost money
+        return said + note + NOT_READ
 
 
 def _shown(prompt: str) -> str:
@@ -1197,14 +1374,16 @@ def start_when_free(engine) -> float:
                     raise
         job = _current_job()
         started = job.get("start")
-        long_job = isinstance(started, (int, float)) and time.time() - started > LONG_JOB
+        # With a wait of its own it waits that long for any job: after a talk, the cards may still be held by the talk's own model.
+        long_job = not os.environ.get("AESOP_LOCAL_BRAIN_WAIT_S") and isinstance(started, (int, float)) and time.time() - started > LONG_JOB
         if long_job or time.monotonic() >= deadline:
             raise RuntimeError(_busy_message(job))
         time.sleep(min(2, max(0.1, deadline - time.monotonic())))
 
 
-def _chat(prompt: str, began: float | None = None) -> str:
-    """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all."""
+def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str:
+    """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all.
+    With may_ask it raises Asking, once Brain is unloaded, when Brain wants to ask the other assistants first."""
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.engine import DualGpuBrainEngine
     engine = DualGpuBrainEngine(provider="lb-brain")
@@ -1223,6 +1402,8 @@ def _chat(prompt: str, began: float | None = None) -> str:
     try:
         try:
             kind = "other" if missing else _kind(engine, prompt)  # nothing here to run or test
+            if may_ask and not missing and (kind == "other" or ASKS_HELPERS.search(prompt.rsplit("[user]\n", 1)[-1]) or _told(prompt)[0]) and (wish := _wish(engine, prompt)):
+                raise Asking(wish)
             if kind in ("compute", "puzzle") and _traces(prompt):
                 kind = "trace"
             how = KINDS.get(kind, "run")
@@ -1374,7 +1555,7 @@ def main() -> int:
         if sys.argv[1] == "overview":
             print(json.dumps(_overview()), flush=True)
         else:
-            text = _chat(sys.stdin.read())
+            text = _answer(sys.stdin.read())
             print(text, flush=True)
             Path(sys.argv[2]).write_text(text, encoding="utf-8")
         return 0

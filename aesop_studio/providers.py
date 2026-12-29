@@ -532,6 +532,12 @@ def probe(store=None) -> dict[str, dict]:
     else:
         found, evidence = local_brain_client.installed()
         r.update(state="READY_LOCAL" if found else "UNAVAILABLE", version=found, evidence=evidence)
+        if found and local_brain_client.talk_time():
+            r["limitations"] += (" In chat it can ask Codex, Antigravity and Claude when it needs help. It sends them a question it "
+                                 "writes from your conversation, never an attached file, and the answer says who was asked. The program "
+                                 "that asks them may also let it use tools on this PC; each step is shown.")
+            r["incremental_cost_status"] += ("; asking others can cost money when no open chat answers, within the limit of the "
+                                             "program that asks them")
     routes["local-brain"] = r
 
     # ---- CLI lanes verified by an explicit owner-triggered live call (stored), plus local status where offered
