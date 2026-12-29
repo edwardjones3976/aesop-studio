@@ -413,7 +413,7 @@ class LocalBrain(unittest.TestCase):
         self.assertNotEqual(local_brain_client._plain("def f(a):\n    return a // 2"), local_brain_client._plain("def f(a):\n    return a // 3"))
         for one, other in (('return "a  b";', 'return "a b";'), ("return /a  b/.test(s);", "return /a b/.test(s);"), ("return `a\n  b`;", "return `a\nb`;"),
                            ("def f(n): return n // 2", "def f(n): return n // 3"), ("if (x > 0);\nreturn 1;", "if (x > 0)\nreturn 1;"), ("if (x) a();\nelse;\nb();", "if (x) a();\nelse\nb();"),
-                           ("while (\nnext()\n);\nb();", "while (\nnext()\n)\nb();")):
+                           ("let a = x;\n[1].forEach(b);", "let a = x\n[1].forEach(b);"), ("while (\nnext()\n);\nb();", "while (\nnext()\n)\nb();")):
             self.assertNotEqual(local_brain_client._plain(one), local_brain_client._plain(other), one)
         self.assertEqual(local_brain_client._plain('return  "a  b"; // twice'), local_brain_client._plain('return "a  b"'))
         self.assertEqual(proved(*good, form("rank(level)", "'low, 1'"), form("rank(a.b)", "'top'", "a={b:7},c=1"), form("rank(list.length)", "low, 1", "[7]"),

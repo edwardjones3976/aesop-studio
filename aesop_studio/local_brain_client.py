@@ -907,11 +907,12 @@ def _plain(code: str) -> str:
         texts.append(part[0][len(before):])
         return f"{before}\0{len(texts) - 1}\0"
     code = TEXTS.sub(held, code)
-    def ended(line: str) -> str:
-        """The line without its last semicolon, unless that semicolon is the whole body of an if or a loop."""
+    def ended(line: str, after: str) -> str:
+        """The line without its last semicolon, unless that is the whole body of an if or a loop, or the next line would go on with it."""
         cut = re.sub(r"\s*;(?=\s*(?:$|\}))", "", line)
-        return line if re.search(r"\b(?:if|for|while)\s*\(.*\)\s*;|\belse\s*;|^[^(]*\)\s*;|^;", line) else cut
-    code = re.sub(r"\bexport\s+", "", "\n".join(ended(re.sub(r"[ \t]+", " ", line.strip())) for line in code.split("\n") if line.strip()))
+        return line if after[:1] in tuple("[(`/+-*,.\0") or re.search(r"\b(?:if|for|while)\s*\(.*\)\s*;|\belse\s*;|^[^(]*\)\s*;|^;", line) else cut
+    lines = [re.sub(r"[ \t]+", " ", line.strip()) for line in code.split("\n") if line.strip()]
+    code = re.sub(r"\bexport\s+", "", "\n".join(ended(line, after) for line, after in zip(lines, [*lines[1:], ""])))
     return re.sub("\0(\\d+)\0", lambda part: texts[int(part[1])], code)
 
 
