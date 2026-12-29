@@ -46,6 +46,10 @@ MISMATCH = "\n\n[Brain ran code in Desk Code, but not every number here came fro
 UNCHECKED = "\n\n[Brain could not run code to check this answer, so double-check it.]"
 ZERO = "\n\n[Brain ran code in Desk Code and it found 0. That can also mean the program missed something, so double-check it.]"
 CODER = "\n\n[Brain handed this to its coding agent.]"
+UNSURE = "\n\n[The tests did not bear out what Brain's coding agent wrote, so Brain answered this itself.]"
+TEAM_WITHIN = 175            # seconds since the start; after that Brain could not load again and answer in time
+TEAM_RETRY_WITHIN = 105      # with Brain behind it, the coding agent stops mending its tests here
+BRAIN_SPEED = 50             # tokens a second that Brain writes at least; its room must end before Studio's 300 seconds
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -214,8 +218,16 @@ TEST_FORMS = ("short tests. Each one has what: the case it tests, in a few words
               "call: one expression that calls the code; want: the expected value as one expression, with a text in quotes, or the word "
               "throws if the code must refuse")
 FORMS_WEB = ("They run in Node 22 with the types removed; there is no internet, no package and no file. Whole objects and lists are compared, "
-             "so to look at one field only, name it in call, like f(x).total. An entry that the code never makes is undefined, not 0.")
+             "so to look at one field only, name it in call, like f(x).total. An entry that the code never makes is undefined, not 0. "
+             "Code that returns nothing but changes what it is given is tested by what it changed: call is then (f(s), s.total), and given makes s.")
 FORM = ("what", "given", "call", "want")
+STAND_INS = (
+    "The code in the latest user message uses helpers that the message does not show: %s. The code is going to be tested without "
+    "the rest of its project, so each needs a stand-in. Reply with JSON:\n"
+    "helpers: one entry for each name, with name, and code: its complete TypeScript definition, as short as it can be, with the "
+    "same name. It does what the message says it does, or else what its name and the way the code uses it show. A helper that "
+    "changes the state it is given writes there what it is told, in the fields that the message shows. Use no other helper that "
+    "is not shown, no import and no export.")
 WEB_NAMES = {"new", "null", "undefined", "true", "false", "typeof", "Object", "Array", "Math", "JSON", "String", "Number", "Boolean", "Map", "Set",
              "Date", "structuredClone", "as", "any", "in", "of", "void", "await", "Infinity", "NaN", "BigInt", "Symbol", "RegExp", "Error", "TypeError",
              "URL", "parseInt", "parseFloat", "isNaN", "isFinite", "globalThis", "console", "crypto", "performance", "encodeURIComponent",
@@ -644,6 +656,36 @@ def _whole(lines: list[str]) -> list[str]:
     return joined
 
 
+def _stand_in(engine, prompt: str, name: str, made: dict[str, str]) -> bool:
+    """Puts a stand-in for a helper that the code in the prompt uses and does not hold into made, with those for the other
+    helpers it calls. False if the name is no such helper: then what uses it is wrong."""
+    code = "\n".join(_pieces(prompt).values())
+    bare = _bare(code)
+    if name in made or not re.search(rf"(?<![\w.]){name}\b(?!\s*:)", bare) or re.search(rf"\b(?:const|let|var|class|enum|function\*?)\s+{name}\b", bare):
+        return False
+    if re.search(rf"\bthrow new {name}\(", bare):
+        made[name] = f"class {name} extends Error {{}}"
+        return True
+    called = {word for word in re.findall(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", bare) if word not in WEB_NAMES | {"if", "for", "while", "switch", "return", "function", "catch"}
+              and not re.search(rf"\b(?:const|let|var|class|function\*?|new)\s+{word}\b|[(,]\s*{word}\s*[:,)]", bare)}
+    names = [name, *sorted(called - {name} - made.keys())]
+    schema = {"type": "object", "additionalProperties": False, "required": ["helpers"], "properties": {"helpers": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+        "type": "object", "additionalProperties": False, "required": ["name", "code"], "properties": {"name": {"type": "string", "enum": names}, "code": {"type": "string"}}}}}}
+    found = {}
+    try:
+        reply = engine.chat([{"role": "system", "content": STAND_INS % ", ".join(names)}, {"role": "user", "content": prompt + "\n\n[Reply with the JSON that holds the stand-ins.]"}],
+                            json_schema=schema, max_tokens=MAX_TEST_TOKENS)
+        found = {one["name"]: re.sub(r"^export\s+", "", one["code"].strip()) for one in json.loads(reply["content"])["helpers"]}
+    except (ValueError, KeyError, TypeError):
+        pass
+    for one in names:
+        text = found.get(one, "")
+        good = (m := PIECE.match(text)) and m[2] == one and not any(_still_open(text).values()) and _run_web(text + "\nconsole.log('ready');", 0)[0]
+        if good or one == name:  # a helper that cannot be read does nothing, and the code around it can still be tested
+            made[one] = text if good else f"const {one} = (..._: any[]): any => undefined;"
+    return True
+
+
 def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answer: str = "", fault: bool = True, held: dict | None = None) -> tuple[str, str, str]:
     """(verdict, the tests and the corrected code, what they printed) for a reported fault. "shown": the tests fail on
     the code as it was given and pass on the corrected code. "not shown": the code as given passes them too. "no fault":
@@ -662,6 +704,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
     schema = {"type": "object", "additionalProperties": False, "required": list(fields),
               "properties": {f: {"type": "array", "items": one if f == "tests" else {"type": "string"}, "minItems": 3 if f == "tests" else 0, "maxItems": 8} if f in ("rules", "tests") else {"type": "string"} for f in fields}}
     held, after, imports = {} if held is None else held, "", []
+    first = "reply" not in held  # these tests are new, and may be useless themselves
     reply = held.get("reply") or engine.chat([{"role": "system", "content": system},
                          {"role": "user", "content": prompt + failed + ("\n\n[Reply with the JSON that tests your answer.]" if answer else "\n\n[Reply with the JSON that tests the reported fault.]")}],
                         json_schema=schema, **{"max_tokens": MAX_TEST_TOKENS if forms else MAX_PROGRAM_TOKENS, **(more or {})})
@@ -722,13 +765,24 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
         if web:
             brought = {name for line in re.findall(r"^\s*import\b[^'\"]*", code, re.M) for name in re.findall(r"\w+", line)} - {"import", "from", "type", "as"}
             more = [line.strip() for line in dict.fromkeys(imports) if not brought & set(re.findall(r"\w+", re.split("['\"]", line)[0]))]
-            return _run_web("\n".join((*more, without(code), code, after, tests)))
+            stand = held.setdefault("stand", {})
+            while True:
+                ran = _run_web("\n".join((*more, *(text for name, text in stand.items() if name not in names(code)), without(code), code, after, tests)))
+                gone = re.search(r"\b(\w+) is not defined", ran[1]) if forms and not ran[0] else None
+                if not gone or len(stand) > 12 or not _stand_in(engine, prompt, gone[1], stand):
+                    return ran
         return _run_code("\n".join((without(code), code, _counted(tests), "print('All checks passed.')")), prompt)
     passed, output = run(fixed)
     if not passed:
         gone, against = re.search(r"\b(\w+)'? is not defined", output), answer and not NOT_RUN.search(output)
-        if gone and _defined(prompt, gone[1]):
+        if gone and not forms and _defined(prompt, gone[1]):
             return "failed", kept, f"setup leaves out {gone[1]}, which the message gives. Copy it to setup exactly as it is written there."
+        if forms and first and (counted := re.search(r"^(\d+) of (\d+) checks failed", output, re.M)) and counted[1] == counted[2] \
+                and all(": it stopped with TypeError: Cannot" in line for line in output.split("\n") if line.startswith("FAILED ")):
+            return "failed", kept, output + "\nEvery test stopped before the code gave anything. In given, write out every field that the code reads."
+        silent = [name for name in names(fixed) if re.search(rf"\bfunction {name}\b[^{{]*\):\s*void\s*\{{", fixed)] if forms and first else []
+        if silent and re.search(rf"\bexpectSame\({silent[0]}\([^\n]*\), ", tests) and "got undefined, wanted" in output:
+            return "failed", kept, output + f"\n{silent[0]} returns nothing. Test what it changed: call is ({silent[0]}(s), s.total), with the field that the rules speak about."
         if gone and re.search(rf"\b{gone[1]}\b", re.sub(r"(['\"`]).*?\1", "", tests)):
             return "failed", kept, output + f"\n{gone[1]} has no value in the tests. Write its value out in every test that uses it."
         if fault and _code_lines(fixed, web) != _code_lines(original, web):
@@ -742,7 +796,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
         return "no fault" if unchanged else "not shown", f"{tests}\n\n{original}", "The code from the message, unchanged:\n" + printed
     if "Desk Code did not run it" in printed:
         return "failed", kept, printed
-    for name in re.findall(r"\b(\w+)'? is not defined", printed):  # failing without what the message gave it shows no fault
+    for name in re.findall(r"\b(\w+)'? is not defined", printed) if not forms else ():  # failing without what the message gave it shows no fault
         if _defined(prompt, name):
             return "failed", kept, f"setup leaves out {name}, which the message gives. Copy it to setup exactly as it is written there."
     return "shown", kept, f"The code from the message:\n{printed[:900]}\n\nThe corrected code:\n{output[:900]}"
@@ -823,16 +877,18 @@ def _apart(one: tuple, other: tuple) -> int:
     return sum(a.get(what) != b.get(what) for what in a.keys() | b.keys()) if all(ran) else 99
 
 
-def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int, began: float, slots: int = 1) -> tuple[dict, str, str, str]:
+def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int, began: float, slots: int = 1, ask_brain=None) -> tuple[dict, str, str, str]:
     """(the answer to give, verdict, its tests, what they printed). first holds the answers so far, and slots is how many the
     coding agent can work out at once. The same tests judge them all. Tests are written without thinking and are often wrong;
     shown one, the model bends a right answer until it fits. So the answers see neither each other nor the tests, and those with
     the same results form a group. Each answer is a vote for its group, the tests are one more for those that pass them, and an
     answer without code is a vote for giving none. It goes on until one group has at least two votes and more than any other.
     While no two agree on anything, the tests are probably right: then some tries correct the best answer so far with the
-    tests in view. When the time is up, the answer that differs least from the others and from the tests is given."""
+    tests in view. When the time is up, the answer that differs least from the others and from the tests is given. With ask_brain,
+    Brain itself answers unless the first answers agree and their tests bear them out; its verdict is then "brain"."""
     slowest, held = 0.0, {}
     given = set(_pieces(prompt)) if fault and _is_web(prompt) else set()
+    stand: dict[str, str] = {}  # what takes the place of helpers that the message does not show
     fresh, corrected, refused = [], [], []  # answers that saw nothing of the others; those that did; those without code
     def code_of(reply: dict) -> str:  # one line out of the function corrects nothing
         code = _code_of(reply)
@@ -845,9 +901,9 @@ def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int,
             return (reply, *_prove(engine, prompt, "", None, code, fault, held))
         verdict, tests, output = "", "", ""
         for again in range(4 if not fresh else 2):
-            if again and time.monotonic() - began >= CODER_RETRY_WITHIN:
+            if again and time.monotonic() - began >= (TEAM_RETRY_WITHIN if ask_brain else CODER_RETRY_WITHIN):
                 break
-            failed, mine = shown(reply), {}
+            failed, mine = shown(reply), {"stand": stand}
             if again:
                 failed += "\n\n[" + ("Your tests pass on the code as it was given, so they do not show the fault. Test the reported case itself."
                                      if verdict == "not shown" else "Your last tests did not work. Do not send the same again.") + f"]\n{tests[:6000]}\n{output}"
@@ -893,6 +949,12 @@ def _test_answer(engine, prompt: str, first: list[dict], fault: bool, room: int,
             return next((entry for entry in found[0] if entry[1] in ("shown", "passed")), found[0][0])
         return (refused[0], "", "", "") if len(refused) > max(2, score) else None
     take(first, fresh)
+    won = winner()
+    sure = won and won[1] in ("shown", "passed", "no fault", "")  # "" is an agreement that something is missing or impossible
+    if ask_brain and not sure and time.monotonic() - began < TEAM_WITHIN and (reply := ask_brain()):
+        return reply, "brain", "", ""
+    if ask_brain and not won:  # Brain gave nothing, and the coding agent is not loaded any more
+        return (min(fresh, key=lambda entry: _against(entry[3]) if entry[1] == "refuted" else 99) if len(fresh) >= len(refused) and fresh else ((refused or first)[0], "", "", ""))
     seed = max(1, len(first))
     slowest = 20.0
     while seed <= 6 * slots + 4:
@@ -1026,9 +1088,24 @@ def _chat(prompt: str, began: float | None = None) -> str:
                     draft = first[0]
             if draft:
                 how, note = "plain", UNCHECKED
-                draft, verdict, code, output = _test_answer(engine, prompt, first, fault, thinks, began, slots)
+                def ask_brain() -> dict | None:
+                    nonlocal engine
+                    engine.stop()
+                    brain = DualGpuBrainEngine(provider="lb-brain")
+                    _widen(brain)
+                    try:
+                        brain.start()
+                        engine = brain
+                        room = min(int(found["team"]), int((290 - time.monotonic() + began) * BRAIN_SPEED))
+                        return _think(brain, prompt, room, not fault, seed=0)
+                    except (OSError, RuntimeError):  # the coding agent's best answer is still there
+                        brain.stop()
+                        return None
+                draft, verdict, code, output = _test_answer(engine, prompt, first, fault, thinks, began, slots, ask_brain if found.get("team") else None)
                 if verdict == "passed":
                     note = TESTED
+                elif verdict == "brain":
+                    note, coder = UNCHECKED + UNSURE, False
             retry_within, tries = (CODER_RETRY_WITHIN, 4) if coder else (RETRY_WITHIN, 2)
             finished = how != "run"
             for again in range(tries if how == "run" else 0):
