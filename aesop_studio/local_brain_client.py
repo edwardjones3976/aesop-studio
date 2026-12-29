@@ -595,7 +595,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         return re.findall(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*:)", bare)
     def declared(part: str) -> set[str]:
         return {one or two for one, two in re.findall(r"\b(?:function\*?|const|let|var|class)\s+(\w+)|,\s*(\w+)\s*=(?![=>])", part)} | _unpacked(part)
-    seen: dict[str, int] = {}  # which test made the first value with this name
+    seen: dict[str, int] = {}  # which test made the latest value with this name
     for test in tests:
         what, given, call, want = ((value if isinstance(value := test[part], str) else json.dumps(value)).strip().rstrip(";,").strip() for part in FORM)
         given = "\n".join(part for part in _statements(given) if not ((m := PIECE.match(part)) and m[2] in ours)).rstrip(";")  # its own copy of the code it tests
@@ -626,7 +626,7 @@ def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
         for name in uses:
             made[seen[name]][3] = len(made)
         for name in declared(given):
-            seen.setdefault(name, len(made))
+            seen[name] = len(made)
         made.append([given + ";" if given else "", guarded(check), guarded, len(made)])
     for one in reversed(made):  # a block inside another one ends before it
         one[3] = max(one[3], *(last for *_, last in made[made.index(one):one[3] + 1]))
@@ -866,8 +866,16 @@ def _plain(code: str) -> str:
     """Code without its comments, spaces, exports and last semicolons: what is the same here gives the same results."""
     if re.search(r"^\s*(?:async )?(?:def|class)\b.*:\s*(?:#.*)?$", code, re.M):  # Python
         return "\n".join(_code_lines(code, False))
-    code = TEXTS.sub(lambda part: part[0] if part[1] or part[2] is not None else " ", code)
-    return re.sub(r"\bexport\s+|;(?=\s*(?:\n|$|\}))", "", re.sub(r"[ \t]+", " ", "\n".join(line.strip() for line in code.split("\n") if line.strip())))
+    texts: list[str] = []  # spaces inside a text or a pattern change what the code does
+    def held(part: re.Match) -> str:
+        if not part[1] and part[2] is None:
+            return " "  # a comment
+        before = part[2] or ""
+        texts.append(part[0][len(before):])
+        return f"{before}\0{len(texts) - 1}\0"
+    code = TEXTS.sub(held, code)
+    code = re.sub(r"\bexport\s+|;(?=\s*(?:\n|$|\}))", "", re.sub(r"[ \t]+", " ", "\n".join(line.strip() for line in code.split("\n") if line.strip())))
+    return re.sub("\0(\\d+)\0", lambda part: texts[int(part[1])], code)
 
 
 def _apart(one: tuple, other: tuple) -> int:

@@ -406,6 +406,9 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n    return n * 2\n}"))
         self.assertNotEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n  return n + 2;\n}"))
         self.assertNotEqual(local_brain_client._plain("def f(a):\n    return a // 2"), local_brain_client._plain("def f(a):\n    return a // 3"))
+        for one, other in (('return "a  b";', 'return "a b";'), ("return /a  b/.test(s);", "return /a b/.test(s);"), ("return `a\n  b`;", "return `a\nb`;")):
+            self.assertNotEqual(local_brain_client._plain(one), local_brain_client._plain(other), one)
+        self.assertEqual(local_brain_client._plain('return  "a  b"; // twice'), local_brain_client._plain('return "a  b"'))
         self.assertEqual(proved(*good, form("rank(level)", "'low, 1'"), form("rank(a.b)", "'top'", "a={b:7},c=1"), form("rank(list.length)", "low, 1", "[7]"),
                                 form("rank(5)", "},{"))[0], "shown")  # what it forgets around a value is added
         self.assertEqual(proved(*good, form("rank(levels)", "1"))[0], "shown")  # nothing says what levels is
@@ -546,6 +549,14 @@ class LocalBrain(unittest.TestCase):
         with mock.patch.object(local_brain_client, "_run_web", self.node):
             for answer, verdict in ((right, "passed"), (right.replace("n < 0", "n < -1"), "refuted"), (right.replace("async ", "").replace("Promise<number>", "number"), "passed" )):
                 self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite half(n) in TypeScript.", answer=answer, fault=False)[0], verdict, answer)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_test_value_made_again_replaces_the_first(self):
+        code = "function twice(n: number): number {\n  return n * 2;\n}"
+        tests = [{"what": what, "given": given, "call": "twice(x)", "want": want} for what, given, want in (("one", "const x = 1", "2"), ("two", "const x = 2", "4"), ("again", "", "4"))]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=code, fault=False)[0], "passed")
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_an_import_from_the_message_reaches_the_tests(self):
