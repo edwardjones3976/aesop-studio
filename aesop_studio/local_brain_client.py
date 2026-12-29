@@ -337,9 +337,13 @@ def _kind(engine, prompt: str) -> str:
 ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
 WISH = (
     "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
-    "ask: true when the owner tells you to ask, consult or check with another assistant or wants a second opinion, or when a good "
-    "answer needs knowledge that you are not sure of. false for small talk, for what you can answer well yourself, for what only the "
-    "owner knows or what is on this PC, for a message that only mentions an assistant, and when the owner says not to ask.\n"
+    "You have no internet and your knowledge is old; the others can look things up. They take minutes, so ask them when it is worth that.\n"
+    "ask: true when the owner tells you to ask, consult or check with another assistant or wants a second opinion. Also true when a "
+    "right answer depends on something that changes or that you may have wrong: the newest version of anything, how a certain product, "
+    "program, device or service behaves now, prices, laws, news, the meaning of a rare error message, or which of several products is "
+    "best today. Also true for a big decision, or when the owner says that it must be right.\n"
+    "false for small talk, writing and rewriting, ideas, well-known facts and basics of programming, what only the owner knows or what is "
+    "on this PC, a message that only mentions an assistant, and when the owner says not to ask.\n"
     "to: the assistant the owner names, otherwise 'any'.\n"
     "goal: what to find out, in a few full sentences. The assistants see nothing but this, so put in every fact from the "
     "conversation that they need. Leave out passwords, keys, names of people, addresses and anything else private. Empty when ask is false.")
@@ -382,10 +386,11 @@ def _listed(names: list[str]) -> str:
     return " and ".join(filter(None, [", ".join(names[:-1]), *names[-1:]]))
 
 
-def _talk(wish: dict) -> tuple[str, str]:
-    """(the answer, "") from a conversation with the other assistants, or ("", why there is none). Brain must be unloaded: the
-    program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
-    asked, did, last, why = [], [], "", "no conclusion"
+def _talk(wish: dict) -> tuple[str, str, str]:
+    """A conversation with the other assistants: (Brain's conclusion, a note that says who was asked, ""). When it broke off, the first is
+    empty and the last holds what they had said by then, or "" when nobody answered, and then the note is why. Brain must be
+    unloaded: the program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
+    asked, did, heard, question, last, why = [], [], [], "", "", "no conclusion"
     python, program = _talker() or ("", "")
     with tempfile.TemporaryDirectory(prefix="brain-talk-", ignore_cleanup_errors=True) as folder:
         order = Path(folder) / "talk.json"
@@ -411,11 +416,13 @@ def _talk(wish: dict) -> tuple[str, str]:
                     said = json.loads(line)
                     event, name = said["event"], HELPERS.get(said.get("to"), "another assistant")
                     if event == "asking":
-                        print(f"Brain asks {name}: {said['question']}\n", flush=True)
+                        question = said["question"]
+                        print(f"Brain asks {name}: {question}\n", flush=True)
                     elif event == "answer":
                         who = f"{name} ({ {'chat': 'its open chat', 'program': 'its own program'}.get(said['by'], 'by API') })"
                         print(f"{who} answered.\n", flush=True)
                         asked += [who] if who not in asked else []
+                        heard += [f"Brain asked {name}: {question}\n{name} answered: {said['text']}"]
                     elif event == "no_answer":
                         print(f"{name} did not answer.\n", flush=True)
                     elif event == "doing":  # the program may let Brain use tools on this PC; the owner sees each step
@@ -425,7 +432,7 @@ def _talk(wish: dict) -> tuple[str, str]:
                     elif event == "done":
                         last = said["conclusion"].strip()
                     elif event == "stopped":
-                        why = str(said["reason"])[:200]
+                        why = re.sub(r"^(\w+: )?(NOT DONE\. )?", "", str(said["reason"]))[:200].rstrip(". ")
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # a line that is none of ours
             code = talk.wait(30)
@@ -434,10 +441,10 @@ def _talk(wish: dict) -> tuple[str, str]:
         finally:
             talk.kill()
             talk.wait()
-    if code == 0 and last and (asked or did):
-        steps = [f"asked {_listed(asked)}"] * bool(asked) + [f"used its tools on this PC ({_listed(did)})"] * bool(did)
-        return f"{last}\n\n[Brain {' and '.join(steps)} before answering.]", ""
-    return "", why
+    steps = [f"asked {_listed(asked)}"] * bool(asked) + [f"used its tools on this PC ({_listed(did)})"] * bool(did)
+    if steps and (heard or code == 0 and last):
+        return last if code == 0 else "", f"\n\n[Brain {' and '.join(steps)} before answering.]", "\n\n".join(heard)
+    return "", why, ""
 
 
 def _answer(prompt: str) -> str:
@@ -446,16 +453,17 @@ def _answer(prompt: str) -> str:
         return _chat(prompt, may_ask="[user]\n" in prompt and _talker() is not None)
     except Asking as asking:
         wish = asking.args[0]
-    text, why = _talk(wish)
+    text, note, heard = _talk(wish)
     os.environ.setdefault("AESOP_LOCAL_BRAIN_WAIT_S", str(FREE_AFTER_TALK))
-    if not text:
-        return _chat(prompt) + ALONE.format(why)
-    if "<file " not in prompt or len(prompt) + len(text) > MAX_PROMPT:  # or both would not fit in front of it
-        return text
-    # The others never saw the attached files, so Brain answers with both in front of it.
-    said, _, note = text.rpartition("\n\n")
+    said = (text or heard).replace("</file>", "")
+    if not said:
+        return _chat(prompt) + ALONE.format(note)
+    if text and ("<file " not in prompt or len(prompt) + len(said) + 100 > MAX_PROMPT):  # or both would not fit in front of it
+        return text + note
+    # Brain answers with it in front of it: the others never saw the attached files, or the conversation broke off after they had answered.
     before, mark, question = prompt.rpartition("[user]\n")
-    return _chat(f'{before}<file name="what the other assistants said">\n{said}\n</file>\n\n{mark}{question}') + "\n\n" + note
+    said = said[:max(0, MAX_PROMPT - len(prompt) - 100)]
+    return _chat(f'{before}<file name="what the other assistants said">\n{said}\n</file>\n\n{mark}{question}') + note
 
 
 def _shown(prompt: str) -> str:

@@ -1005,28 +1005,38 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(self.ask("[user]\nask Claude", FAKE_WISH=wish)[1], ["sort", "wish"], wish)
         again = ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"]
         for why, lines, code in (("no money left", [{"event": "stopped", "reason": "no money left"}], 1),
-                                 ("no conclusion", [*self.SAID, {"event": "done", "conclusion": "cut off"}], 1),
                                  ("no conclusion", [{"event": "done", "conclusion": "nobody answered"}], 0)):
             self.talker(*lines, code=code)
             answer, log = self.ask("[user]\nask Claude", FAKE_WISH=self.WISH)
             self.assertEqual(log, again)
             self.assertTrue(answer.startswith("Caf\u00e9") and f"did not work ({why})" in answer, answer)
 
+    def test_what_the_others_said_is_used_when_the_talk_breaks_off(self):
+        # Live, another job took the graphics card after Claude had answered, and Brain answered as if nobody had.
+        stopped = {"event": "stopped", "reason": "RuntimeError: NOT DONE. The local model was stopped."}
+        self.talker(*self.SAID[:2], stopped, code=1)
+        answer, log = self.ask("[user]\nWhich? Ask Codex.", FAKE_WISH=self.WISH)
+        self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])
+        self.assertIn('said">\nBrain asked Codex: Which one?\nCodex answered: B\n</file>\n\n[user]\nWhich?', answer)
+        self.assertTrue(answer.endswith("[Brain asked Codex (its open chat) before answering.]"), answer)
+        self.talker(stopped, code=1)
+        self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
+
     def test_the_owner_sees_what_brain_does_on_the_pc_during_a_talk(self):
         read, write = ({"event": "doing", "what": what, "on": "notes.txt"} for what in ("READ", "WRITE"))
         done = {"event": "done", "conclusion": "All set."}
         with mock.patch("builtins.print") as shown:
             self.talker(read, read, write, done)
-            self.assertEqual(local_brain_client._talk({"goal": "x"}), ("All set.\n\n[Brain used its tools on this PC (READ and WRITE) before answering.]", ""))
+            self.assertEqual(local_brain_client._talk({"goal": "x"}), ("All set.", "\n\n[Brain used its tools on this PC (READ and WRITE) before answering.]", ""))
             self.assertIn(mock.call("Brain does: WRITE notes.txt\n", flush=True), shown.mock_calls)
             self.talker(*self.SAID[:2], read, done)
-            self.assertRegex(local_brain_client._talk({"goal": "x"})[0], r"\[Brain asked Codex \(its open chat\) and used its tools on this PC \(READ\) before")
+            self.assertRegex(local_brain_client._talk({"goal": "x"})[1], r"\[Brain asked Codex \(its open chat\) and used its tools on this PC \(READ\) before")
 
     def test_a_talk_that_takes_too_long_is_ended(self):
         self.talker(*self.SAID, then="import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); time.sleep(60)")
         began = time.monotonic()
         with mock.patch.object(local_brain_client, "TALK_WITHIN", 1), mock.patch("builtins.print"):
-            self.assertEqual(local_brain_client._talk({"goal": "x"}), ("", "it took too long"))
+            self.assertEqual(local_brain_client._talk({"goal": "x"})[0], "")
         self.assertLess(time.monotonic() - began, 6)
 
     def test_studio_waits_longer_only_when_brain_can_ask_others(self):
