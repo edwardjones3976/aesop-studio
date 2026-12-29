@@ -339,6 +339,7 @@ ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second 
 TELLS_TO_ASK = re.compile(
     r"\b(?:ask|asking|consult|check with|hear from|(?:second )?opinion (?:from|of))\s+(?:(?:both|codex|antigravity|claude|and|or)\b[\s,&]*)+"
     r"|\bsecond opinion\b|\bask\s+(?:\w+\s+)?(?:other|another|someone|the others)\b", re.I)
+QUOTED = re.compile(r"""["\u201c`][^"\u201d`\n]*["\u201d`]|(?<!\w)['\u2018][^\n]*?['\u2019](?!\w)""")
 TELLS_NOT_TO = re.compile(r"\b(?:don['\u2019]?t|do not|never|not|no|without)\b[^.?!\n]{0,25}$", re.I)
 WISH = (
     "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
@@ -376,7 +377,7 @@ def talk_time() -> int:
 
 def _told(prompt: str) -> tuple[bool, list[str]]:
     """Whether the latest message tells Brain to ask someone, and whom it names. Live, Brain once answered such a message by itself."""
-    question = prompt.rsplit("[user]\n", 1)[-1]
+    question = QUOTED.sub("", prompt.rsplit("[user]\n", 1)[-1])  # not: Translate "Ask Claude"
     asks = [m[0] for m in TELLS_TO_ASK.finditer(question) if not TELLS_NOT_TO.search(question[:m.start()])]
     return bool(asks), [key for key in HELPERS if re.search(rf"\b{key}\b", " ".join(asks), re.I)]
 
@@ -384,7 +385,9 @@ def _told(prompt: str) -> tuple[bool, list[str]]:
 def _wish(engine, prompt: str) -> dict | None:
     """What Brain wants to ask and whom, or None. It decides without the attached files: sending those needs the owner's permission."""
     told, named = _told(prompt)
-    prompt = re.sub(r"(<file [^>]*>\n).*?(\n</file>)", r"\1[not shown here, and never sent to anyone]\2", prompt, flags=re.S)
+    # Up to the last end mark before the latest message, because a file can hold such a mark itself. Losing a bit of the chat is no harm.
+    before, mark, question = prompt.rpartition("[user]\n")
+    prompt = re.sub(r"(<file [^\n]*>\n).*(\n</file>)", r"\1[not shown here, and never sent to anyone]\2", before, flags=re.S) + mark + question
     schema = {"type": "object", "additionalProperties": False, "required": ["ask", "to", "goal"], "properties": {
         "ask": {"type": "boolean", **({"enum": [True]} if told else {})}, "to": {"type": "string", "enum": ["any", *HELPERS]}, "goal": {"type": "string"}}}
     system = WISH + ("\nThis time the owner tells you to ask, so ask is true." if told else "")
@@ -486,9 +489,9 @@ def _answer(prompt: str) -> str:
         return text + note
     # Brain answers with it in front of it: the others never saw the attached files, or the conversation broke off after they had answered.
     before, mark, question = prompt.rpartition("[user]\n")
-    said = said[:max(0, MAX_PROMPT - len(prompt) - 100)]
+    shown = said[:max(0, MAX_PROMPT - len(prompt) - 100)]
     try:
-        return _chat(f'{before}<file name="what the other assistants said">\n{said}\n</file>\n\n{mark}{question}') + note
+        return _chat(f'{before}<file name="what the other assistants said">\n{shown}\n</file>\n\n{mark}{question}') + note
     except Exception:  # noqa: BLE001 - another job may have the cards now; what they said took minutes and may have cost money
         return said + note + NOT_READ
 

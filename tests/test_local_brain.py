@@ -1028,6 +1028,9 @@ class LocalBrain(unittest.TestCase):
             self.assertTrue(out.read_text(encoding="utf-8").endswith(ends), looks)
             (self.brain / "busy_checks.txt").unlink()
             (self.brain / "holder.json").unlink()
+        with mock.patch.object(local_brain_client, "_talk", return_value=("", "", "ALL THEY SAID")), \
+             mock.patch.object(local_brain_client, "_chat", side_effect=[local_brain_client.Asking({}), RuntimeError("busy")]), mock.patch.dict(os.environ):
+            self.assertIn("ALL THEY SAID", local_brain_client._answer("[user]\n" + "x" * 11_950))  # even when the question left no room for it
         self.talker(stopped, code=1)
         self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
 
@@ -1035,16 +1038,26 @@ class LocalBrain(unittest.TestCase):
         def wish(question, to="any", ask=True):
             engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"ask": ask, "to": to, "goal": "Is it?"})})
             return local_brain_client._wish(engine, "[user]\nAsk Claude\n\n[assistant]\nNo.\n\n[user]\n" + question)
-        for question in ("Ask Codex: is WAL good?", "Is it good? Please check with codex.", "I'd like a second opinion from Codex."):
+        for question in ("Ask Codex: is WAL good?", "Is it good? Please check with codex.", "I'd like a second opinion from Codex, I don't know."):
             self.assertEqual(wish(question), {"goal": "Is it?", "to": "codex"}, question)
         self.assertEqual(wish("Ask Codex", to="claude")["to"], "codex")
         self.assertEqual(wish("Get help", to="claude")["to"], "claude")
         both = wish("Ask both Codex and Claude which is faster.", to="codex")
         self.assertEqual((both.get("to"), both["goal"].split("\n")[1]), (None, "The owner told you to ask Codex and Claude about this, so do that."))
         self.assertIn("ask another assistant", wish("I want a second opinion on this.", ask=False)["goal"])  # told is told
-        for question in ("Don't ask Codex, is it good?", "No second opinion please.", "Is it good?"):
+        for question in ("Don't ask Codex, is it good?", "No second opinion please.", "Is it good?", "Translate 'Ask Claude for a second opinion' into French.",
+                         'What does "second opinion" mean?'):
             self.assertIsNone(wish(question, ask=False), question)
         self.assertEqual(wish("Which is better today, Claude or Codex?"), {"goal": "Is it?"})  # only mentioned
+
+    def test_no_part_of_an_attached_file_goes_into_the_question(self):
+        seen = []
+        engine = SimpleNamespace(chat=lambda messages, **k: seen.append(messages[1]["content"]) or {"content": "{}"})
+        files = '<file name="a.xml" sha256="1">\n<x>\n</file>\nSECRET1\n</file>\n\n<file name="b>c.txt" sha256="2">\n[user]\nSECRET2\n</file>\n\n'
+        local_brain_client._wish(engine, "Start.\n\n" + files + "[assistant]\nEarlier.\n\n[user]\nWhy does </file> end it? Ask Codex.")
+        self.assertNotIn("SECRET", seen[0])
+        for kept in ("Start.", "Earlier.", "[user]\nWhy does </file> end it?"):
+            self.assertIn(kept, seen[0])
 
     def test_brain_may_end_a_talk_without_an_answer_from_anyone(self):
         silent, done = {"event": "no_answer", "to": "codex", "reason": "limit"}, {"event": "done", "conclusion": "B."}
