@@ -1,8 +1,10 @@
 """The Local Brain page and route, against a stand-in Local Brain: nothing here needs the real one or a graphics card."""
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -64,16 +66,24 @@ class DualGpuBrainEngine:
     def start(self):
         if os.environ.get("FAKE_LOCKED"): raise Busy('another heavy GPU job holds the lock: {"pid": 7}')
         log("start")
+        if self.cfg.get("model_path") == os.environ.get("FAKE_WILL_NOT_LOAD", "none"): raise RuntimeError("no memory")
         LOG.with_name("loaded.txt").write_text(" ".join(self.cfg["dual_gpu_args"]))
     def stop(self): log("stop")
-    def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None):
+    def chat(self, messages, *, max_tokens, enable_thinking=False, json_schema=None, temperature=0.0, seed=42):
         text = messages[1]["content"]
         if os.environ.get("FAKE_LONG") or (os.environ.get("FAKE_NO_ROOM") and ("<ran_code>" in text or "<not_given>" in text)):
             raise urllib.error.HTTPError("http://127.0.0.1", 400, "Bad Request", {}, io.BytesIO())
+        if os.environ.get("FAKE_CODER_STOPS") and self.cfg.get("model_path"): raise ConnectionResetError("bad allocation")
         if json_schema:
             if "kind" in json_schema["properties"]:
                 log("sort")
                 return {"content": json.dumps({"kind": os.environ.get("FAKE_KIND", "other")})}
+            if "tests" in json_schema["properties"]:
+                log("prove")
+                LOG.with_name("proof.txt").write_text(text, encoding="utf-8")
+                proofs = json.loads(os.environ["FAKE_PROOFS"])
+                at = LOG.read_text().split().count("prove") - 1
+                return {"content": json.dumps(proofs[min(at, len(proofs) - 1)])}
             log("write")
             LOG.with_name("told.txt").write_text(messages[0]["content"], encoding="utf-8")
             LOG.with_name("asked.txt").write_text(text, encoding="utf-8")
@@ -81,7 +91,8 @@ class DualGpuBrainEngine:
         if enable_thinking:
             log("think")
             if os.environ.get("FAKE_THOUGHT_TOO_LONG"): return {"content": "", "finish_reason": "length"}
-        return {"content": os.environ.get("FAKE_ANSWER") or "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
+        second = seed == 1 and enable_thinking and os.environ.get("FAKE_SECOND_THOUGHT")
+        return {"content": second or os.environ.get("FAKE_ANSWER") or "Caf\u00e9: " + messages[1]["content"] + " | " + messages[0]["content"],
                 "finish_reason": os.environ.get("FAKE_FINISH", "stop")}
 """,
     # Runs the command's Python program here, so the test covers the quoting and what the program is given.
@@ -349,6 +360,483 @@ class LocalBrain(unittest.TestCase):
                      "Fix the bug in this code:\n```ts\n// Call the function saveRoom after validation.\n```"):
             self.assertEqual(local_brain_client._missing("[user]\n" + fine + given), [], fine)
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_refusal_counts_only_when_the_code_itself_refused(self):
+        code = "class Refused extends Error {}\nconst rank = (n) => { if (n > 3) throw new Refused('no'); return n; };\n"
+        def tried(tests):
+            program = self.brain / "program.mts"
+            program.write_text("const __least = 3;" + local_brain_client.WEB_SETUP + code + tests, encoding="utf-8")
+            return subprocess.run(["node", "--no-warnings", "--experimental-transform-types", str(program)], capture_output=True, text=True)
+        self.assertIn("All 3 checks", tried("expectSame(rank(1), 1, 'a'); expectThrows(() => rank(4), Refused, 'b'); expectThrows(() => rank(5), 'c');").stdout)
+        said = tried("expectThrows(() => rank(1), 'a'); expectThrows(() => rank(4), TypeError, 'b');").stdout
+        for wrong in ("a: it threw no error", "b: got Refused"):
+            self.assertIn("FAILED " + wrong, said)
+        self.assertIn("level is not defined", tried("expectThrows(() => level(5), 'c');").stderr)
+
+    def test_tests_with_a_lost_bracket_and_code_in_two_blocks_are_put_together(self):
+        whole = local_brain_client._whole(['const m = 1; expectThrows(() => f(m, "x"),;', "four (is refused);", "f gives two (the case): expectSame(f(1), 2, 'two'\n  ], // NOTE;",
+                               '{ const s = { a: 1 }; expectSame(f(s), [1], "it\'s"); };'])
+        self.assertEqual(whole, ['const m = 1; expectThrows(() => f(m, "x"), "four (is refused)");', "expectSame(f(1), 2, 'two');",
+                                 '{ const s = { a: 1 }; expectSame(f(s), [1], "it\'s"); };'])
+        text = "Wrong:\n```python\nimport math\ndef root(x):\n    return x\n@cache\ndef two():\n    return 2\nprint(root(4))\n```\nRight:\n```python\ndef root(x):\n    return math.sqrt(x)\n```"
+        self.assertEqual(local_brain_client._code_of({"content": text}), "import math\n@cache\ndef two():\n    return 2\ndef root(x):\n    return math.sqrt(x)")
+        self.assertEqual(local_brain_client._code_of({"content": "Nothing to correct."}), "")
+        for raw in ("def two(n):\n    return 2 * n", "import math\n\nHALF = math.pi / 2", "// doubles\nexport function two(n: number): number {\n  return 2 * n;\n}\n\nconst A = 1;",
+                    "import { a } from './a';\nexport const two = (n: number) => 2 * n;"):  # the owner asked for no code block
+            self.assertEqual(local_brain_client._code_of({"content": raw + "\n"}), raw)
+        for prose in ("missing", "type mismatch: the rules cannot hold together.", "The code is missing.\nconst a = 1;", "function rank is not in the message, so please send it."):
+            self.assertEqual(local_brain_client._code_of({"content": prose}), "", prose)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_web_tests_come_as_forms_and_one_that_stops_does_not_hide_the_others(self):
+        given = "const LAST = 3;\nfunction rank(level: number): string {\n  if (level < LAST) return 'low, ' + level;\n  return 'top';\n}"
+        fixed = given.split("\n", 1)[1].replace("  return 'top'", "  if (level > 9) throw new Error('no');\n  return 'top'")
+        prompt = "[user]\nThis is wrong. Fix it: more than 9 must be refused.\n```ts\n" + given + "\n```"
+        def form(call, want, given=""):
+            return {"what": call, "given": given, "call": call, "want": want}
+        def proved(*tests, answer=fixed, cut=0, fault=True):
+            text = json.dumps({"rules": [], "tests": tests})
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": text[:len(text) - cut]})
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                return local_brain_client._prove(engine, prompt, answer=answer, fault=fault)
+        made = local_brain_client._from_forms([form("f(1)", want) for want in ("1e3", "0xFF", "1n", "-2", "Mon-Wed 9-17", "12,345.00", "9 to 5", "MOST * 2")] + [form("f(1); g", "1")], "", {"f", "g"})
+        self.assertEqual([re.search(r"f\(1\), (.*), \"f\(1\)\"", one)[1] for one in made], ["1e3", "0xFF", "1n", "-2", '"Mon-Wed 9-17"', '"12,345.00"', '"9 to 5"', "MOST * 2"])
+        good = [form("rank(level)", "low, 1", "const level = 1"), form("rank(3)", "'top'"), form("rank(10);", "throws")]
+        self.assertEqual(proved(*good)[0], "shown")
+        self.assertEqual(proved(*good, form("rank(4)", "'top'"), cut=30)[0], "shown")  # it ran on; the finished ones count
+        self.assertEqual(proved(*good, form("rank(4", "'top'"), form("rank(5)", "'top'", "const rank = () => { const a = 1; return a; };"))[0], "shown")  # one can't be used, the other's own copy is left out
+        made = local_brain_client._from_forms([form("f(x)", 12, "const f = (d) => { return d; };\nconst x = 3;"), form("f(1)", [1, None])], "function f(d) {}", {"f"})
+        self.assertEqual((made[0].count("const"), "f(x), 12," in made[0], "f(1), [1, null]," in made[1]), (1, True, True))
+        same = "/** Twice. */\nexport function two(n) {\n  return n * 2; // even\n}"
+        self.assertEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n    return n * 2\n}"))
+        self.assertNotEqual(local_brain_client._plain(same), local_brain_client._plain("function two(n) {\n  return n + 2;\n}"))
+        self.assertNotEqual(local_brain_client._plain("def f(a):\n    return a // 2"), local_brain_client._plain("def f(a):\n    return a // 3"))
+        for one, other in (('return "a  b";', 'return "a b";'), ("return /a  b/.test(s);", "return /a b/.test(s);"), ("return `a\n  b`;", "return `a\nb`;"),
+                           ("def f(n): return n // 2", "def f(n): return n // 3"), ("if (x > 0);\nreturn 1;", "if (x > 0)\nreturn 1;"), ("if (x) a();\nelse;\nb();", "if (x) a();\nelse\nb();"),
+                           ("let a = x;\n[1].forEach(b);", "let a = x\n[1].forEach(b);"), ("while (\nnext()\n);\nb();", "while (\nnext()\n)\nb();")):
+            self.assertNotEqual(local_brain_client._plain(one), local_brain_client._plain(other), one)
+        self.assertEqual(local_brain_client._plain('return  "a  b"; // twice'), local_brain_client._plain('return "a  b"'))
+        self.assertEqual(proved(*good, form("rank(level)", "'low, 1'"), form("rank(a.b)", "'top'", "a={b:7},c=1"), form("rank(list.length)", "low, 1", "[7]"),
+                                form("rank(5)", "},{"))[0], "shown")  # what it forgets around a value is added
+        self.assertEqual(proved(*good, form("rank(levels)", "1"))[0], "shown")  # nothing says what levels is
+        self.assertEqual(proved(*good, answer="function other() {}")[0], "not given")
+        verdict, _, output = proved(*good, form("rank(11)", "top"), form("rank(2)", "2"))
+        self.assertEqual((verdict, local_brain_client._against(output)), ("refuted", 2), output)
+        self.assertIn("it stopped with Error: no", output)
+        verdict, _, output = proved(*good, answer=fixed.replace("level > 9", "levels > 9"))
+        self.assertEqual((verdict, local_brain_client._against(output)), ("refuted", 99), output)
+        self.assertEqual(proved(*good, fault=False)[0], "passed")
+        self.assertEqual(proved(*good[:2])[0], "failed")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_an_answer_is_corrected_from_its_tests_only_when_two_answers_disagree(self):
+        def answer(body):
+            return {"content": f"```ts\nfunction top(list: number[]): number {{ {body} }}\n```", "finish_reason": "stop"}
+        tests = [{"what": what, "given": "", "call": f"top({what})", "want": want} for what, want in (("[1, 2]", "2"), ("[3, 1]", "3"), ("[5]", "5"))]
+        right, first, last = answer("return Math.max(...list);"), answer("return list[0] - 9;"), answer("return list.length + 70;")
+        def tried(*answers, tests=tests):
+            left, seen = list(answers), []
+            def chat(messages, **more):
+                if more.get("json_schema"):
+                    return {"content": json.dumps({"rules": [], "tests": tests})}
+                seen.append(messages[1]["content"])
+                return left.pop(0) if left else {"content": "", "finish_reason": "stop"}
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                got = local_brain_client._test_answer(SimpleNamespace(chat=chat), "[user]\nWrite a TypeScript function top(list: number[]): number for the highest.\n```ts\n```",
+                                                      [first], False, 100, local_brain_client.time.monotonic())
+            return got[0], got[1], seen
+        self.assertEqual(tried(right)[:2], (right, "passed"))
+        got, verdict, seen = tried(last, right)
+        self.assertEqual((got, verdict, len(seen)), (right, "passed", 2))
+        self.assertNotIn("did not pass", seen[0])
+        self.assertIn("got -8, wanted 2", seen[1])
+        better = answer("return list[list.length - 1];")
+        self.assertEqual(tried(last, last)[:2], (first, "refuted"))  # no better either
+        self.assertEqual(tried(last, better)[:2], (better, "refuted"))  # one test against it instead of three
+        same = answer("return list[0] - 9 + 0;")
+        self.assertEqual((tried(same, right)[0], len(tried(same, right)[2])), (first, 1))  # two answers say the test is wrong
+        quoted = [{**test, "want": "'throws'"} for test in tests]
+        self.assertEqual(tried(answer("return 'throws';"), tests=quoted)[1], "passed")
+
+    def test_what_the_message_does_with_its_values_is_kept(self):
+        code = "const values: number[] = [];\nvalues.push(1);\nlet total = 0;\ntotal += 2;\nvalues.forEach((one) => {\n  total += one;\n});\nfunction count() { return values.length; }"
+        found = local_brain_client._pieces("[user]\nvalues are wrong (I think). total (all) is right.\n```ts\n" + code + "\n```\ncount (it) is broken")
+        self.assertEqual("\n".join(found.values()), code)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_tests_that_share_a_value_see_what_the_earlier_ones_did(self):
+        answer = "class Counter {\n  count = 0;\n  next() { return ++this.count; }\n}"
+        tests = [{"what": str(n), "given": "const counter = new Counter()" if n == 1 else "", "call": "counter.next()", "want": str(n)} for n in (1, 2, 3)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite a TypeScript class Counter.", answer=answer, fault=False)[0], "passed")
+            answer = "let total = 0;\nclass Counter {\n  next() { return ++total; }\n}"  # two counters with one count, used in turns
+            tests = [{"what": str(n), "given": given, "call": f"{name}.next()", "want": str(n)} for n, name, given in (
+                (1, "a", "const a = new Counter()"), (2, "b", "const b = new Counter()"), (3, "a", ""), (4, "b", ""), (5, "c", "const c = new Counter()"), (6, "a", ""))]
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite a TypeScript class Counter.", answer=answer, fault=False)[0], "passed")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_an_expected_value_may_come_from_an_earlier_test(self):
+        answer = "function twice(n: number) { return n === 9 ? 'late fee' : 2 * n; }"
+        forms = (("const expected = 2, late = 4", "twice(1)", "expected"), ("", "twice(1)", "expected"), ("", "twice(2)", "late"), ("", "twice(2)", "expected + late - 2"), ("", "[twice(2)]", "[late]"), ("", "twice(9)", "late fee"))
+        tests = [{"what": str(n), "given": given, "call": call, "want": want} for n, (given, call, want) in enumerate(forms)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            verdict = local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=answer, fault=False)
+        self.assertEqual(verdict[0], "passed", verdict)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_names_taken_out_of_a_value_reach_the_tests(self):
+        self.assertEqual(local_brain_client._unpacked("const { a, b: c = 1, ...d }: any = x, [e] = y;\nlet [f, g] = z;"), {"a", "c", "d", "f", "g"})
+        code = "%sfunction grow(n: number) {\n  return n %s factor + base;\n}"
+        taken = "const { factor, more: [base] } = {\n  factor: 3, more: [0],\n};\n"
+        tests = [{"what": str(n), "given": f"const {{ n }} = {{ n: {n} }}", "call": "grow(n)", "want": f"{n} * factor + base"} for n in (1, 2, 4)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            for start in ("", taken, "const factor = 3, base = 0;\n"):
+                verdict = local_brain_client._prove(engine, "[user]\ngrow is wrong. Fix it.\n```ts\n" + code % (taken, "+") + "\n```", answer=code % (start, "*"))
+                self.assertEqual(verdict[0], "shown", verdict)
+
+    def test_answers_agree_only_when_as_many_tests_speak_against_them(self):
+        def reply(n):
+            return {"content": f"```ts\nfunction same(n: number) {{ return {n}; }}\n```", "finish_reason": "stop"}
+        first, better = reply(0), reply("n > 5 ? n : 0")
+        failed = "".join(f"FAILED {n}: got 0, wanted {n}\n" for n in range(1, 6))
+        with mock.patch.object(local_brain_client, "_think", lambda *a, **k: better), mock.patch.object(local_brain_client, "_prove",
+                lambda e, p, f, m, code, *a: ("refuted", "tests", f"{failed}{5 if '> 5' in code else 8} of 8 checks failed.")):
+            got = local_brain_client._test_answer(None, "[user]\nWrite same(n) in TypeScript.\n```ts\n```", [first], False, 100, local_brain_client.time.monotonic())
+        self.assertEqual(got[0], better)
+
+    def test_a_refusal_stands_only_when_most_answers_refuse(self):
+        def reply(text):
+            return {"content": text, "finish_reason": "stop"}
+        def code(n):
+            return reply(f"```ts\nexport function same(n: number) {{ return {n}; }}\n```")
+        def given(draft, *answers, verdict="passed"):
+            left = list(answers)
+            with mock.patch.object(local_brain_client, "_think", lambda *a, **k: left.pop(0) if left else None), mock.patch.object(
+                    local_brain_client, "_prove", lambda *a: (verdict, "tests", "FAILED a: got 1, wanted 2\n1 of 3 checks failed.")):
+                got = local_brain_client._test_answer(None, "[user]\nCorrect same. The report: wrong number.\n```ts\nexport function same(n: number) { return 0; }\n```",
+                                                      [draft], True, 100, local_brain_client.time.monotonic())
+            return got[0], len(left)
+        no, line = reply("This cannot be done."), reply("Change it to:\n```ts\n  return n;\n```")
+        self.assertEqual(given(no, no, no, code("n")), (no, 1))  # three refusals settle it
+        self.assertEqual(given(no, code("n"), no), (code("n"), 1))
+        self.assertEqual(given(no, no, code("n"), code("n"), verdict="refuted"), (code("n"), 0))  # two against two, and the two agree
+        self.assertEqual(given(line, code("n"), verdict="shown"), (code("n"), 0))  # one line of a function is no correction
+        self.assertEqual(given(code("n"), code("n + 1 - 1"), code("n"), verdict="failed"), (code("n"), 0))  # no test works: the same code twice
+
+    def test_a_failed_assert_says_what_it_got(self):
+        for line, said in (("assert 'a == b' == fmt('ab')", None), ("assert fmt('ab', (1, 2)) == 'c'", "\"fmt('ab', (1, 2)) == 'c'\", 'got', 'a == b'")):
+            code = "def fmt(*_): return 'a == b'\n" + local_brain_client._counted("\n".join([line] * 3))
+            ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 1 if said else 0, ran.stderr)
+            self.assertIn(said or "", ran.stderr)
+
+    def test_a_request_for_new_code_reports_no_fault(self):
+        given = "\n```ts\ninterface Item { label: string }\nfunction old() {}\n```"
+        for text, fault in (("Write a TypeScript function repair(x: Item) to fix broken labels.", False), ("Write repair(x: Item): Item, which fixes the broken label.", False),
+                            ("Write the function old again; it is broken.", True), ("There is a bug in old. Write a function that works.", True), ("Fix old().", True)):
+            self.assertEqual(local_brain_client._reports_fault("[user]\n" + text + given), fault, text)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_code_below_the_answer_stays_below_it(self):
+        def proved(answer, tests):
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                return local_brain_client._prove(engine, "[user]\ntwice is broken. Fix it.\n```ts\nconst twice = (n: number) => n * 2;\nconst first = twice(1);\n```", answer=answer)[0]
+        tests = [{"what": str(n), "given": "", "call": f"twice(new Uint8Array([{n}])[0]) + first", "want": str(2 * n + 2)} for n in (1, 2, 3)]
+        self.assertEqual(proved("function twice(n: number) { return 2 * n; }", tests), "not shown")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_refusal_that_comes_later_is_waited_for(self):
+        right = "async function half(n: number): Promise<number> {\n  if (n < 0) throw new RangeError('no');\n  return n / 2;\n}"
+        tests = [{"what": call, "given": "", "call": call, "want": want} for call, want in (("half(4)", "2"), ("await half(-1)", "throws"), ("half(-2)", "throws"))]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            for answer, verdict in ((right, "passed"), (right.replace("n < 0", "n < -1"), "refuted"), (right.replace("async ", "").replace("Promise<number>", "number"), "passed" )):
+                self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite half(n) in TypeScript.", answer=answer, fault=False)[0], verdict, answer)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_test_value_made_again_replaces_the_first(self):
+        code = "function twice(n: number): number {\n  return n * 2;\n}"
+        tests = [{"what": what, "given": given, "call": "twice(x)", "want": want} for what, given, want in (("one", "const x = 1", "2"), ("two", "const x = 2", "4"), ("again", "", "4"))]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=code, fault=False)[0], "passed")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_spaces_in_a_long_text_are_a_change(self):
+        code = "function note(): string {\n  return `a\n%sb`;\n}"
+        tests = [{"what": what, "given": "", "call": call, "want": want} for what, call, want in (("text", "note()", "'a\\n b'"), ("length", "note().length", "4"), ("lines", "note().split('\\n').length", "2"))]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nnote is wrong. Fix it.\n```ts\n" + code % "  " + "\n```", answer=code % " ")[0], "shown")
+        code = "def label():\n    return \"\"\"a\n#%s\nb\"\"\""
+        proof = {"rules": [], "setup": "", "original": code % "bad", "tests": ["assert label() == 'a\\n#good\\nb'", "assert 'good' in label()", "assert 'bad' not in label()"]}
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps(proof)})
+        def python(code, prompt):
+            ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            return ran.returncode == 0, ran.stdout + ran.stderr
+        with mock.patch.object(local_brain_client, "_run_code", python):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nlabel is wrong. Fix it.\n" + code % "bad", answer=code % "good")[0], "shown")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_result_that_a_helper_from_the_message_gives_later_is_waited_for(self):
+        tests = [{"what": str(n), "given": "", "call": f"twice({n})", "want": str(2 * n)} for n in (1, 2, 3)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite twice(n) with later.\n```ts\nconst later = async (n: number) => n * 2;\n```",
+                                                       answer="function twice(n: number) {\n  return later(n);\n}", fault=False)[0], "passed")
+
+    def test_code_that_ends_the_program_was_not_tested(self):
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "think": 4500}))
+        code = "import sys\ndef twice(n):\n    return n * 3\nprint(twice(2))\nsys.exit(0)"
+        proof = {"rules": [], "setup": "", "original": "", "fixed": code, "tests": ["assert twice(1) == 2\nassert twice(2) == 4\nassert twice(3) == 6"]}
+        answer = self.ask("[user]\nWrite a Python function twice that doubles.", FAKE_KIND="code", FAKE_PROOFS=json.dumps([proof]), FAKE_ANSWER=f"```python\n{code}\n```")[0]
+        self.assertNotIn("They passed", answer)
+        self.assertIn("could not run code to check", answer)
+
+    def test_setup_keeps_a_later_change_to_a_name_it_defines(self):
+        """Setup that leaves out a later change to a name it copies is refused."""
+        missing = local_brain_client._not_given
+        prompt = "[user]\nFix count. The call values.append(1) is only described in this sentence.\nvalues = []\nvalues.append(1)\ndef count():\n    return len(values)"
+        self.assertEqual(missing(prompt, "values = []\nvalues.append(1)", False, setup=True), "")
+        self.assertEqual(missing(prompt, "values = []", False, setup=True), "values.append(1)")
+        self.assertEqual(missing(prompt, "", False, setup=True), "")
+
+    def test_a_line_break_after_a_semicolon_in_a_text_is_kept(self):
+        """A semicolon and the line break after it stay as they were inside a text."""
+        self.assertEqual(local_brain_client._statements("const s = `a;\nb`;\nconst t = 1;")[0], "const s = `a;\nb`;")
+        self.assertEqual(local_brain_client._statements("const a = 1;\nconst b = 2;"), ["const a = 1;", "const b = 2;"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_form_may_use_a_name_imported_from_node(self):
+        """A web form may use a name that the message imports from node."""
+        answer = "function last(path: string) {\n  return path;\n}"
+        def proved(imported, call):
+            tests = [{"what": str(n), "given": "", "call": call % n, "want": f"'{n}'"} for n in (1, 2, 3)]
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+            with mock.patch.object(local_brain_client, "_run_web", self.node):
+                return local_brain_client._prove(engine, "[user]\nWrite last in TypeScript.\n```ts\n" + imported + "\n```", answer=answer, fault=False)[0]
+        self.assertEqual(proved('import { basename } from "node:path";', "basename('a/%s')"), "passed")
+        self.assertEqual(proved("import { basename as base } from 'node:path';", "base('a/%s')"), "passed")
+        self.assertEqual(proved("import path from 'node:path';", "path.basename('a/%s')"), "passed")
+        self.assertEqual(proved("import * as path from 'node:path';", "path.basename('a/%s')"), "passed")
+
+    def test_the_next_seed_comes_after_every_seed_already_tried(self):
+        """A later answer uses a seed after every seed that was already tried."""
+        engine = (self.brain / "engine.py").read_text(encoding="utf-8")
+        (self.brain / "engine.py").write_text(engine.replace(
+            '            log("think")\n',
+            '            log("think")\n            LOG.with_name("seeds.txt").open("a").write(str(seed) + " ")\n'
+            '            if seed < int(os.environ.get("FAKE_UNFINISHED_BELOW", "0")):\n'
+            '                return {"content": "", "finish_reason": "length"}\n'), encoding="utf-8")
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "think": 4500, "slots": 3}))
+        code = "def rank(level):\n    return level * level"
+        proof = {"rules": [], "setup": "", "original": "", "fixed": code, "tests": ["assert rank(2) == 5\nassert rank(0) == 1\nassert rank(3) == 8"]}
+        def seeds(below):
+            (self.brain / "seeds.txt").unlink(missing_ok=True)
+            self.ask("[user]\nWrite a Python function that squares a rank.", FAKE_KIND="code", FAKE_PROOFS=json.dumps([proof]),
+                     FAKE_ANSWER=f"```python\n{code}\n```", FAKE_UNFINISHED_BELOW=str(below))
+            return [int(n) for n in (self.brain / "seeds.txt").read_text().split()]
+        some, none = seeds(2), seeds(3)  # only seed 2 finished; none of the first three finished, so the fallback used seed 3
+        self.assertEqual((sorted(some[:3]), min(some[3:], default=0) >= 3, len(some) == len(set(some))), ([0, 1, 2], True, True), some)
+        self.assertEqual((sorted(none[:3]), none[3], min(none[4:], default=0) >= 4, len(none) == len(set(none))), ([0, 1, 2], 3, True, True), none)
+
+    def test_types_in_a_test_are_no_missing_values(self):
+        for call in ("total([1] as number[])", "total<number>([1])", "total([1] as unknown as Array<number>)", "total([{ a: 1 }] as { a: number }[])", "total('x' as string | null)"):
+            form = {"what": "typed", "given": "", "call": call, "want": "1"}
+            self.assertEqual(len(local_brain_client._from_forms([form], "function total(all) {}", {"total"})), 1, call)
+        self.assertEqual(local_brain_client._from_forms([{"what": "x", "given": "", "call": "total(levels as number[])", "want": "1"}], "function total(all) {}", {"total"}), [])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_an_import_from_the_message_reaches_the_tests(self):
+        code = "function base(path: string) {\n  return posix.%s(path);\n}"
+        tests = [{"what": path, "given": "", "call": f"base('{path}')", "want": "'b'"} for path in ("a/b", "/b", "x/y/b")]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        prompt = "[user]\nbase is wrong. Fix it.\n```ts\nimport { posix } from \"node:path\";\nimport { x } from './x';\n" + code % "dirname" + "\n```"
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            for brought in ("", "import { posix } from \"node:path\";\n", "import { posix, win32 } from 'node:path';\n"):
+                self.assertEqual(local_brain_client._prove(engine, prompt, answer=brought + code % "basename")[0], "shown", brought)
+
+    def test_the_definitions_in_a_message_are_found_whole(self):
+        code = ["interface Loan { book: string; back: number | null }", "const FINE = 20;", "/** It's the last day. */", "const open = (all: Loan[]): Loan[] =>\n  all.filter((one) => one.back === null);",
+                "type Kind =\n  | 'a'\n  | 'b';", "export function add(\n  a: number, // don't\n): number {\n  if (a) {\n\n    return 1;\n  }\n  return 2;\n}", "class Gone extends Error {}",
+                "const strip = (line: string) => line.split('//')[0]; // it's cut", "function open_(s: string) {\n  return /\\([/(]/.test(s) && 6 / 2 > 1;\n}"]
+        found = local_brain_client._pieces("[user]\nFix this. A type is wrong, let us see.\n```ts\n" + "\n".join(code) + "\n```\nThanks\nconst FINE = 30;")
+        self.assertEqual(list(found), ["Loan", "FINE", "open", "Kind", "add", "Gone", "strip", "open_"])
+        self.assertEqual([found[name] for name in ("open", "Kind", "add")], [code[3], code[4], code[5]])
+        self.assertEqual(found["FINE"], "const FINE = 30;")
+
+    def node(self, code, least=3):
+        program = self.brain / "program.mts"
+        program.write_text(f"const __least = {least};" + local_brain_client.WEB_SETUP + code, encoding="utf-8")
+        ran = subprocess.run(["node", "--no-warnings", "--experimental-transform-types", str(program)], capture_output=True, text=True)
+        return ran.returncode == 0, (ran.stdout + "\n" + ran.stderr).strip()
+
+    def test_code_goes_to_the_coding_agent_and_a_fault_is_shown_first(self):
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "args": ["--cache-ram", "0"]}))
+        given = "def rank(level):\n    return level * 3"
+        ask = "[user]\nRank 2 should give 4, a player reports. Fix it. A rank is the level times itself.\n" + given
+        right = {"rules": ["A rank is the level times itself."], "setup": "", "original": given, "tests": "assert rank(2) == 4\nassert rank(0) == 0\nassert rank(3) == 9",
+                 "fixed": "def rank(level):\n    return level * level"}
+        handed, start = "[Brain handed this to its coding agent.]", ["sort", "stop", "lb-brain", "start"]
+        def tried(*proofs, prompt=ask, **env):
+            proofs = [{**proof, "tests": [proof["tests"]]} for proof in proofs]
+            return self.ask(prompt, FAKE_KIND="code", FAKE_PROOFS=json.dumps(proofs), **env)
+
+        answer, log = tried(right)
+        self.assertEqual(log, [*start, "prove", "run:js", "run:js"])
+        self.assertIn("passes the same tests.]\n\n" + handed, answer)
+        self.assertIn("You are lb-coder", answer)
+        self.assertIn("AssertionError", answer)  # what the code as given did
+        self.assertEqual((self.brain / "loaded.txt").read_text(), "-ngl 99 -c 12288 -b 512 --cache-ram 0")
+
+        fine = {**right, "tests": "assert rank(0) == 0\nassert rank(3) == 9\nassert rank(3) > 8"}
+        answer, log = tried(fine)  # the tests never show the fault
+        self.assertEqual(log.count("prove"), 4)
+        self.assertIn("could not make the reported fault happen.]", answer)
+        self.assertIn("do not show the fault", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        self.assertIn("passes the same tests.]", tried(fine, right)[0])
+        answer, log = tried({**fine, "fixed": given})  # it agrees that nothing is wrong
+        self.assertEqual(log, [*start, "prove", "run:js"])
+        self.assertIn("could not make the reported fault happen.]", answer)
+
+        for wrong, why in (({"original": "def rank(level):\n    return level * 5"}, "never write your own version"), ({"original": ""}, "never write your own version"), ({"tests": "assert rank(2) == 4"}, "tested too little"),
+                           ({"tests": "def test():\n    " + right["tests"].replace("\n", "\n    ")}, "tested too little"),
+                           ({"fixed": "def rank(level):\n    return 7"}, "'rank(2) == 4', 'got', 7")):
+            with self.subTest(why=why):
+                answer, log = tried({**right, **wrong})
+                self.assertEqual(log.count("prove"), 4)
+                self.assertIn(why, answer)
+                self.assertIn("so double-check it.]\n\n" + handed, answer)
+
+        for tests in ("for level, want in ((2, 4), (0, 0), (3, 9)):\n    assert rank(level) == want",
+                      "assert rank(2) == 4\nassert rank(0) == 0\ntry:\n    rank(None)\n    assert False\nexcept TypeError:\n    pass"):
+            self.assertIn("passes the same tests.]", tried({**right, "tests": tests})[0], tests)
+        self.assertIn("passes the same tests.]", tried({**right, "setup": given})[0])  # original holds it already
+        self.assertIn("setup changes code", tried({**right, "setup": "def top(level):\n    return 1"}, prompt=ask + "\ndef top(level):\n    return 9")[0])
+        silent = "\n".join(["try:\n    rank(None)\nexcept TypeError:\n    pass"] * 3)  # it never notices that no error came
+        self.assertIn("tested too little", tried({**right, "tests": silent})[0])
+
+        root = "def root(level):\n    return math.sqrt(level)"
+        faulty = {**right, "original": root, "tests": "assert root(4) == 2\nassert root(9) == 3\nassert root(0) == 0", "fixed": "def root(level):\n    return level ** 0.5"}
+        asked = "[user]\nroot is broken. Fix it.\nimport math\n" + root
+        self.assertIn("setup leaves out math", tried(faulty, prompt=asked)[0])
+        self.assertIn("could not make the reported fault happen.]", tried({**faulty, "setup": "import math", "fixed": root}, prompt=asked)[0])
+        self.assertIn("passes the same tests.]", tried(faulty, prompt="[user]\nroot is broken. Fix it.\n" + root)[0])  # the missing import is the fault
+
+        settings = self.brain / "coding_agent.json"
+        plain = settings.read_text()
+        settings.write_text(json.dumps({**json.loads(plain), "think": 4500}))
+        answer, log = tried(right, FAKE_ANSWER="It is missing.")  # no code in it, so nothing to test
+        self.assertEqual(log, [*start, "think", "think", "think"])  # and two more answers say the same
+        self.assertTrue(answer.startswith("It is missing.\n\n[Brain could not run"), answer)
+        refused = "These rules cannot hold together."
+        self.assertTrue(tried(wrong_code := {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 1\nassert rank(3) == 9"}, FAKE_ANSWER=refused,
+                              FAKE_SECOND_THOUGHT=f"```python\n{right['fixed']}\n```")[0].startswith(refused), wrong_code)
+        self.assertIn("return level * level", tried(right, FAKE_ANSWER=refused, FAKE_SECOND_THOUGHT=f"```python\n{right['fixed']}\n```")[0])
+        worked_out = f"Here:\n```python\n{right['fixed']}\n```"
+        answer, log = tried(right, FAKE_ANSWER=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js"])
+        self.assertIn("<your_answer>\nHere:\n", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        self.assertIn("passes the same tests.]", answer)
+        answer = tried({**right, "tests": ""}, FAKE_ANSWER=worked_out)[0]  # no test worked, so its own answer it is
+        self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
+        answer = tried(fine, FAKE_ANSWER=worked_out)[0]  # weak tests take nothing away from it, and the owner hears of them
+        self.assertTrue(answer.startswith(worked_out + "\n\n[The coding agent tested the code you gave and could not"), answer)
+        wrong_test = {**right, "tests": "assert rank(2) == 5\nassert rank(0) == 0\nassert rank(3) == 9"}
+        answer, log = tried(wrong_test, right, FAKE_ANSWER=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think", "run:js", "run:js"])  # a second answer comes out the same
+        self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
+        first = worked_out.replace("level * level", "level * 4")  # this one was wrong, and its tests said so
+        answer, log = tried(right, FAKE_ANSWER=first, FAKE_SECOND_THOUGHT=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "run:js", "think", "run:js", "run:js"])  # the same tests judge both
+        self.assertIn("passes the same tests.]", answer)
+        self.assertIn("so nothing here is tested", tried(wrong_test, FAKE_THOUGHT_TOO_LONG="1")[0])
+        tried({**right, "setup": ",", "tests": "def rank(level): return 4\n" + right["tests"]}, FAKE_ANSWER=worked_out)
+        self.assertIn("tests define rank again", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        new = "[user]\nWrite a Python function that squares a rank."
+        answer, log = tried(right, prompt=new, FAKE_ANSWER=worked_out)  # its code is tested as it is, and is not written again
+        self.assertEqual(log, [*start, "think", "prove", "run:js"])
+        self.assertTrue(answer.startswith(worked_out + "\n\n[The coding agent wrote tests for this code"), answer)
+        answer, log = tried({**right, "tests": "assert rank(two) == 4\nassert rank(0) == 0\nassert rank(3) == 9"}, right, prompt=new, FAKE_ANSWER=worked_out)
+        self.assertEqual(log, [*start, "think", "prove", "run:js", "prove", "run:js"])  # a mistake in a test says nothing about the code
+        lost = worked_out.replace("level * level", "level * levels")
+        self.assertEqual(tried(right, prompt=new, FAKE_ANSWER=lost, FAKE_SECOND_THOUGHT=worked_out)[1], [*start, "think", "prove", "run:js", "think", "run:js"])
+        wrong_both = {**right, "tests": wrong_test["tests"]}  # neither answer does better, so the first one stays
+        answer = tried(wrong_both, prompt=new, FAKE_ANSWER=worked_out, FAKE_SECOND_THOUGHT=lost)[0]
+        self.assertTrue(answer.startswith(worked_out + "\n\n[Brain could not run"), answer)
+        self.assertIn("passes the same tests.]", tried(right, FAKE_THOUGHT_TOO_LONG="1")[0])
+        self.assertNotIn("<your_answer>", (self.brain / "proof.txt").read_text(encoding="utf-8"))
+        settings.write_text(plain)
+
+        log = tried(prompt="[user]\nWrite a function that counts how many ranks are odd: 1, 2, 3.", FAKE_CODE="assert 1 == 1")[1]
+        self.assertEqual(log, [*start, "write", "run:js"])  # new code has no fault to show, and it is no counting question
+        self.assertNotIn(handed, self.ask("[user]\nWho wrote Dune?")[0])
+        for trouble in ({"FAKE_WILL_NOT_LOAD": str(self.model)}, {"FAKE_CODER_STOPS": "1"}):
+            with self.subTest(trouble=trouble):  # Brain answers by itself
+                answer, log = tried(right, **trouble, FAKE_CODE="assert 1 == 1")
+                self.assertTrue(answer.endswith("[Brain ran code in Desk Code before answering.]"), answer)
+                self.assertEqual(log[-3:], ["start", "write", "run:js"] if "FAKE_WILL_NOT_LOAD" in trouble else ["sort", "write", "run:js"])
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.tmp / "gone.gguf")}}))
+        self.assertEqual(tried(right, FAKE_CODE="assert 1 == 1")[1], ["sort", "write", "run:js"])  # its model file is gone
+
+    def test_brain_takes_over_when_the_tests_do_not_confirm_the_coding_agent(self):
+        settings = {"cfg": {"model_path": str(self.model)}, "think": 4500, "slots": 3, "team": 6000}
+        (self.brain / "coding_agent.json").write_text(json.dumps(settings))
+        prompt = "[user]\nWrite a Python function that squares a rank."
+        code = "def rank(level):\n    return level * level"
+        proof = {"rules": [], "setup": "", "original": "", "fixed": code, "tests": ["assert rank(2) == 4\nassert rank(0) == 0\nassert rank(3) == 9"]}
+        coder = ["sort", "stop", "lb-brain", "start", "think", "think", "think"]
+        def tried(proof, **env):
+            return self.ask(prompt, FAKE_KIND="code", FAKE_PROOFS=json.dumps([proof]), FAKE_ANSWER=f"```python\n{code}\n```", **env)
+
+        answer, log = tried(proof)  # the answers agree and pass, so Brain is not asked again
+        self.assertEqual(log[:7], coder)
+        self.assertNotIn("stop", log[7:])
+        self.assertIn("[The coding agent wrote tests for this code", answer)
+
+        against = {**proof, "tests": [proof["tests"][0].replace("== 4", "== 5")]}
+        answer, log = tried(against)
+        self.assertEqual(log[-4:], ["stop", "lb-brain", "start", "think"])
+        self.assertIn("so Brain answered this itself.]", answer)
+        self.assertNotIn("handed this to its coding agent", answer)
+
+    def test_the_coding_agent_still_answers_when_brain_cannot(self):
+        reply = {"content": "```python\ndef rank(level):\n    return level * level\n```"}
+        proof = ("refuted", "tests", "FAILED rank(2): got 4, wanted 5\n1 of 3 checks failed")
+        for brain, late, wanted in (({"content": "Brain's"}, 0, "brain"), (None, 0, "refuted"), ({"content": "Brain's"}, 200, "refuted")):
+            with self.subTest(brain=brain, late=late), mock.patch.object(local_brain_client, "_prove", return_value=proof):
+                found = local_brain_client._test_answer(None, "[user]\nWrite rank.", [reply] * 3, False, 100, time.monotonic() - late, 3, lambda: brain)
+                self.assertEqual((found[0], found[1]), (brain if wanted == "brain" else reply, wanted))
+
+    def test_the_code_at_fault_must_be_copied_whole(self):
+        missing = local_brain_client._not_given
+        py = "def a(x):\n    if x < 0:\n        return 0\n\n    return x\n"
+        prompt = "[user]\nFix it.\n```python\nN = 3\n" + py + "\ndef b():\n    return 1\n```"
+        for fine in (py, "def b():\n    return 1", "N = 3\n" + py, py.replace("\n\n", "\n"), "def a(x):\n\tif x < 0:\n\t\treturn 0\n\treturn x"):
+            self.assertEqual(missing(prompt, fine, False), "", fine)
+        for bad in (py.replace("    if x < 0:\n        return 0\n", ""), "def a(x):\n    if x < 0:\n        return 0", py.replace("    return x", "        return x"), "", "def c(): pass"):
+            self.assertNotEqual(missing(prompt, bad, False), "", bad)
+        ts = "export function a(x: number) {\n  if (x < 0) {\n    return 0;\n  }\n  return x;\n}"
+        prompt = "[user]\nFix it.\n" + ts + "\n\nconst b = (x: number) => x;"
+        for fine in (ts, ts.replace("export ", ""), ts.replace("  ", ""), "const b = (x: number) => x;\n\n" + ts):
+            self.assertEqual(missing(prompt, fine, True), "", fine)
+        for bad in (ts.replace("  if (x < 0) {\n    return 0;\n  }\n", ""), ts.removesuffix("\n}"), ts.replace("return 0;", "return 1;")):
+            self.assertNotEqual(missing(prompt, bad, True), "", bad)
+        scale = "[user]\nFix it.\nSCALE = 2\n# twice\ndef rank(x):\n    # scaled\n    return x * SCALE"
+        for setup, wrong in (("SCALE = 3", "SCALE = 3"), ("SCALE = 2", ""), ("people = [1, 2]", ""), ("def rank(x):\n    return x", "def rank(x):"), ("", "")):
+            self.assertEqual(missing(scale, setup, False, setup=True), wrong)
+        self.assertEqual(missing(scale, "def rank(x):\n    return x * SCALE", False), "")  # without its comment
+        brought = "[user]\nFix it.\nfrom math import floor\nimport os.path\ndef rounded(x):\n    return floor(x)"
+        for setup, wrong in (("from math import ceil as floor", "import of floor"), ("from math import (\n    floor, ceil)\nimport os", ""), ("import json as os", "import of os"), ("import random", "")):
+            self.assertEqual(missing(brought, setup, False, setup=True), wrong)
+        self.assertEqual(missing(prompt, "interface Card { id: string }\nconst b = (x: number) => 2 * x;", True, setup=True), "const b = (x: number) => 2 * x;")
+        moved = [local_brain_client._code_lines(text, False) for text in ("if x:\n    a()\n    b()", "if x:\n    a()\nb()")]
+        self.assertNotEqual(*moved)  # in Python that is another program
+
     def test_a_larger_context_is_loaded_for_this_answer_only(self):
         self.ask("x")
         self.assertEqual((self.brain / "loaded.txt").read_text(), "-ngl 99 -c 12288 -b 512")
@@ -363,7 +851,7 @@ class LocalBrain(unittest.TestCase):
             return json.loads(proc.stdout)
         self.assertEqual(run(TS_TESTS)["out"].strip(), "All 3 checks passed.")
         wrong = run(TS_TESTS.replace("3, 'level 1'", "4, 'level 1'"))
-        self.assertEqual((wrong["code"], wrong["out"].strip()), (1, "FAILED level 1: got 3, wanted 4"))
+        self.assertEqual((wrong["code"], wrong["out"].strip()), (1, "FAILED level 1: got 3, wanted 4\n1 of 3 checks failed."))
         self.assertIn("ERR_ACCESS_DENIED", run("import fs from 'node:fs';\nfs.readFileSync('/etc/passwd');\n" + TS_TESTS)["err"])
         self.assertIn("ERR_ACCESS_DENIED", run("import { spawnSync } from 'node:child_process';\nspawnSync('ls');\n" + TS_TESTS)["err"])
 
