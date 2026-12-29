@@ -4,7 +4,7 @@ Lanes are discovered live, not taken from a fixed list:
   1. every route in Studio's own capability registry (providers.cached),
   2. every documented lane whose official launcher is found on this machine (PATH or known install dirs),
   3. every provider credential registered in the owner's DPAPI provider store (file *names* only).
-The seven documented lanes in DOCUMENTED_EXAMPLE are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
+The documented lanes in DOCUMENTED_EXAMPLE are a non-authoritative example: an undetected one is shown as NOT_DETECTED,
 and anything discovered beyond them is listed too.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from .store import Store
 
 ADMINS = ("openai", "claude", "cursor")  # documented administrator identities (Codex, Claude Code, Cursor)
 # Owner naming rule: each family is titled by its code-based product (OpenAI/ChatGPT/Codex -> "Codex").
-DOCUMENTED_EXAMPLE = ["Codex", "Claude Code", "Cursor", "Director (local)", "Antigravity",
+DOCUMENTED_EXAMPLE = ["Codex", "Claude Code", "Cursor", "Antigravity",
                       "Perplexity", "Firecrawl"]
 # Owner 2026-11-11 / 2026-11-19: retired providers stay out of credential-only discovery; leftover *.dpapi
 # files are never opened or deleted (archive, don't delete).
@@ -42,8 +42,6 @@ CATALOG = [
      "research tool; not a conversational speaker"),
     ("firecrawl", "Firecrawl", "research", ["firecrawl"], [], ["firecrawl"],
      "research tool (credit-based); not a conversational speaker"),
-    ("director-local", "Director (local)", "speaker", ["lms", "ollama"], [],
-     ["director-lmstudio", "director-ollama"], "$0 provider spend; local CPU/GPU"),
 ]
 _EXTS = ("", ".exe", ".cmd", ".bat", ".ps1")
 

@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,12 +46,25 @@ from pathlib import Path
 LOG = Path(__file__).with_name("log.txt")
 def log(word):
     with LOG.open("a") as f: f.write(word + " ")
+class Busy(Exception): pass
+class _Gpu:
+    @staticmethod
+    def holder():
+        note = LOG.with_name("holder.json")
+        return json.loads(note.read_text()) if note.exists() else None
+def _load_local_gpu(): return _Gpu
 class DualGpuBrainEngine:
     def __init__(self, *, provider):
         log(provider)
         self.cfg = {"dual_gpu_args": ["-ngl", "99", "-c", "6144", "-b", "512"]}
-    def health(self): return {"ok": bool(os.environ.get("FAKE_BUSY"))}
+    def health(self):
+        left = LOG.with_name("busy_checks.txt")  # another job that ends after this many looks
+        if left.exists() and int(left.read_text()):
+            left.write_text(str(int(left.read_text()) - 1))
+            return {"ok": True}
+        return {"ok": bool(os.environ.get("FAKE_BUSY"))}
     def start(self):
+        if os.environ.get("FAKE_LOCKED"): raise Busy('another heavy GPU job holds the lock: {"pid": 7}')
         log("start")
         if self.cfg.get("model_path") == os.environ.get("FAKE_WILL_NOT_LOAD", "none"): raise RuntimeError("no memory")
         LOG.with_name("loaded.txt").write_text(" ".join(self.cfg["dual_gpu_args"]))
@@ -666,6 +680,35 @@ class LocalBrain(unittest.TestCase):
         (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.tmp / "gone.gguf")}}))
         self.assertEqual(tried(right, FAKE_CODE="assert 1 == 1")[1], ["sort", "write", "run:js"])  # its model file is gone
 
+    def test_brain_takes_over_when_the_tests_do_not_confirm_the_coding_agent(self):
+        settings = {"cfg": {"model_path": str(self.model)}, "think": 4500, "slots": 3, "team": 6000}
+        (self.brain / "coding_agent.json").write_text(json.dumps(settings))
+        prompt = "[user]\nWrite a Python function that squares a rank."
+        code = "def rank(level):\n    return level * level"
+        proof = {"rules": [], "setup": "", "original": "", "fixed": code, "tests": ["assert rank(2) == 4\nassert rank(0) == 0\nassert rank(3) == 9"]}
+        coder = ["sort", "stop", "lb-brain", "start", "think", "think", "think"]
+        def tried(proof, **env):
+            return self.ask(prompt, FAKE_KIND="code", FAKE_PROOFS=json.dumps([proof]), FAKE_ANSWER=f"```python\n{code}\n```", **env)
+
+        answer, log = tried(proof)  # the answers agree and pass, so Brain is not asked again
+        self.assertEqual(log[:7], coder)
+        self.assertNotIn("stop", log[7:])
+        self.assertIn("[The coding agent wrote tests for this code", answer)
+
+        against = {**proof, "tests": [proof["tests"][0].replace("== 4", "== 5")]}
+        answer, log = tried(against)
+        self.assertEqual(log[-4:], ["stop", "lb-brain", "start", "think"])
+        self.assertIn("so Brain answered this itself.]", answer)
+        self.assertNotIn("handed this to its coding agent", answer)
+
+    def test_the_coding_agent_still_answers_when_brain_cannot(self):
+        reply = {"content": "```python\ndef rank(level):\n    return level * level\n```"}
+        proof = ("refuted", "tests", "FAILED rank(2): got 4, wanted 5\n1 of 3 checks failed")
+        for brain, late, wanted in (({"content": "Brain's"}, 0, "brain"), (None, 0, "refuted"), ({"content": "Brain's"}, 200, "refuted")):
+            with self.subTest(brain=brain, late=late), mock.patch.object(local_brain_client, "_prove", return_value=proof):
+                found = local_brain_client._test_answer(None, "[user]\nWrite rank.", [reply] * 3, False, 100, time.monotonic() - late, 3, lambda: brain)
+                self.assertEqual((found[0], found[1]), (brain if wanted == "brain" else reply, wanted))
+
     def test_the_code_at_fault_must_be_copied_whole(self):
         missing = local_brain_client._not_given
         py = "def a(x):\n    if x < 0:\n        return 0\n\n    return x\n"
@@ -713,10 +756,33 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(self.ask("x" * 6_001, FAKE_KIND="puzzle")[1], ["sort"])  # no room to think
 
     def test_a_job_that_is_already_running_is_left_alone(self):
-        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1")
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1", AESOP_LOCAL_BRAIN_WAIT_S="0")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("busy with another job", proc.stderr)
         self.assertEqual(self.log(), ["lb-brain"])  # neither started nor stopped
+
+    def test_a_short_job_is_waited_for(self):
+        (self.brain / "busy_checks.txt").write_text("2")
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.log()[1], self.log()[-1]), ("start", "stop"))
+
+    def test_a_long_job_is_not_waited_for_and_the_message_says_until_when(self):
+        now = time.time()
+        (self.brain / "holder.json").write_text(json.dumps({"start": now - 900, "max_end": now + 900}))
+        began = time.monotonic()
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1")
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertRegex(proc.stderr, r"It started at \d+:\d\d [AP]M and has the graphics cards until \d+:\d\d [AP]M")
+        self.assertEqual(self.log(), ["lb-brain"])
+        (self.brain / "holder.json").write_text(json.dumps({"start": now - 9000, "max_end": now - 900}))  # left by a crash
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_BUSY="1", AESOP_LOCAL_BRAIN_WAIT_S="0")
+        self.assertNotIn("It started", proc.stderr)
+
+    def test_cards_locked_by_another_job_read_as_busy_too(self):
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt="x", FAKE_LOCKED="1", AESOP_LOCAL_BRAIN_WAIT_S="0")
+        self.assertIn("busy with another job", proc.stderr)
+        self.assertNotIn("pid", proc.stderr)
 
     def test_overview_counts_certificates_and_passes_on_no_secrets(self):
         proc = self.run_client("overview", AESOP_LOCAL_BRAIN_APPROVALS_PAGE="javascript:alert(1)")
@@ -745,11 +811,13 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(local_brain_client.installed(), (None, "Local Brain was not found on this PC"))
             self.assertIn("not found on this PC", self.run_client("overview").stderr)
 
-    def test_chat_is_the_only_mode_and_it_costs_nothing(self):
+    def test_chat_and_build_are_the_only_modes_and_they_cost_nothing(self):
         argv = providers.build_argv("local-brain", "chat", "cwd", "out.txt", prompt="hi")
         self.assertEqual(argv[-2:], ["chat", "out.txt"])
         self.assertNotIn("hi", argv)
-        for mode, kw in (("agent", {}), ("chat", {"model": "opus"}), ("chat", {"prompt": "x" * 12_001})):
+        argv = providers.build_argv("local-brain", "agent", "cwd", "out.txt", prompt="hi")
+        self.assertEqual((Path(argv[-3]).name, *argv[-2:]), ("local_builder.py", "build", "out.txt"))
+        for mode, kw in (("study", {}), ("agent", {"model": "opus"}), ("chat", {"model": "opus"}), ("chat", {"prompt": "x" * 12_001})):
             with self.subTest(mode=mode, kw=list(kw)), self.assertRaises(RuntimeError):
                 providers.build_argv("local-brain", mode, "cwd", "out.txt", **kw)
         with mock.patch.dict(os.environ, {"AESOP_PROBE_OFFLINE": "1"}):
@@ -757,5 +825,5 @@ class LocalBrain(unittest.TestCase):
             self.addCleanup(store.close)
             route = providers.refresh(store)["local-brain"]
             self.assertEqual((route["display_name"], route["state"], route["supported_modes"]),
-                             ("Local Brain", "UNVERIFIED", ["chat"]))
+                             ("Local Brain", "UNVERIFIED", ["chat", "agent"]))
             self.assertTrue(ledger.reserve(store, route["provider"], "local-brain", route["billing_basis"], None))

@@ -96,7 +96,8 @@ class PerplexityTest(KeyTestCase):
         req = http.call_args.args[0]
         self.assertEqual(req.full_url, api.BASE_URL + "/chat/completions")
         self.assertEqual(json.loads(req.data), {"model": MODEL, "messages": [{"role": "user", "content": "hello"}],
-            "max_completion_tokens": 17, "stream": True, "stream_options": {"include_usage": True}})
+            "max_completion_tokens": 17, "stream": True, "stream_options": {"include_usage": True},
+            "reasoning_effort": "medium"})
         self.assertEqual("".join(out), "A precise answer.")
         self.assertEqual(result["usage"], USAGE)
         self.assertEqual(result["status"], "completed")

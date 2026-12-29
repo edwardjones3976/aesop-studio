@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import faulthandler
 import hmac
 import json
 import mimetypes
 import os
 import re
 import socket
+import sqlite3
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,13 +41,14 @@ from . import (
     researcher,
     roundtable,
     roundtable_compare,
+    safety,
 )
 from .security import MAX_UPLOAD_BYTES, ScopeError, profile_user, redact
 from .services import Conflict, Services
 from .sessions import SESSION_DAYS, Sessions
 from .store import Store
 from . import tasks as tasks_mod
-from .tasks import Supervisor
+from .tasks import BUILD_TIMEOUT, Supervisor
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 HOST = "127.0.0.1"
@@ -101,6 +106,7 @@ class App:
         self.port = port
         self._instance_lock = _lock_data_dir(data_dir)
         try:
+            safety.check(Path(data_dir).resolve())
             self.store = Store(data_dir)
         except BaseException:
             self._instance_lock.close()
@@ -148,10 +154,21 @@ class Handler(BaseHTTPRequestHandler):
             self.app.store.close_thread()
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), redact(fmt % args).split("?")[0]))
+        # What follows a "?" in an address can hold a sign-in code, so it is left out; the answer's status stays.
+        line = re.sub(r'\?.*?(?= HTTP/[\d.]+" |$)', "", redact(fmt % args), count=1, flags=re.S)
+        self._log("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), line))
+
+    @staticmethod
+    def _log(text: str) -> None:
+        """The log file is on the data disk. If that is full, the page must still get its answer."""
+        try:
+            sys.stderr.write(text)
+        except (OSError, ValueError):
+            pass
 
     # ---------- plumbing ----------
     def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
+        self._replied = True
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -185,7 +202,10 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > 1_000_000:
             raise ValueError("request too large")
         raw = self.rfile.read(n) if n else b"{}"
-        return json.loads(raw or b"{}")
+        data = json.loads(raw or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("the request body must be a JSON object")
+        return data
 
     # ---------- dispatch ----------
     def do_GET(self):
@@ -216,6 +236,25 @@ class Handler(BaseHTTPRequestHandler):
             pass  # Already refused. Do not parse or dispatch the body.
 
     def _dispatch(self, method: str):
+        """Every request gets an answer. Without one the page can't tell a failed request from a dead server."""
+        self._replied = False
+        try:
+            return self._handle(method)
+        except ConnectionError:
+            raise  # the browser went away: nobody is left to answer
+        except Exception as e:  # noqa: BLE001 - recorded in the server log, and the page is told
+            self._log(redact(traceback.format_exc()))
+            self.close_connection = True  # an unread body must not be parsed as the next request
+            if self._replied:
+                return
+            if isinstance(e, sqlite3.OperationalError) and re.search("locked|busy", str(e)):
+                return self._refuse(503, "Studio's database is busy. Wait a moment, then try again.")
+            if isinstance(e, OSError) and (e.errno == errno.ENOSPC or getattr(e, "winerror", None) == 112):
+                return self._refuse(507, "The disk is full. Free some space, then try again.")
+            self._refuse(500, f"Studio hit an internal error ({type(e).__name__}). "
+                              "Check whether the action took effect before you repeat it. Details are in the server log.")
+
+    def _handle(self, method: str):
         if not self._host_ok():
             return self._refuse(421, "unexpected Host header")
         url = urllib.parse.urlsplit(self.path)
@@ -369,6 +408,11 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", r"/api/routes/refresh")
     def routes_refresh(self, sess):
         self.json(providers.overlay_spend(self.app.store, providers.refresh(self.app.store)))
+
+    @route("POST", r"/api/routes/reverify")
+    def routes_reverify(self, sess):
+        """The Re-verify button: probe all routes, and test again those whose last live check failed or expired."""
+        self.json(providers.overlay_spend(self.app.store, providers.reverify(self.app.store)))
 
     @route("GET", r"/api/perplexity-orchestrator/models")
     def perplexity_models(self, sess):
@@ -708,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
         if reviewer and reviewer not in team.reviewers(self.app.store, prov):
             raise ValueError(f"{reviewer} can't review right now; pick another reviewer or none")
         tid = self.app.sup.create(p, prov, b["prompt"].strip(), mode="agent",
-                                  timeout=max(30, min(3600, int(b.get("timeout", 900)))))
+                                  timeout=max(30, min(3600, int(b.get("timeout", BUILD_TIMEOUT)))))
         try:
             plan.add_for_task(self.app.store, pid, tid, b["prompt"])
         except ValueError:
@@ -853,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", r"/api/tasks/(\w+)/accept")
     def task_accept(self, sess, tid):
         self._task(tid)
-        self.json(team.accept(self.app.store, tid))
+        self.json(team.accept(self.app.store, self.app.sup, self.app.svc, tid))
 
     def _task(self, tid):
         t = self.app.sup.get(tid)
@@ -1106,6 +1150,28 @@ def make_server(data_dir: str, port: int, tries: int = 1, fallback_ephemeral: bo
     return srv
 
 
+def note_start(data: Path, store) -> Path:
+    """Write server.running, which only a wanted stop removes. When it is still there, the last run ended by a crash, a
+    forced close or a PC that went down: say so in the log and the events, or nobody could tell afterwards."""
+    running, stamp = data / "server.running", "%Y-%m-%d %H:%M:%S"
+    try:
+        began = running.read_text(encoding="utf-8").strip()[:40]
+        seen = time.strftime(stamp, time.localtime(running.stat().st_mtime))
+        Handler._log(f"The last run was not stopped by the owner: started {began}, last seen running {seen}.\n")
+        store.event("studio_ended_unexpectedly", None, started=began, last_seen=seen)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        Handler._log(f"Could not read {running}: {type(e).__name__}\n")
+    now = time.strftime(stamp)
+    try:
+        running.write_text(now, encoding="utf-8")
+    except OSError:
+        pass  # only a note; it must not stop Studio from starting
+    Handler._log(f"Aesop Studio started {now}\n")
+    return running
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Aesop Studio (loopback only)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("AESOP_PORT", 8765)))
@@ -1116,10 +1182,15 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         srv = make_server(a.data, a.port, a.port_tries, fallback_ephemeral=a.port_tries > 1)
-    except (InstanceLockError, PortUnavailableError) as e:
+    except (InstanceLockError, PortUnavailableError, PermissionError, safety.DataDamagedError) as e:
         print(f"Aesop Studio not started: {e}", file=sys.stderr)
         raise SystemExit(2)
     a.port = srv.app.port
+    try:
+        faulthandler.enable()  # when Python itself crashes, the log says where
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        pass  # no usable log to write to
+    running = note_start(Path(a.data), srv.app.store)
     # The launchers read these instead of netstat: Windows sometimes hides a listener's owner, and the Store python
     # alias is a launcher stub whose pid is not the server's.
     data_path = Path(a.data)
@@ -1135,8 +1206,15 @@ def main(argv=None):
     print(f"One-time launch link written to {link_file}")
 
     def relogin_watch():
+        noted = time.monotonic()
         while True:
             time.sleep(0.5)
+            if time.monotonic() - noted > 60:
+                noted = time.monotonic()
+                try:
+                    os.utime(running)  # tells the next run how long this one lived
+                except OSError:
+                    pass
             if relogin_file.exists():
                 try:
                     relogin_file.unlink()
@@ -1153,15 +1231,25 @@ def main(argv=None):
                 print(f"background verification pass failed: {type(e).__name__}")
             time.sleep(600)
 
+    def copy_watch():
+        while True:
+            try:
+                safety.daily_copy(srv.app.store.data_dir)
+            except Exception as e:  # noqa: BLE001 - a full disk must not end the watcher; the log says why
+                Handler._log(f"The daily copy of the database was not made: {type(e).__name__}: {redact(str(e))}\n")
+            time.sleep(3600)
+
     threading.Thread(target=relogin_watch, daemon=True).start()
+    threading.Thread(target=copy_watch, daemon=True).start()
     threading.Thread(target=reverify_watch, daemon=True).start()
     if srv.app.reconciled:
         print(f"Reconciled {len(srv.app.reconciled)} unfinished task(s) from the previous run.")
     try:
         srv.serve_forever()
+        running.unlink(missing_ok=True)
     except KeyboardInterrupt:
+        running.unlink(missing_ok=True)
         srv.app.browser.stop()
-        pass
     finally:
         for f in (link_file, pid_file, port_file, relogin_file):
             f.unlink(missing_ok=True)

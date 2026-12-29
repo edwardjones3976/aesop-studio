@@ -1,4 +1,4 @@
-param([int]$Port = 0, [string]$Data = (Join-Path $env:LOCALAPPDATA "AesopStudio"))
+param([int]$Port = 0, [string]$Data = $(if ($env:AESOP_DATA) { $env:AESOP_DATA } else { Join-Path $env:LOCALAPPDATA "AesopStudio" }))
 # Stops the Studio server that owns this data directory, using the pid the server recorded itself.
 # -Port is accepted for older callers and ignored: the server records its own port.
 . (Join-Path $PSScriptRoot "scripts\studio-common.ps1")
@@ -19,4 +19,5 @@ $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($srv.ParentProcessI
 $target = if ($parent -and $parent.CommandLine -match 'aesop_studio') { $parent.ProcessId } else { $srv.ProcessId }
 taskkill /PID $target /T /F | Out-Null
 Write-Host "Stopped Aesop Studio (PID $target)."
-Remove-Item $files -ErrorAction SilentlyContinue
+# server.running goes only on a wanted stop: when it stays, the next start reports that Studio ended unexpectedly.
+Remove-Item ($files + (Join-Path $Data "server.running")) -ErrorAction SilentlyContinue

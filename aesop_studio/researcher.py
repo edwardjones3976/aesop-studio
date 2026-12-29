@@ -13,8 +13,10 @@ import datetime
 import json
 import os
 import re
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .security import redact
@@ -98,6 +100,11 @@ def _post(url: str, body: dict, key: str, before_send=None) -> dict:
     except urllib.error.HTTPError as e:
         detail = e.read(400).decode("utf-8", "replace") if e.fp else ""
         raise RuntimeError(f"HTTP {e.code}: {redact(detail)[:200]}") from None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, socket.gaierror):
+            raise RuntimeError(f"can't find {urllib.parse.urlsplit(url).hostname}; check this PC's internet connection, "
+                               "then try again") from None
+        raise
 
 
 def search_body(query, max_results=MAX_RESULTS, **options) -> dict:

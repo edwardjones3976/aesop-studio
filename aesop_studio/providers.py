@@ -4,7 +4,6 @@ Routes never touch credential files; readiness comes from each CLI's own status 
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import os
@@ -70,9 +69,29 @@ MAX_ARGV_PROMPT = 24_000
 LIVE_VERIFY_ROUTES = {"cursor", "antigravity"}
 VERIFY_MAX_AGE_S = 7 * 24 * 3600
 MODEL_CATALOG_TTL_S = 3600
-MODEL_PREFERENCES = {"antigravity": ["gemini-4-argon-high", "gemini-4-argon-medium",
-                                     "gemini-3.8-flash-high", "gemini-3.8-flash-medium",
-                                     "gemini-3.8-flash-low"]}
+MODEL_PREFERENCES = {"antigravity": ["gemini-4-argon-medium", "gemini-3.8-flash-medium"]}
+
+# Owner decision 2026-12-28: every provider that has an effort setting runs at medium. Studio sends it with each call,
+# so it wins over the default saved in that CLI. There is deliberately no setting for it.
+EFFORT = "medium"
+EFFORT_NOTES = {
+    "codex": "medium (locked by Studio)", "claude": "medium (locked by Studio)",
+    "openai-api": "medium (locked by Studio)",
+    "perplexity-orchestrator": "medium (locked by Studio) on models that accept it",
+    "antigravity": "medium (locked by Studio); its Orchestrator models have no setting and are used last",
+    "cursor": "no setting of its own: it comes with the model picked in Cursor; a level in a project's model name is "
+              "changed to medium",
+    "local-brain": "no setting: its model thinks or doesn't, chosen for each question",
+    "firecrawl": "no setting: a search, not a model",
+}
+_LEVEL = r"none|minimal|low|high|xhigh|extra-high|(?<!codex-)max"  # "gpt-5.1-codex-max" is a model, not a level
+
+
+def at_medium(model: str) -> str:
+    """The same model at medium, for CLIs that write the effort level into the model name: "x-high", "x-high-fast",
+    "x-high-thinking" or "x[effort=high]". A name without a level comes back unchanged."""
+    model = re.sub(r"\b(reasoning_effort|reasoning|effort)=[\w-]+", rf"\1={EFFORT}", model)
+    return re.sub(rf"-(?:{_LEVEL})(?=(?:-fast|-thinking)*(?:\[|$))", f"-{EFFORT}", model)
 
 
 def _model_state(store: Store, rid: str) -> dict:
@@ -110,11 +129,19 @@ def model_catalog(store: Store, rid: str, *, refresh: bool = False) -> list[str]
     preferred = json.loads(pref["v"]) if pref else MODEL_PREFERENCES[rid]
     if not isinstance(preferred, list) or not all(isinstance(m, str) for m in preferred):
         raise RuntimeError(f"invalid model preferences for {rid}")
-    return list(dict.fromkeys(m for m in preferred + catalog["models"] if m in catalog["models"]))
+    # Only medium variants, and models without a level (Orchestrator), which go last.
+    eligible = [m for m in catalog["models"] if m == at_medium(m)]
+    if not eligible:
+        raise RuntimeError(f"{rid} lists no model at {EFFORT} effort, and Studio is locked to {EFFORT}")
+    # Google renames its models, so the preferred names may all be gone. What is left keeps the CLI's own order, with
+    # the plan's Gemini models before the other makers' models, which have a smaller quota of their own.
+    rest = sorted(eligible, key=lambda m: (not m.endswith(f"-{EFFORT}"), not m.startswith("gemini-")))
+    return list(dict.fromkeys(m for m in preferred + rest if m in eligible))
 
 
 def available_models(store: Store, rid: str, requested: str | None = None) -> list[str]:
     models = model_catalog(store, rid)
+    requested = at_medium(requested) if requested else None
     if requested and requested not in models:
         raise RuntimeError(f"requested {rid} model is not in the CLI catalog")
     exhausted = {e["model"] for e in _model_state(store, rid)["models_exhausted"]}
@@ -223,6 +250,17 @@ def reverify_once(store) -> list[str]:
     return done
 
 
+def reverify(store) -> dict[str, dict]:
+    """The owner's Re-verify button: probe every route, then send one test message on each route whose last live check
+    failed or expired, or it would keep showing that old result. A route never verified still waits for Verify."""
+    routes = refresh(store)
+    due = [rid for rid in sorted(LIVE_VERIFY_ROUTES)
+           if routes.get(rid, {}).get("next_step") == "verify" and _live_verification(store, rid)]
+    for rid in due:
+        verify_live(store, rid)
+    return refresh(store) if due else routes
+
+
 _QUOTA_LINE = re.compile(r"limit|quota|usage|429|exhaust", re.IGNORECASE)
 
 
@@ -289,59 +327,6 @@ def _sim_cmd() -> list[str]:
     return [sys.executable, "-I", str(Path(__file__).with_name("simulated_provider.py"))]
 
 
-DIRECTOR_PROFILE_PATH = Path(__file__).with_name("director_profile.json")
-
-
-def director_profile() -> dict:
-    profile = json.loads(DIRECTOR_PROFILE_PATH.read_text(encoding="utf-8"))
-    if hashlib.sha256(profile["system"].encode()).hexdigest() != profile["role_sha256"]:
-        raise RuntimeError("Director role profile digest mismatch")
-    return profile
-
-
-def director_models(profile: dict | None = None) -> dict[str, str]:
-    models = (profile or director_profile())["models"]
-    return {f"director-{backend}": model for backend, model in models.items()}
-
-
-def validate_director_prompt(route_id: str, prompt: str) -> None:
-    profile = director_profile()
-    if route_id not in director_models(profile):
-        return
-    budget = profile["context_tokens"] - profile["max_output_tokens"] - profile["input_overhead_tokens"]
-    used = len(profile["system"].encode()) + len(prompt.encode())
-    if used > budget:
-        raise ValueError(f"local Director context has a {used:,}-token conservative upper bound; limit is "
-                         f"{budget:,} after "
-                         f"reserving {profile['max_output_tokens']:,} output tokens")
-
-
-def _loopback_opener():
-    import urllib.request
-
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-
-
-def _local_models(url: str, key: str) -> list[str] | None:
-    """Return loopback model ids, or None when the local server is unavailable."""
-    import urllib.error
-    import urllib.request
-    try:
-        with _loopback_opener().open(url, timeout=3) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        return None
-    except Exception:  # noqa: BLE001 - absence is route status, never an app failure
-        return None
-    rows = data.get(key, [])
-    return [str(row.get("id") or row.get("name")) for row in rows if row.get("id") or row.get("name")]
-
-
 MAX_PROBE_OUTPUT = 64 * 1024
 
 
@@ -381,108 +366,6 @@ def _run(argv: list[str], timeout: int = 30) -> tuple[int, str]:
     return _contained(argv, timeout)
 
 
-_LMSTUDIO_DIGESTS: dict[str, tuple[tuple[int, int, int, int, int], str]] = {}
-
-
-def _lmstudio_digest(path: Path, stat: os.stat_result) -> str | None:
-    fingerprint = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    cached = _LMSTUDIO_DIGESTS.get(str(path))
-    if cached and cached[0] == fingerprint:
-        return cached[1]
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    after = path.stat()
-    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != fingerprint:
-        return None
-    value = digest.hexdigest()
-    _LMSTUDIO_DIGESTS[str(path)] = (fingerprint, value)
-    return value
-
-
-def _lmstudio_binding(model: str, binding: dict) -> tuple[bool, str]:
-    exe = shutil.which("lms.exe") or shutil.which("lms")
-    if not exe:
-        return False, "LM Studio CLI is unavailable for artifact binding verification"
-    try:
-        code, out = _run([exe, "ps", "--json"], timeout=10)
-        loaded = json.loads(out) if code == 0 else []
-        instance = next((x for x in loaded if isinstance(x, dict) and x.get("identifier") == model), None)
-        code, out = _run([exe, "ls", "--json"], timeout=10)
-        catalog = json.loads(out) if code == 0 else []
-        row = next((x for x in catalog
-                    if isinstance(x, dict) and instance and x.get("path") == instance.get("path")), None)
-    except (json.JSONDecodeError, TypeError):
-        instance, row = None, None
-    models_dir = Path(os.environ.get("AESOP_LMSTUDIO_MODELS_DIR", Path.home() / ".lmstudio" / "models"))
-    path = models_dir.joinpath(*binding["catalog_path"].split("/"))
-    try:
-        stat = path.stat()
-        digest = _lmstudio_digest(path, stat)
-    except OSError:
-        stat, digest = None, None
-    try:
-        exact = bool(instance and row and stat and instance.get("path") == binding["catalog_path"]
-                     and row.get("path") == binding["catalog_path"]
-                     and int(row.get("sizeBytes") or -1) == binding["size_bytes"]
-                     and stat.st_size == binding["size_bytes"] and digest == binding["sha256"])
-    except (TypeError, ValueError):
-        exact = False
-    return (exact, (f"LM Studio loaded identifier {model} binds to recorded GGUF {binding['sha256'][:12]}..."
-                    if exact else "LM Studio model binding differs from the recorded GGUF receipt"))
-
-
-def _ollama_binding(model: str, binding: dict) -> tuple[bool, str]:
-    import urllib.error
-    import urllib.request
-    port = int(os.environ.get("AESOP_OLLAMA_PORT", 11434))
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/show",
-                                 data=json.dumps({"model": model}).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with _loopback_opener().open(req, timeout=3) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        return False, "Ollama model binding could not be read"
-    except Exception:  # noqa: BLE001 - absence is route status, never an app failure
-        return False, "Ollama model binding could not be read"
-    digest = binding["blob_sha256"]
-    exact = _ollama_from_digest(data.get("modelfile") or "", digest)
-    return (exact, (f"Ollama manifest binds {model} to GGUF blob {digest[:12]}..."
-                    if exact else "Ollama manifest does not bind the configured model to the recorded GGUF blob"))
-
-
-def _ollama_from_digest(modelfile: str, digest: str) -> bool:
-    for line in modelfile.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].upper() == "FROM":
-            source = parts[1].strip().strip('"').replace("\\", "/").rsplit("/", 1)[-1]
-            return source == f"sha256-{digest}"
-    return False
-
-
-def _director_binding(route_id: str, model: str) -> tuple[bool, str]:
-    profile = director_profile()
-    backend = route_id.removeprefix("director-")
-    if route_id not in director_models(profile):
-        return False, f"unknown local Director route {route_id}"
-    binding = profile["bindings"][backend]
-    return (_lmstudio_binding(model, binding) if backend == "lmstudio" else _ollama_binding(model, binding))
-
-
-def _director_endpoints() -> tuple[tuple[str, str, str, str], ...]:
-    lmstudio = int(os.environ.get("AESOP_LMSTUDIO_PORT", 1234))
-    ollama = int(os.environ.get("AESOP_OLLAMA_PORT", 11434))
-    if not all(1 <= port <= 65535 for port in (lmstudio, ollama)):
-        raise ValueError("local Director port must be between 1 and 65535")
-    return (("director-lmstudio", f"LM Studio 127.0.0.1:{lmstudio}",
-             f"http://127.0.0.1:{lmstudio}/v1/models", "data"),
-            ("director-ollama", f"Ollama 127.0.0.1:{ollama}",
-             f"http://127.0.0.1:{ollama}/api/tags", "models"))
-
-
 def _base(provider, route_type, endpoint, modes, auth_method, billing_basis, limitations):
     return {"provider": provider, "route_type": route_type, "executable": endpoint, "version": None,
             "supported_modes": modes, "auth_method": auth_method, "auth_status": "UNVERIFIED",
@@ -511,6 +394,39 @@ def _cursor_signed_in(code: int, out: str) -> tuple[bool | None, bool]:
     if any(n in low for n in _SIGNED_OUT):
         return False, False
     return code == 0 and "logged in" in low, False
+
+
+CURSOR_SIGN_IN = ("Cursor is signed out on this PC. Open a terminal, run `cursor-agent login`, and finish the sign-in in "
+                  "your browser. Then try again.")
+_SIGN_IN_FAULT = re.compile(r"authentication required|not logged in|(cursor-)?agent login", re.IGNORECASE)
+
+
+def sign_in_fault(rid: str, diag: str) -> bool:
+    """True when a failed Cursor run says that nobody is signed in. `diag` is the CLI's own error, never an answer."""
+    return rid == "cursor" and bool(_SIGN_IN_FAULT.search(diag or ""))
+
+
+def mark_signed_out(store: Store, rid: str) -> None:
+    """A run found the sign-in gone, so stop offering the route as ready. Its verification record stays: after a new
+    sign-in the route is ready again without another test message."""
+    with _REFRESH_LOCK:
+        path = f'$."{rid}"'
+        store.x("UPDATE kv SET v=json_set(v, ?, 'AUTH_REQUIRED', ?, 'not_signed_in', ?, 'login', ?, ?) "
+                "WHERE k='routes' AND json_extract(v, ?) IS NOT NULL",
+                (path + ".state", path + ".auth_status", path + ".next_step", path + ".evidence", CURSOR_SIGN_IN, path))
+    store.event("route_signed_out", None, route=rid)
+
+
+def recheck_sign_in(store: Store, rid: str) -> dict | None:
+    """The cached route. If it waits for a Cursor sign-in, look whether that has happened by now (no model call)."""
+    route = cached(store).get(rid)
+    if rid != "cursor" or not route or route["state"] != "AUTH_REQUIRED" or os.environ.get("AESOP_PROBE_OFFLINE") == "1":
+        return route
+    cmd = _cursor_cmd()
+    if cmd and _cursor_signed_in(*_run(cmd + ["status"], timeout=40))[0]:
+        refresh(store)
+        route = cached(store).get(rid)
+    return route
 
 
 def probe(store=None) -> dict[str, dict]:
@@ -600,38 +516,14 @@ def probe(store=None) -> dict[str, dict]:
              cancellation_behavior="local stream stopped; cancelled or cut-off requests retain exposure")
     routes["perplexity-orchestrator"] = r
 
-    # Exact local Director artifact through both supported desktop runtimes. Presence is not a capability or release
-    # verdict; every actual response still runs through the ordinary Aesop task supervision and evidence path.
-    profile = director_profile()
-    configured_models = director_models(profile)
-    for rid, endpoint, models_url, key in _director_endpoints():
-        r = _base("local", "local_model", endpoint, ["chat"], "none (loopback)", "local",
-                  "Exact Director GGUF plus role-v5 profile; chat only, no tools or filesystem access. "
-                  "Model presence is not release acceptance or capability efficacy.")
-        r.update(filesystem_scope="none (only the previewed context is sent to a loopback server)",
-                 cancellation_behavior="Aesop terminates its client; backend generation cancellation is not proven",
-                 incremental_cost_status="$0 provider spend; uses this PC's CPU/GPU", last_verified_at=now,
-                 auth_status="local_loopback", models=[configured_models[rid]])
-        if os.environ.get("AESOP_PROBE_OFFLINE") == "1":
-            r.update(state="UNVERIFIED", evidence="loopback probe skipped (offline test mode)")
-        else:
-            present = _local_models(models_url, key)
-            expected = configured_models[rid]
-            if present is None:
-                r.update(state="UNAVAILABLE", evidence=f"{endpoint} is not reachable")
-            elif expected in present:
-                bound, evidence = _director_binding(rid, expected)
-                r.update(state="READY_LOCAL" if bound else "UNAVAILABLE", version=expected, evidence=evidence)
-            else:
-                r.update(state="UNAVAILABLE", evidence=f"{endpoint} does not list exact configured model {expected}")
-        routes[rid] = r
-
     from . import local_brain_client
-    r = _base("local", "local_model", "local_brain_client.py", ["chat"], "none (loopback)", "local",
-              "The front door (lb-brain) of the seven local agents. Chat only, no file access. It can run a short program "
-              "in Desk Code's offline container to check an answer. The model is loaded for each answer and unloaded "
+    r = _base("local", "local_model", "local_brain_client.py", ["chat", "agent"], "none (loopback)", "local",
+              "The front door (lb-brain) of the seven local agents. In chat it has no file access; it can run a short program "
+              "in Desk Code's offline container to check an answer. In Build it makes one small change to the project's own "
+              "text files and runs nothing. The model is loaded for each answer and unloaded "
               "after it, so an answer takes longer to start.")
-    r.update(filesystem_scope="none (only the previewed context is sent to a loopback server)",
+    r.update(filesystem_scope="chat: none (only the previewed context is sent to a loopback server); build: text files in the "
+                              "project folder, never hidden, ignored or secret ones",
              cancellation_behavior="Aesop ends its client together with the model server it started",
              incremental_cost_status="$0 provider spend; uses this PC's graphics cards", last_verified_at=now,
              auth_status="local_loopback")
@@ -740,8 +632,6 @@ def refresh(store: Store) -> dict[str, dict]:
 DISPLAY = {
     "codex": ("Codex", "Codex"), "openai-api": ("Codex API", "Codex"), "claude": ("Claude Code", "Claude Code"),
     "cursor": ("Cursor", "Cursor"), "antigravity": ("Antigravity", "Antigravity"),
-    "director-lmstudio": ("Director · LM Studio", "Director"),
-    "director-ollama": ("Director · Ollama", "Director"),
     "perplexity": ("Perplexity", "Perplexity"), "firecrawl": ("Firecrawl", "Firecrawl"),
     "perplexity-orchestrator": ("Perplexity Orchestrator", "Perplexity"),
     "local-brain": ("Local Brain", "Local Brain"),
@@ -770,6 +660,7 @@ def _named(routes: dict) -> dict:
         r["id"] = rid
         r["display_name"], r["family"] = DISPLAY.get(rid, (rid, rid))
         r["hidden"] = rid in HIDDEN_ROUTES
+        r["effort"] = EFFORT_NOTES.get(rid)
     return routes
 
 
@@ -792,6 +683,9 @@ def overlay_spend(store: Store, routes: dict[str, dict]) -> dict[str, dict]:
     return routes
 
 
+# Studio runs a project's tests on this PC without a container, so code from these builders is read by a reviewer or the
+# owner first, and the owner starts the tests.
+TESTS_ON_REQUEST = {"local-brain"}
 STUDY_ROUTES = ("claude", "codex", "simulated")   # CLIs that can load a per-run MCP server and a read-only sandbox
 
 
@@ -819,7 +713,7 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         argv = cmd + ["exec"]
         for img in images or []:  # each -i before the other flags, so the variadic option never eats them
             argv += ["-i", str(Path(cwd) / img)]
-        argv += ["--skip-git-repo-check", "--color", "never", "-s", sandbox, "-C", cwd, "-o", out_file]
+        argv += ["--effort", EFFORT, "--skip-git-repo-check", "--color", "never", "-s", sandbox, "-C", cwd, "-o", out_file]
         if mode == "chat":
             argv.append("--ephemeral")
         if mode == "study":
@@ -835,7 +729,7 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         cmd = _claude_cmd()
         if not cmd:
             raise RuntimeError("claude unavailable")
-        argv = cmd + ["-p", "--output-format", "text", "--no-session-persistence"]
+        argv = cmd + ["-p", "--output-format", "text", "--no-session-persistence", "--effort", EFFORT]
         if mode == "chat":  # with photos, only Read (confined to this task's own folder) is enabled
             argv += ["--tools", "Read" if images else "", "--strict-mcp-config"]
         elif mode == "study":  # read-only inspection: file reads plus the rea MCP tools, nothing that writes or runs
@@ -853,26 +747,17 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
         if not cmd:
             raise RuntimeError("cursor-agent unavailable")
         argv = cmd + ["-p", "--output-format", "text", "--mode", "ask", "--trust", "--workspace", cwd]
-        return argv + (["--model", model] if model else [])
+        return argv + (["--model", at_medium(model)] if model else [])
     if route_id == "antigravity" and mode == "chat":
         cmd = _agy_cmd()
         if not cmd:
             raise RuntimeError("agy unavailable")
+        model = at_medium(model) if model else None
         if prompt is None or len(prompt) > MAX_ARGV_PROMPT:
             raise RuntimeError(f"Antigravity takes the prompt as an argument; context over {MAX_ARGV_PROMPT:,} "
                                "characters is refused")
         return cmd + ["--mode", "plan", "--print-timeout", "280s"] + (["--model", model] if model else []) + [
             "-p=" + prompt]
-    configured_models = director_models()
-    if route_id in configured_models and mode == "chat":
-        expected = configured_models[route_id]
-        if model and model != expected:
-            raise RuntimeError(f"{route_id} is pinned to {expected}")
-        bound, evidence = _director_binding(route_id, expected)
-        if not bound:
-            raise RuntimeError(evidence)
-        return [sys.executable, "-I", str(Path(__file__).with_name("local_director_client.py")),
-                route_id.removeprefix("director-"), expected, out_file]
     if route_id == "local-brain" and mode == "chat":
         from . import local_brain_client
         if model:
@@ -881,6 +766,10 @@ def build_argv(route_id: str, mode: str, cwd: str, out_file: str, model: str | N
             raise RuntimeError(f"Local Brain takes up to {local_brain_client.MAX_PROMPT:,} characters per message, "
                                "earlier messages and files included")
         return local_brain_client.argv("chat", out_file)
+    if route_id == "local-brain" and mode == "agent":
+        if model:
+            raise RuntimeError("Local Brain has one model of its own; clear the model in Project settings")
+        return [sys.executable, "-I", str(Path(__file__).with_name("local_builder.py")), "build", out_file]
     if route_id == "simulated":
         return _sim_cmd() + [mode, out_file]
     raise RuntimeError(f"route {route_id} has no in-app execution path for {mode}")

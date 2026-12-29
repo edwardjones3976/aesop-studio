@@ -40,6 +40,8 @@ MAX_THINKING_TOKENS = 3000   # thought and answer together, about a minute
 MAX_THINKING_PROMPT = 6_000  # characters; a longer question leaves too little room to think
 RETRY_WITHIN = 120            # seconds since the start; a later second try could outlast Studio's time limit
 CODER_RETRY_WITHIN = 160      # the same for the coding agent, whose time includes loading a second model
+WAIT_FOR_BRAIN = 90           # seconds to wait for another job's model; a Studio answer is usually done within that
+LONG_JOB = 420                # seconds; a job older than this is no Studio answer, so waiting for it is no use
 MAX_CODE_OUTPUT = 2_000      # characters of a program's output that Brain gets to read
 TESTED = "\n\n[The coding agent wrote tests for this code and ran them in Desk Code. They passed.]"
 MISMATCH = "\n\n[Brain ran code in Desk Code, but not every number here came from it, so double-check them.]"
@@ -1054,13 +1056,55 @@ def _widen(engine) -> None:
     engine.cfg.update(dual_gpu_args=args)
 
 
+def _busy_message(job: dict) -> str:
+    def clock(t) -> str:
+        return time.strftime("%I:%M %p", time.localtime(t)).lstrip("0")
+    try:
+        when = f" It started at {clock(job['start'])} and has the graphics cards until {clock(job['max_end'])} at the latest."
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        when = ""
+    return f"Local Brain is busy with another job on this PC.{when} Try again when that job is done, or pick another provider."
+
+
+def _current_job() -> dict:
+    """What Local Brain's graphics card lock says about the job that holds it, or {} when it does not say."""
+    try:
+        from LocalBrain.engine import _load_local_gpu
+        job = _load_local_gpu().holder()
+        return job if isinstance(job, dict) and job["max_end"] > time.time() else {}  # an older note is a crash's leftover
+    except Exception:  # noqa: BLE001 - only makes the message more exact
+        return {}
+
+
+def start_when_free(engine) -> float:
+    """Loads the model, first giving a short job of someone else's time to finish. Returns when the load began.
+
+    The other job's server is never used, slowed or stopped. One model fits on the cards, so two loads can't overlap."""
+    deadline = time.monotonic() + float(os.environ.get("AESOP_LOCAL_BRAIN_WAIT_S") or WAIT_FOR_BRAIN)
+    while True:
+        if not engine.health().get("ok"):
+            began = time.monotonic()
+            try:
+                engine.start()
+                return began
+            except Exception as exc:
+                # the lock's own Busy error, or the engine's: another job took the cards or is still loading its model
+                if type(exc).__name__ != "Busy" and not str(exc).startswith("Busy:"):
+                    engine.stop()
+                    raise
+        job = _current_job()
+        started = job.get("start")
+        long_job = isinstance(started, (int, float)) and time.time() - started > LONG_JOB
+        if long_job or time.monotonic() >= deadline:
+            raise RuntimeError(_busy_message(job))
+        time.sleep(min(2, max(0.1, deadline - time.monotonic())))
+
+
 def _chat(prompt: str, began: float | None = None) -> str:
     """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all."""
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.engine import DualGpuBrainEngine
     engine = DualGpuBrainEngine(provider="lb-brain")
-    if engine.health().get("ok"):  # its server belongs to another job; stopping it here would break that job
-        raise RuntimeError("Local Brain is busy with another job; try again when that one is done")
     roster = "; ".join(f"{a.agent_id} ({a.title})" for a in load_registry().values())
     system = (
         "You are lb-brain, the front door of Local Brain: seven agents that share one model on the owner's PC. "
@@ -1070,10 +1114,10 @@ def _chat(prompt: str, began: float | None = None) -> str:
         "Answer in plain language, and say so when you don't know.")
     note, missing = "", _missing(prompt)
     coder, fault, verdict, alone, draft = False, False, "", began is not None, None
-    began = began or time.monotonic()
     _widen(engine)
+    loaded = start_when_free(engine)
+    began = began or loaded  # after the coding agent stopped, the time it used still counts
     try:
-        engine.start()
         try:
             kind = "other" if missing else _kind(engine, prompt)  # nothing here to run or test
             if kind in ("compute", "puzzle") and _traces(prompt):
@@ -1098,7 +1142,7 @@ def _chat(prompt: str, began: float | None = None) -> str:
                         engine = brain
                         room = min(int(found["team"]), int((290 - time.monotonic() + began) * BRAIN_SPEED))
                         return _think(brain, prompt, room, not fault, seed=0)
-                    except (OSError, RuntimeError):  # the coding agent's best answer is still there
+                    except Exception:  # noqa: BLE001 - another job may hold the cards; the coding agent's best answer is still there
                         brain.stop()
                         return None
                 draft, verdict, code, output = _test_answer(engine, prompt, first, fault, thinks, began, slots, ask_brain if found.get("team") else None)

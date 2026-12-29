@@ -34,7 +34,7 @@ RELOGIN = DATA / "relogin.request"
 ICON_FILE = ROOT / "tools" / "aesop.ico"
 SHORTCUT_NAME = "Aesop Studio.lnk"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-_ACCESS_LOG_RE = re.compile(r'^\d{2}:\d{2}:\d{2}\s+"[A-Z]+\s+')
+_ACCESS_LOG_RE = re.compile(r'^(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\s+"[A-Z]+\s+')
 _ACTIVE_PROC_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
 
@@ -224,6 +224,20 @@ def studio_pid() -> int | None:
     return None
 
 
+def keep_old_logs(keep: int = 10) -> None:
+    """Move the last run's logs aside. A crash is explained only there, and the next start used to erase them."""
+    for name in ("server.log", "server.log.err"):
+        try:
+            if not (DATA / name).stat().st_size:
+                continue
+            for i in range(keep - 1, 0, -1):
+                if (DATA / f"{name}.{i}").exists():
+                    os.replace(DATA / f"{name}.{i}", DATA / f"{name}.{i + 1}")
+            os.replace(DATA / name, DATA / f"{name}.1")
+        except OSError:
+            pass  # logs must never stop Studio from starting
+
+
 def last_server_error() -> str:
     err = DATA / "server.log.err"
     try:
@@ -374,6 +388,7 @@ def start_server(cancel: threading.Event | None = None) -> subprocess.Popen | No
     chosen_port = pick_free_port()
     _check_cancelled(cancel)
     log, err = DATA / "server.log", DATA / "server.log.err"
+    keep_old_logs()
     with log.open("w", encoding="utf-8") as log_f, err.open("w", encoding="utf-8") as err_f:
         proc = subprocess.Popen(
             [console_python(), "-u", "-m", "aesop_studio", "--port", str(chosen_port), "--data", str(DATA)],
@@ -488,6 +503,8 @@ def stop_server(cancel: threading.Event | None = None) -> None:
             if not _data_dir_locked():
                 break
             time.sleep(0.1)
+    if procs or pid:  # a wanted stop: the next run must not report it as a crash
+        (DATA / "server.running").unlink(missing_ok=True)
     clean_stale_state()
 
 
