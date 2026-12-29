@@ -613,12 +613,12 @@ def _statements(code: str) -> list[str]:
     return [*found, held.strip()] if held.strip() else found
 
 
-def _from_forms(tests: list[dict], code: str, known: set[str]) -> list[str]:
+def _from_forms(tests: list[dict], code: str, known: set[str], beside: str = "") -> list[str]:
     """Web tests from their forms, each in its own block, so that one that stops does not hide the others. What stands
     between a value and the last test that uses it goes in that value's block, so that everything runs in the order it was
-    written. known are the names that the code beside them holds. A form that cannot be read is left out, and so is a copy of the code that a form tests."""
+    written. known are the names that the code beside them holds, and beside is the message's own code. A form that cannot be read is left out, and so is a copy of the code that a form tests."""
     ours, made = {m[2] for line in code.split("\n") if (m := PIECE.match(line))}, []  # made: [given, its check, what guards both, the last one that must stay in its block]
-    later = re.search(r"\basync\b|\bPromise\b", code)  # its results come later, and so do its refusals
+    later = re.search(r"\basync\b|\bPromise\b", code + beside)  # its results come later, and so do its refusals
     def broken(part: str) -> bool:
         return any(_still_open(part).values()) or part[:1] in ("}", ")", "]", ",")
     def names(part: str) -> list[str]:
@@ -762,7 +762,7 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
             imports = re.findall(r"""^import\b[^\n]*['"]node:[^\n]*""", prompt, re.M)  # the project's own files are not here
         setup, original, fixed = ({"original": "", **part, **({"fixed": answer} if answer else {})}[f].strip("\n") for f in ("setup", "original", "fixed"))
         if forms:
-            part["tests"] = _from_forms(part["tests"], fixed, own.union(*(bound(name, code) for name, code in given.items())))
+            part["tests"] = _from_forms(part["tests"], fixed, own.union(*(bound(name, code) for name, code in given.items())), "\n".join(given.values()))
         lines = part["tests"] if forms else [line.strip("\n") if not web else line.strip().rstrip(",;") + ";" for line in part["tests"] if re.search(r"\w", line)]
         if web and not forms:  # the model often drops the last bracket of a test, or starts to close the list inside its text
             lines = _whole(lines)
@@ -805,8 +805,13 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
                 if not gone or len(stand) > 12 or not _stand_in(engine, prompt, gone[1], stand):
                     return ran
         return _run_code("\n".join((TO_THE_END, without(code), code, _counted(tests), "print('All checks passed.')\n__done.append(1)")), prompt)
-    def long_texts(code: str) -> list[str]:  # spaces at the start of their lines count
-        return [part[0] for part in TEXTS.finditer(code) if web and part[1] and "\n" in part[0]]
+    def long_texts(code: str) -> list[str]:  # every space in them counts, and a # or // in them is no comment
+        if web:
+            return [part[0] for part in TEXTS.finditer(code) if part[1] and "\n" in part[0]]
+        try:
+            return [part.value for part in ast.walk(ast.parse(textwrap.dedent(code))) if isinstance(part, ast.Constant) and isinstance(part.value, str) and "\n" in part.value]
+        except (SyntaxError, ValueError):
+            return []
     unchanged = _code_lines(fixed, web) == _code_lines(original, web) and long_texts(fixed) == long_texts(original)
     passed, output = run(fixed)
     if not passed:

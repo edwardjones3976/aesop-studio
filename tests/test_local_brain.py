@@ -572,6 +572,22 @@ class LocalBrain(unittest.TestCase):
         engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
         with mock.patch.object(local_brain_client, "_run_web", self.node):
             self.assertEqual(local_brain_client._prove(engine, "[user]\nnote is wrong. Fix it.\n```ts\n" + code % "  " + "\n```", answer=code % " ")[0], "shown")
+        code = "def label():\n    return \"\"\"a\n#%s\nb\"\"\""
+        proof = {"rules": [], "setup": "", "original": code % "bad", "tests": ["assert label() == 'a\\n#good\\nb'", "assert 'good' in label()", "assert 'bad' not in label()"]}
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps(proof)})
+        def python(code, prompt):
+            ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            return ran.returncode == 0, ran.stdout + ran.stderr
+        with mock.patch.object(local_brain_client, "_run_code", python):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nlabel is wrong. Fix it.\n" + code % "bad", answer=code % "good")[0], "shown")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_a_result_that_a_helper_from_the_message_gives_later_is_waited_for(self):
+        tests = [{"what": str(n), "given": "", "call": f"twice({n})", "want": str(2 * n)} for n in (1, 2, 3)]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite twice(n) with later.\n```ts\nconst later = async (n: number) => n * 2;\n```",
+                                                       answer="function twice(n: number) {\n  return later(n);\n}", fault=False)[0], "passed")
 
     def test_code_that_ends_the_program_was_not_tested(self):
         (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "think": 4500}))
