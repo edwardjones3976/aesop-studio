@@ -974,7 +974,7 @@ class LocalBrain(unittest.TestCase):
             {"event": "no_answer", "to": "codex", "reason": "silent"}, {"event": "something new"})
 
     def test_brain_asks_the_other_assistants_when_it_wants_to(self):
-        prompt = '<file name="a.txt">\nSECRET\n</file>\n\n[user]\nWhich is faster? Ask Codex.'
+        prompt = "[user]\nWhich is faster? Ask Codex."
         answer, log = self.ask(prompt, FAKE_WISH=self.WISH)
         self.assertEqual(log, ["sort"])  # nobody to ask on this PC
         self.talker(*self.SAID, '"not ours"', {"event": "done", "conclusion": "B is faster."})
@@ -990,7 +990,11 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual((order["to"], order["goal"]), ("codex", "Which is faster?"))
         self.assertEqual((order["minutes"], order["wait"]), (12, 3))
         self.assertRegex(order["key"], r"^[a-z0-9-]{4,40}$")
-        self.assertNotIn("SECRET", (self.brain / "wish.txt").read_text(encoding="utf-8") + json.dumps(order))
+        answer, log = self.ask('<file name="a.txt">\nSECRET\n</file>\n\n' + prompt, FAKE_WISH=self.WISH)
+        self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])  # the others never saw the file
+        self.assertNotIn("SECRET", "".join((self.brain / name).read_text(encoding="utf-8") for name in ("wish.txt", "order.txt")))
+        self.assertIn("SECRET\n</file>\n\n<file name=\"what the other assistants said\">\nB is faster.\n</file>\n\n[user]\nWhich", answer)
+        self.assertTrue(answer.endswith("before answering.]"), answer)
 
     def test_brain_answers_alone_when_it_asks_nobody_or_the_talk_fails(self):
         self.talker({"event": "done", "conclusion": "x"})
@@ -1009,11 +1013,11 @@ class LocalBrain(unittest.TestCase):
             self.assertTrue(answer.startswith("Caf\u00e9") and f"did not work ({why})" in answer, answer)
 
     def test_a_talk_that_takes_too_long_is_ended(self):
-        self.talker(*self.SAID, then="time.sleep(60)")
+        self.talker(*self.SAID, then="import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); time.sleep(60)")
         began = time.monotonic()
         with mock.patch.object(local_brain_client, "TALK_WITHIN", 1), mock.patch("builtins.print"):
             self.assertEqual(local_brain_client._talk({"goal": "x"}), ("", "it took too long"))
-        self.assertLess(time.monotonic() - began, 20)
+        self.assertLess(time.monotonic() - began, 6)
 
     def test_studio_waits_longer_only_when_brain_can_ask_others(self):
         from aesop_studio.services import _chat_timeout

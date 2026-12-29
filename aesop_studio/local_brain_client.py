@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -391,10 +392,16 @@ def _talk(wish: dict) -> tuple[str, str]:
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:
             return "", "its program did not start"
-        late = threading.Timer(TALK_WITHIN, talk.kill)
-        late.start()
-        try:
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def read() -> None:  # in a thread of its own: a program that the talk started could keep the pipe open for ever
             for line in talk.stdout:
+                lines.put(line)
+            lines.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        end, code = time.monotonic() + TALK_WITHIN, None
+        try:
+            while (line := lines.get(timeout=max(0, end - time.monotonic()))) is not None:
                 try:
                     said = json.loads(line)
                     event, name = said["event"], HELPERS.get(said.get("to"), "another assistant")
@@ -413,14 +420,11 @@ def _talk(wish: dict) -> tuple[str, str]:
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # a line that is none of ours
             code = talk.wait(30)
-        except subprocess.TimeoutExpired:
-            code = None
+        except (queue.Empty, subprocess.TimeoutExpired):
+            why = "it took too long"
         finally:
-            why = why if late.is_alive() else "it took too long"
-            late.cancel()
             talk.kill()
             talk.wait()
-            talk.stdout.close()
     if code == 0 and last and asked:
         return f"{last}\n\n[Brain asked {' and '.join(filter(None, [', '.join(asked[:-1]), asked[-1]]))} before answering.]", ""
     return "", why
@@ -434,7 +438,14 @@ def _answer(prompt: str) -> str:
         wish = asking.args[0]
     text, why = _talk(wish)
     os.environ.setdefault("AESOP_LOCAL_BRAIN_WAIT_S", str(FREE_AFTER_TALK))
-    return text or _chat(prompt) + ALONE.format(why)
+    if not text:
+        return _chat(prompt) + ALONE.format(why)
+    if "<file " not in prompt or len(prompt) + len(text) > MAX_PROMPT:  # or both would not fit in front of it
+        return text
+    # The others never saw the attached files, so Brain answers with both in front of it.
+    said, _, note = text.rpartition("\n\n")
+    before, mark, question = prompt.rpartition("[user]\n")
+    return _chat(f'{before}<file name="what the other assistants said">\n{said}\n</file>\n\n{mark}{question}') + "\n\n" + note
 
 
 def _shown(prompt: str) -> str:
