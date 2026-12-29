@@ -41,11 +41,12 @@ class ApprovalsClient:
                     {"provider": "p@x", "standing": "clean", "strikes": 0, "note": "SECRET-NOTE"}], "recent_events": []}}
 """,
     "engine.py": """
-import io, json, os, urllib.error
+import io, json, os, threading, urllib.error
 from pathlib import Path
 LOG = Path(__file__).with_name("log.txt")
+ONE = threading.Lock()  # Brain thinks in several threads; on Windows two of them appending at once lost a word
 def log(word):
-    with LOG.open("a") as f: f.write(word + " ")
+    with ONE, LOG.open("a") as f: f.write(word + " ")
 class Busy(Exception): pass
 class _Gpu:
     @staticmethod
@@ -993,7 +994,8 @@ class LocalBrain(unittest.TestCase):
         answer, log = self.ask('<file name="a.txt">\nSECRET\n</file>\n\n' + prompt, FAKE_WISH=self.WISH)
         self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])  # the others never saw the file
         self.assertNotIn("SECRET", "".join((self.brain / name).read_text(encoding="utf-8") for name in ("wish.txt", "order.txt")))
-        self.assertIn("SECRET\n</file>\n\n<file name=\"what the other assistants said\">\nB is faster.\n</file>\n\n[user]\nWhich", answer)
+        self.assertIn("SECRET\n</file>\n\n<file name=\"what the other assistants said\">\nB is faster.\n</file>\n\n[You have asked", answer)
+        self.assertIn("**What Brain found out:**\n\nB is faster.\n\n[Brain asked Codex", answer)  # whatever Brain made of it
         self.assertTrue(answer.endswith("before answering.]"), answer)
 
     def test_brain_answers_alone_when_it_asks_nobody_or_the_talk_fails(self):
@@ -1017,7 +1019,7 @@ class LocalBrain(unittest.TestCase):
         self.talker(*self.SAID[:2], stopped, code=1)
         answer, log = self.ask("[user]\nWhich? Ask Codex.", FAKE_WISH=self.WISH)
         self.assertEqual(log, ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"])
-        self.assertIn('said">\nBrain asked Codex: Which one?\nCodex answered: B\n</file>\n\n[user]\nWhich?', answer)
+        self.assertIn('said">\nBrain asked Codex: Which one?\nCodex answered: B\n</file>\n\n[You have asked', answer)
         self.assertTrue(answer.endswith("[Brain asked Codex (its open chat) before answering.]"), answer)
         busy = "(here / 'busy_checks.txt').write_text('{}'); (here / 'holder.json').write_text('{{\"start\": 1}}')"  # a job older than seven minutes, such as the talk itself
         for looks, wait, ends in (("2", {}, "before answering.]"), ("99", {"AESOP_LOCAL_BRAIN_WAIT_S": "3"}, "what it got from them.]")):
@@ -1045,7 +1047,7 @@ class LocalBrain(unittest.TestCase):
         both = wish("Ask both Codex and Claude which is faster.", to="codex")
         self.assertEqual((both.get("to"), both["goal"].split("\n")[1]), (None, "The owner told you to ask Codex and Claude about this, so do that."))
         self.assertIn("ask another assistant", wish("I want a second opinion on this.", ask=False)["goal"])  # told is told
-        for question in ("Don't ask Codex, is it good?", "No second opinion please.", "Is it good?", "Translate 'Ask Claude for a second opinion' into French.",
+        for question in ("Don't ask Codex, is it good?", "No second opinion please.", "Is it good?", "Ask another question before you answer.", "Translate 'Ask Claude for a second opinion' into French.",
                          'What does "second opinion" mean?'):
             self.assertIsNone(wish(question, ask=False), question)
         self.assertEqual(wish("Which is better today, Claude or Codex?"), {"goal": "Is it?"})  # only mentioned

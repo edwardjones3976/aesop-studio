@@ -67,6 +67,8 @@ TALK_MINUTES = 12            # after these it asks nothing new and concludes; an
 FREE_AFTER_TALK = 150        # seconds; an ended conversation can hold the graphics cards for two more minutes
 HELPERS = {"codex": "Codex", "antigravity": "Antigravity", "claude": "Claude"}
 ALONE = "\n\n[Brain wanted to ask another assistant, but that did not work ({}), so it answered alone.]"
+HAVE_ASKED = ("[You have asked the other assistants already. What they said is in the file above, and the owner gets to read it below your "
+              "answer. So do the rest of the latest message, use what they said where it helps, and don't repeat what they were asked.]\n\n")
 NOT_READ = "\n\n[Brain could not load again to finish this, so this is what it got from them.]"
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
@@ -338,7 +340,7 @@ def _kind(engine, prompt: str) -> str:
 ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
 TELLS_TO_ASK = re.compile(
     r"\b(?:ask|asking|consult|check with|hear from|(?:second )?opinion (?:from|of))\s+(?:(?:both|codex|antigravity|claude|and|or)\b[\s,&]*)+"
-    r"|\bsecond opinion\b|\bask\s+(?:\w+\s+)?(?:other|another|someone|the others)\b", re.I)
+    r"|\bsecond opinion\b|\bask\s+(?:(?:some|the|your|any)\s+)?(?:(?:other|another)\s+(?:model|assistant|agent|ai)s?|someone|the others)\b", re.I)
 QUOTED = re.compile(r"""["\u201c`][^"\u201d`\n]*["\u201d`]|(?<!\w)['\u2018][^\n]*?['\u2019](?!\w)""")
 TELLS_NOT_TO = re.compile(r"\b(?:don['\u2019]?t|do not|never|not|no|without)\b[^.?!\n]{0,25}$", re.I)
 WISH = (
@@ -489,9 +491,11 @@ def _answer(prompt: str) -> str:
         return text + note
     # Brain answers with it in front of it: the others never saw the attached files, or the conversation broke off after they had answered.
     before, mark, question = prompt.rpartition("[user]\n")
-    shown = said[:max(0, MAX_PROMPT - len(prompt) - 100)]
+    shown = said[:max(0, MAX_PROMPT - len(prompt) - 100 - len(HAVE_ASKED))]
     try:
-        return _chat(f'{before}<file name="what the other assistants said">\n{shown}\n</file>\n\n{mark}{question}') + note
+        # Live, Brain once left out what Codex had said, so the owner always gets that too.
+        return (_chat(f'{before}<file name="what the other assistants said">\n{shown}\n</file>\n\n{HAVE_ASKED}{mark}{question}')
+                + f"\n\n**What Brain found out:**\n\n{said}{note}")
     except Exception:  # noqa: BLE001 - another job may have the cards now; what they said took minutes and may have cost money
         return said + note + NOT_READ
 
