@@ -495,7 +495,7 @@ def _answer(prompt: str) -> str:
     try:
         # Live, Brain once left out what Codex had said, so the owner always gets that too.
         return (_chat(f'{before}<file name="what the other assistants said">\n{shown}\n</file>\n\n{HAVE_ASKED}{mark}{question}')
-                + f"\n\n**What Brain found out by asking:**\n\n{said}{note}")
+                + f"\n\n**What Brain found out:**\n\n{said}{note}")
     except Exception:  # noqa: BLE001 - another job may have the cards now; what they said took minutes and may have cost money
         return said + note + NOT_READ
 
