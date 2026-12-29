@@ -1002,7 +1002,7 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(self.ask("Ask Claude", FAKE_WISH=self.WISH)[1], ["sort"])  # Studio's own request, not a chat
         self.assertEqual(self.ask("[user]\nx", FAKE_KIND="puzzle", FAKE_WISH=self.WISH)[1], ["sort", "think"])  # not asked to
         for wish in ("no json", '{"ask": true, "to": "any", "goal": " "}', '{"ask": "yes", "to": "any", "goal": "x"}'):
-            self.assertEqual(self.ask("[user]\nask Claude", FAKE_WISH=wish)[1], ["sort", "wish"], wish)
+            self.assertEqual(self.ask("[user]\nIs Claude good?", FAKE_WISH=wish)[1], ["sort", "wish"], wish)
         again = ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"]
         for why, lines, code in (("no money left", [{"event": "stopped", "reason": "no money left"}], 1),
                                  ("no conclusion", [{"event": "done", "conclusion": " "}], 0)):
@@ -1032,8 +1032,8 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
 
     def test_the_owner_says_who_is_asked(self):
-        def wish(question, to="any"):
-            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"ask": True, "to": to, "goal": "Is it?"})})
+        def wish(question, to="any", ask=True):
+            engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"ask": ask, "to": to, "goal": "Is it?"})})
             return local_brain_client._wish(engine, "[user]\nAsk Claude\n\n[assistant]\nNo.\n\n[user]\n" + question)
         for question in ("Ask Codex: is WAL good?", "Is it good? Please check with codex.", "I'd like a second opinion from Codex."):
             self.assertEqual(wish(question), {"goal": "Is it?", "to": "codex"}, question)
@@ -1041,7 +1041,9 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual(wish("Get help", to="claude")["to"], "claude")
         both = wish("Ask both Codex and Claude which is faster.", to="codex")
         self.assertEqual((both.get("to"), both["goal"].split("\n")[1]), (None, "The owner told you to ask Codex and Claude about this, so do that."))
-        self.assertIn("ask another assistant", wish("I want a second opinion on this.")["goal"])
+        self.assertIn("ask another assistant", wish("I want a second opinion on this.", ask=False)["goal"])  # told is told
+        for question in ("Don't ask Codex, is it good?", "No second opinion please.", "Is it good?"):
+            self.assertIsNone(wish(question, ask=False), question)
         self.assertEqual(wish("Which is better today, Claude or Codex?"), {"goal": "Is it?"})  # only mentioned
 
     def test_brain_may_end_a_talk_without_an_answer_from_anyone(self):

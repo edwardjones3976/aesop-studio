@@ -336,8 +336,10 @@ def _kind(engine, prompt: str) -> str:
 
 
 ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
-WANTS_HELPER = re.compile(r"\b(?:ask|asking|consult|check with|hear from|opinion (?:from|of))\s+(?:(?:both|codex|antigravity|claude|and|or)\b[\s,&]*)+", re.I)
-WANTS_ANYONE = re.compile(r"\bsecond opinion\b|\bask\s+(?:\w+\s+)?(?:other|another|someone|the others)\b", re.I)
+TELLS_TO_ASK = re.compile(
+    r"\b(?:ask|asking|consult|check with|hear from|(?:second )?opinion (?:from|of))\s+(?:(?:both|codex|antigravity|claude|and|or)\b[\s,&]*)+"
+    r"|\bsecond opinion\b|\bask\s+(?:\w+\s+)?(?:other|another|someone|the others)\b", re.I)
+TELLS_NOT_TO = re.compile(r"\b(?:don['\u2019]?t|do not|never|not|no|without)\b[^.?!\n]{0,25}$", re.I)
 WISH = (
     "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
     "You have no internet and your knowledge is old; the others can look things up. They take minutes and have usage limits, so "
@@ -372,22 +374,28 @@ def talk_time() -> int:
     return TALK_WITHIN + FREE_AFTER_TALK if _talker() else 0
 
 
+def _told(prompt: str) -> tuple[bool, list[str]]:
+    """Whether the latest message tells Brain to ask someone, and whom it names. Live, Brain once answered such a message by itself."""
+    question = prompt.rsplit("[user]\n", 1)[-1]
+    asks = [m[0] for m in TELLS_TO_ASK.finditer(question) if not TELLS_NOT_TO.search(question[:m.start()])]
+    return bool(asks), [key for key in HELPERS if re.search(rf"\b{key}\b", " ".join(asks), re.I)]
+
+
 def _wish(engine, prompt: str) -> dict | None:
     """What Brain wants to ask and whom, or None. It decides without the attached files: sending those needs the owner's permission."""
+    told, named = _told(prompt)
     prompt = re.sub(r"(<file [^>]*>\n).*?(\n</file>)", r"\1[not shown here, and never sent to anyone]\2", prompt, flags=re.S)
     schema = {"type": "object", "additionalProperties": False, "required": ["ask", "to", "goal"], "properties": {
-        "ask": {"type": "boolean"}, "to": {"type": "string", "enum": ["any", *HELPERS]}, "goal": {"type": "string"}}}
-    reply = engine.chat([{"role": "system", "content": WISH}, {"role": "user", "content": prompt}], json_schema=schema, max_tokens=900)
+        "ask": {"type": "boolean", **({"enum": [True]} if told else {})}, "to": {"type": "string", "enum": ["any", *HELPERS]}, "goal": {"type": "string"}}}
+    system = WISH + ("\nThis time the owner tells you to ask, so ask is true." if told else "")
+    reply = engine.chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}], json_schema=schema, max_tokens=900)
     try:
         wish = json.loads(reply["content"])
-        goal = wish["goal"].strip().encode()[:2400].decode(errors="ignore")
-        if wish["ask"] is not True or not goal:
+        goal = wish["goal"].strip().encode()[:2300].decode(errors="ignore")
+        if not (told or wish["ask"] is True) or not goal:
             return None
-        # Told "Ask Codex: ...", Brain once named nobody here, and then nobody was asked. So the owner's own words count first.
-        question = prompt.rsplit("[user]\n", 1)[-1]
-        named = [key for key in HELPERS if re.search(rf"\b{key}\b", " ".join(m[0] for m in WANTS_HELPER.finditer(question)), re.I)]
         to = named[0] if len(named) == 1 else wish["to"] if wish["to"] in HELPERS and not named else None
-        if not to and (named or WANTS_ANYONE.search(question)):
+        if told and not to:
             goal += f"\nThe owner told you to ask {_listed([HELPERS[key] for key in named]) or 'another assistant'} about this, so do that."
         return {"goal": goal, **({"to": to} if to else {})}
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -1391,7 +1399,7 @@ def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str
     try:
         try:
             kind = "other" if missing else _kind(engine, prompt)  # nothing here to run or test
-            if may_ask and not missing and (kind == "other" or ASKS_HELPERS.search(prompt.rsplit("[user]\n", 1)[-1])) and (wish := _wish(engine, prompt)):
+            if may_ask and not missing and (kind == "other" or ASKS_HELPERS.search(prompt.rsplit("[user]\n", 1)[-1]) or _told(prompt)[0]) and (wish := _wish(engine, prompt)):
                 raise Asking(wish)
             if kind in ("compute", "puzzle") and _traces(prompt):
                 kind = "trace"
