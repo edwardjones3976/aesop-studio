@@ -535,6 +535,15 @@ def _counted(tests: str) -> str:
             "'It tested too little: at least three assert lines must run, outside any function.')")
 
 
+TO_THE_END = """import atexit as __atexit, os as __os, sys as __sys
+__done = []
+def __ended():
+    if not __done and getattr(__sys, "last_value", None) is None:  # it left by itself, with the tests still to come
+        print("It tested too little: the code ended the program before the tests were through.", file=__sys.stderr, flush=True)
+        __os._exit(3)
+__atexit.register(__ended)"""
+
+
 def _defined(prompt: str, name: str) -> bool:
     return bool(re.search(rf"^.*\bimport\b[^\n]*\b{name}\b|\b(?:def|class|const|let|var|function\*?|enum)\s+{name}\b|^{name}\s*(?::[^=\n]+)?=(?!=)", prompt, re.M))
 
@@ -795,7 +804,10 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
                 gone = re.search(r"\b(\w+) is not defined", ran[1]) if forms and not ran[0] else None
                 if not gone or len(stand) > 12 or not _stand_in(engine, prompt, gone[1], stand):
                     return ran
-        return _run_code("\n".join((without(code), code, _counted(tests), "print('All checks passed.')")), prompt)
+        return _run_code("\n".join((TO_THE_END, without(code), code, _counted(tests), "print('All checks passed.')\n__done.append(1)")), prompt)
+    def long_texts(code: str) -> list[str]:  # spaces at the start of their lines count
+        return [part[0] for part in TEXTS.finditer(code) if web and part[1] and "\n" in part[0]]
+    unchanged = _code_lines(fixed, web) == _code_lines(original, web) and long_texts(fixed) == long_texts(original)
     passed, output = run(fixed)
     if not passed:
         gone, against = re.search(r"\b(\w+)'? is not defined", output), answer and not NOT_RUN.search(output)
@@ -809,12 +821,11 @@ def _prove(engine, prompt: str, failed: str = "", more: dict | None = None, answ
             return "failed", kept, output + f"\n{silent[0]} returns nothing. Test what it changed: call is ({silent[0]}(s), s.total), with the field that the rules speak about."
         if gone and re.search(rf"\b{gone[1]}\b", re.sub(r"(['\"`]).*?\1", "", tests)):
             return "failed", kept, output + f"\n{gone[1]} has no value in the tests. Write its value out in every test that uses it."
-        if fault and _code_lines(fixed, web) != _code_lines(original, web):
+        if fault and not unchanged:
             output = f"{output[:900]}\n\nThe same tests on the code from the message:\n{run(original)[1][:900]}\n\nIf a test fails on both, work out from the rules again what it should give."
         return "refuted" if against else "failed", kept, "The corrected code did not pass:\n" + output
     if not fault:
         return "passed", kept, output
-    unchanged = _code_lines(fixed, web) == _code_lines(original, web)
     before, printed = (True, output) if unchanged else run(original)
     if before:
         return "no fault" if unchanged else "not shown", f"{tests}\n\n{original}", "The code from the message, unchanged:\n" + printed

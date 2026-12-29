@@ -565,6 +565,22 @@ class LocalBrain(unittest.TestCase):
         with mock.patch.object(local_brain_client, "_run_web", self.node):
             self.assertEqual(local_brain_client._prove(engine, "[user]\nWrite twice(n) in TypeScript.", answer=code, fault=False)[0], "passed")
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_spaces_in_a_long_text_are_a_change(self):
+        code = "function note(): string {\n  return `a\n%sb`;\n}"
+        tests = [{"what": what, "given": "", "call": call, "want": want} for what, call, want in (("text", "note()", "'a\\n b'"), ("length", "note().length", "4"), ("lines", "note().split('\\n').length", "2"))]
+        engine = SimpleNamespace(chat=lambda *a, **k: {"content": json.dumps({"rules": [], "tests": tests})})
+        with mock.patch.object(local_brain_client, "_run_web", self.node):
+            self.assertEqual(local_brain_client._prove(engine, "[user]\nnote is wrong. Fix it.\n```ts\n" + code % "  " + "\n```", answer=code % " ")[0], "shown")
+
+    def test_code_that_ends_the_program_was_not_tested(self):
+        (self.brain / "coding_agent.json").write_text(json.dumps({"cfg": {"model_path": str(self.model)}, "think": 4500}))
+        code = "import sys\ndef twice(n):\n    return n * 3\nprint(twice(2))\nsys.exit(0)"
+        proof = {"rules": [], "setup": "", "original": "", "fixed": code, "tests": ["assert twice(1) == 2\nassert twice(2) == 4\nassert twice(3) == 6"]}
+        answer = self.ask("[user]\nWrite a Python function twice that doubles.", FAKE_KIND="code", FAKE_PROOFS=json.dumps([proof]), FAKE_ANSWER=f"```python\n{code}\n```")[0]
+        self.assertNotIn("They passed", answer)
+        self.assertIn("could not run code to check", answer)
+
     def test_types_in_a_test_are_no_missing_values(self):
         for call in ("total([1] as number[])", "total<number>([1])", "total([1] as unknown as Array<number>)", "total([{ a: 1 }] as { a: number }[])", "total('x' as string | null)"):
             form = {"what": "typed", "given": "", "call": call, "want": "1"}
@@ -772,7 +788,7 @@ class LocalBrain(unittest.TestCase):
             return json.loads(proc.stdout)
         self.assertEqual(run(TS_TESTS)["out"].strip(), "All 3 checks passed.")
         wrong = run(TS_TESTS.replace("3, 'level 1'", "4, 'level 1'"))
-        self.assertEqual((wrong["code"], wrong["out"].strip()), (1, "FAILED level 1: got 3, wanted 4"))
+        self.assertEqual((wrong["code"], wrong["out"].strip()), (1, "FAILED level 1: got 3, wanted 4\n1 of 3 checks failed."))
         self.assertIn("ERR_ACCESS_DENIED", run("import fs from 'node:fs';\nfs.readFileSync('/etc/passwd');\n" + TS_TESTS)["err"])
         self.assertIn("ERR_ACCESS_DENIED", run("import { spawnSync } from 'node:child_process';\nspawnSync('ls');\n" + TS_TESTS)["err"])
 
