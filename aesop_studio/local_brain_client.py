@@ -14,6 +14,10 @@ TypeScript and JavaScript run there as they are, in a second Node with no files,
 
 Brain can hand code questions to a coding agent: another model, named in coding_agent.json in Local Brain's folder.
 Only one model fits on the graphics cards, so Brain is unloaded first. Without that file Brain answers everything itself.
+
+Brain can also ask the owner's other assistants (Codex, Antigravity, Claude) and answer with what they said. A separate
+program holds that conversation; conversations.json in Local Brain's folder names it: {"program": "<full path>"}, and "python"
+for another Python than Studio's. It has its own spending limit. What it gets is the question that Brain writes, never an attached file. Without that file Brain asks nobody.
 """
 from __future__ import annotations
 
@@ -21,9 +25,13 @@ import ast
 import json
 import os
 import re
+import secrets
 import shlex
+import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 import time
 import urllib.error
 from collections import Counter
@@ -52,6 +60,11 @@ UNSURE = "\n\n[The tests did not bear out what Brain's coding agent wrote, so Br
 TEAM_WITHIN = 175            # seconds since the start; after that Brain could not load again and answer in time
 TEAM_RETRY_WITHIN = 105      # with Brain behind it, the coding agent stops mending its tests here
 BRAIN_SPEED = 50             # tokens a second that Brain writes at least; its room must end before Studio's 300 seconds
+TALK_WITHIN = 1500           # seconds that a conversation with the other assistants may take; then Brain answers alone
+TALK_MINUTES = 12            # after these it asks nothing new and concludes; an answer that is under way can still take long
+FREE_AFTER_TALK = 150        # seconds; an ended conversation can hold the graphics cards for two more minutes
+HELPERS = {"codex": "Codex", "antigravity": "Antigravity", "claude": "Claude"}
+ALONE = "\n\n[Brain wanted to ask another assistant, but that did not work ({}), so it answered alone.]"
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -317,6 +330,111 @@ def _kind(engine, prompt: str) -> str:
                      or re.search(r':|["\u201d]\W*$', question[counting.end():])):  # not: count the photos in my "Trip" folder
         return "compute"
     return _reply(engine, SORT, prompt, "kind", {"type": "string", "enum": list(KINDS)}) or "other"
+
+
+ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
+WISH = (
+    "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
+    "ask: true when the owner tells you to ask, consult or check with another assistant or wants a second opinion, or when a good "
+    "answer needs knowledge that you are not sure of. false for small talk, for what you can answer well yourself, for what only the "
+    "owner knows or what is on this PC, for a message that only mentions an assistant, and when the owner says not to ask.\n"
+    "to: the assistant the owner names, otherwise 'any'.\n"
+    "goal: what to find out, in a few full sentences. The assistants see nothing but this, so put in every fact from the "
+    "conversation that they need. Leave out passwords, keys, names of people, addresses and anything else private. Empty when ask is false.")
+
+
+class Asking(Exception):
+    """Brain wants the other assistants' help first. It holds what _talk needs, and is raised so that Brain is unloaded."""
+
+
+def _talker() -> list[str] | None:
+    """[Python, program] that holds conversations with the other assistants, or None when there is none on this PC."""
+    try:
+        spec = json.loads((root() / "conversations.json").read_text(encoding="utf-8"))
+        found = [spec.get("python") or sys.executable, spec["program"]]
+        return found if all(Path(part).is_absolute() and Path(part).is_file() for part in found) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def talk_time() -> int:
+    """Seconds that an answer may take longer because Brain can ask others."""
+    return TALK_WITHIN + FREE_AFTER_TALK if _talker() else 0
+
+
+def _wish(engine, prompt: str) -> dict | None:
+    """What Brain wants to ask and whom, or None. It decides without the attached files: sending those needs the owner's permission."""
+    prompt = re.sub(r"(<file [^>]*>\n).*?(\n</file>)", r"\1[not shown here, and never sent to anyone]\2", prompt, flags=re.S)
+    schema = {"type": "object", "additionalProperties": False, "required": ["ask", "to", "goal"], "properties": {
+        "ask": {"type": "boolean"}, "to": {"type": "string", "enum": ["any", *HELPERS]}, "goal": {"type": "string"}}}
+    reply = engine.chat([{"role": "system", "content": WISH}, {"role": "user", "content": prompt}], json_schema=schema, max_tokens=900)
+    try:
+        wish = json.loads(reply["content"])
+        goal = wish["goal"].strip().encode()[:2400].decode(errors="ignore")
+        return {"goal": goal, **({"to": wish["to"]} if wish["to"] in HELPERS else {})} if wish["ask"] is True and goal else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _talk(wish: dict) -> tuple[str, str]:
+    """(the answer, "") from a conversation with the other assistants, or ("", why there is none). Brain must be unloaded: the
+    program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
+    asked, last, why = [], "", "no conclusion"
+    python, program = _talker() or ("", "")
+    with tempfile.TemporaryDirectory(prefix="brain-talk-", ignore_cleanup_errors=True) as folder:
+        order = Path(folder) / "talk.json"
+        order.write_text(json.dumps({"key": "studio-" + secrets.token_hex(8), "background": "Asked by Local Brain from an Aesop Studio chat.",
+                                     "minutes": TALK_MINUTES, "wait": 3, **wish}), encoding="utf-8")
+        try:
+            talk = subprocess.Popen([python, "-I", "-B", "-X", "utf8", program, "brain", "run", str(order)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            return "", "its program did not start"
+        late = threading.Timer(TALK_WITHIN, talk.kill)
+        late.start()
+        try:
+            for line in talk.stdout:
+                try:
+                    said = json.loads(line)
+                    event, name = said["event"], HELPERS.get(said.get("to"), "another assistant")
+                    if event == "asking":
+                        print(f"Brain asks {name}: {said['question']}\n", flush=True)
+                    elif event == "answer":
+                        who = f"{name} ({ {'chat': 'its open chat', 'program': 'its own program'}.get(said['by'], 'by API') })"
+                        print(f"{who} answered.\n", flush=True)
+                        asked += [who] if who not in asked else []
+                    elif event == "no_answer":
+                        print(f"{name} did not answer.\n", flush=True)
+                    elif event == "done":
+                        last = said["conclusion"].strip()
+                    elif event == "stopped":
+                        why = str(said["reason"])[:200]
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue  # a line that is none of ours
+            code = talk.wait(30)
+        except subprocess.TimeoutExpired:
+            code = None
+        finally:
+            why = why if late.is_alive() else "it took too long"
+            late.cancel()
+            talk.kill()
+            talk.wait()
+            talk.stdout.close()
+    if code == 0 and last and asked:
+        return f"{last}\n\n[Brain asked {' and '.join(filter(None, [', '.join(asked[:-1]), asked[-1]]))} before answering.]", ""
+    return "", why
+
+
+def _answer(prompt: str) -> str:
+    try:
+        # Only a chat with the owner has this mark. Studio's own requests, such as a roundtable turn or a review, wait minutes at most.
+        return _chat(prompt, may_ask="[user]\n" in prompt and _talker() is not None)
+    except Asking as asking:
+        wish = asking.args[0]
+    text, why = _talk(wish)
+    os.environ.setdefault("AESOP_LOCAL_BRAIN_WAIT_S", str(FREE_AFTER_TALK))
+    return text or _chat(prompt) + ALONE.format(why)
 
 
 def _shown(prompt: str) -> str:
@@ -1203,8 +1321,9 @@ def start_when_free(engine) -> float:
         time.sleep(min(2, max(0.1, deadline - time.monotonic())))
 
 
-def _chat(prompt: str, began: float | None = None) -> str:
-    """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all."""
+def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str:
+    """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all.
+    With may_ask it raises Asking, once Brain is unloaded, when Brain wants to ask the other assistants first."""
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.engine import DualGpuBrainEngine
     engine = DualGpuBrainEngine(provider="lb-brain")
@@ -1223,6 +1342,8 @@ def _chat(prompt: str, began: float | None = None) -> str:
     try:
         try:
             kind = "other" if missing else _kind(engine, prompt)  # nothing here to run or test
+            if may_ask and not missing and (kind == "other" or ASKS_HELPERS.search(prompt.rsplit("[user]\n", 1)[-1])) and (wish := _wish(engine, prompt)):
+                raise Asking(wish)
             if kind in ("compute", "puzzle") and _traces(prompt):
                 kind = "trace"
             how = KINDS.get(kind, "run")
@@ -1374,7 +1495,7 @@ def main() -> int:
         if sys.argv[1] == "overview":
             print(json.dumps(_overview()), flush=True)
         else:
-            text = _chat(sys.stdin.read())
+            text = _answer(sys.stdin.read())
             print(text, flush=True)
             Path(sys.argv[2]).write_text(text, encoding="utf-8")
         return 0
