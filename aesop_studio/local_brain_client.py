@@ -338,7 +338,8 @@ def _kind(engine, prompt: str) -> str:
 ASKS_HELPERS = re.compile(r"\b(?:codex|antigravity|gemini|claude|chatgpt|second opinion|other (?:models?|assistants?|agents?|ais?))\b", re.I)
 WISH = (
     "Decide whether to ask the owner's other AI assistants before you answer the latest user message. Do not answer it. Reply with JSON.\n"
-    "You have no internet and your knowledge is old; the others can look things up. They take minutes, so ask them when it is worth that.\n"
+    "You have no internet and your knowledge is old; the others can look things up. They take minutes and have usage limits, so "
+    "ask only when it would really improve the answer.\n"
     "ask: true when the owner tells you to ask, consult or check with another assistant or wants a second opinion. Also true when a "
     "right answer depends on something that changes or that you may have wrong: the newest version of anything, how a certain product, "
     "program, device or service behaves now, prices, laws, news, the meaning of a rare error message, or which of several products is "
@@ -391,7 +392,7 @@ def _talk(wish: dict) -> tuple[str, str, str]:
     """A conversation with the other assistants: (Brain's conclusion, a note that says who was asked, ""). When it broke off, the first is
     empty and the last holds what they had said by then, or "" when nobody answered, and then the note is why. Brain must be
     unloaded: the program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
-    asked, did, heard, question, last, why = [], [], [], "", "", "no conclusion"
+    asked, did, silent, heard, question, last, why = [], [], [], [], "", "", "no conclusion"
     python, program = _talker() or ("", "")
     with tempfile.TemporaryDirectory(prefix="brain-talk-", ignore_cleanup_errors=True) as folder:
         order = Path(folder) / "talk.json"
@@ -426,6 +427,7 @@ def _talk(wish: dict) -> tuple[str, str, str]:
                         heard += [f"Brain asked {name}: {question}\n{name} answered: {said['text']}"]
                     elif event == "no_answer":
                         print(f"{name} did not answer.\n", flush=True)
+                        silent += [name] if name not in silent else []
                     elif event == "doing":  # the program may let Brain use tools on this PC; the owner sees each step
                         what = str(said["what"])[:40]
                         print(f"Brain does: {what} {str(said.get('on') or '')[:200]}".rstrip() + "\n", flush=True)
@@ -443,8 +445,11 @@ def _talk(wish: dict) -> tuple[str, str, str]:
             talk.kill()
             talk.wait()
     steps = [f"asked {_listed(asked)}"] * bool(asked) + [f"used its tools on this PC ({_listed(did)})"] * bool(did)
-    if steps and (heard or code == 0 and last):
-        return last if code == 0 else "", f"\n\n[Brain {' and '.join(steps)} before answering.]", "\n\n".join(heard)
+    if heard or code == 0 and last:
+        note = f"Brain {' and '.join(steps)} before answering." if steps else "Brain answered this by itself."
+        if silent and not asked:
+            note += f" {_listed(silent)} did not answer."
+        return last if code == 0 else "", f"\n\n[{note}]", "\n\n".join(heard)
     return "", why, ""
 
 

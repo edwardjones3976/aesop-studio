@@ -1005,7 +1005,7 @@ class LocalBrain(unittest.TestCase):
             self.assertEqual(self.ask("[user]\nask Claude", FAKE_WISH=wish)[1], ["sort", "wish"], wish)
         again = ["sort", "wish", "stop", "talk", "lb-brain", "start", "sort"]
         for why, lines, code in (("no money left", [{"event": "stopped", "reason": "no money left"}], 1),
-                                 ("no conclusion", [{"event": "done", "conclusion": "nobody answered"}], 0)):
+                                 ("no conclusion", [{"event": "done", "conclusion": " "}], 0)):
             self.talker(*lines, code=code)
             answer, log = self.ask("[user]\nask Claude", FAKE_WISH=self.WISH)
             self.assertEqual(log, again)
@@ -1030,6 +1030,14 @@ class LocalBrain(unittest.TestCase):
             (self.brain / "holder.json").unlink()
         self.talker(stopped, code=1)
         self.assertIn("did not work (The local model was stopped), so", self.ask("[user]\nAsk Codex.", FAKE_WISH=self.WISH)[0])
+
+    def test_brain_may_end_a_talk_without_an_answer_from_anyone(self):
+        silent, done = {"event": "no_answer", "to": "codex", "reason": "limit"}, {"event": "done", "conclusion": "B."}
+        for lines, note in (([done], "answered this by itself.]"), ([silent, done], "by itself. Codex did not answer.]")):
+            self.talker(*lines)
+            out = self.tmp / "answer.txt"
+            self.assertEqual(self.run_client("chat", str(out), prompt="[user]\nAsk Codex.", FAKE_WISH=self.WISH).returncode, 0)
+            self.assertTrue(out.read_text(encoding="utf-8").endswith(note), lines)
 
     def test_the_owner_sees_what_brain_does_on_the_pc_during_a_talk(self):
         read, write = ({"event": "doing", "what": what, "on": "notes.txt"} for what in ("READ", "WRITE"))
