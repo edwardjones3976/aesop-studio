@@ -891,7 +891,13 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", r"/api/tasks/(\w+)/review")
     def task_review_again(self, sess, tid):
         self._task(tid)
-        self.json(team.retry(self.app.store, self.app.sup, self.app.svc, tid, self.body().get("reviewer")), 202)
+        b = self.body()
+        self.json(team.retry(self.app.store, self.app.sup, self.app.svc, tid, b.get("reviewer"), bool(b.get("continue"))), 202)
+
+    @route("POST", r"/api/tasks/(\w+)/review/stop")
+    def task_review_stop(self, sess, tid):
+        self._task(tid)
+        self.json(team.stop(self.app.store, self.app.sup, tid), 202)
 
     @route("POST", r"/api/tasks/(\w+)/tests")
     def task_tests(self, sess, tid):

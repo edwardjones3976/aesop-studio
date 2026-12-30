@@ -184,8 +184,11 @@ _T = {
                              f"({d.get('state', '').lower()}, {d.get('provider_wait_s', '?')}s)",
     "chat_redo": lambda d: ("Message edited and resent" if d.get("edited") else "Answer retried")
                            + f" with {providers.display_name(d.get('provider', ''))}",
-    "team_review": lambda d: f"{providers.display_name(d.get('reviewer', ''))} reviewed a build: "
-                             f"{d.get('verdict') or d.get('state', '').lower()}",
+    "team_review": lambda d: (f"{providers.display_name(d.get('reviewer', ''))} reviewed a build: {d.get('verdict')}"
+                              + (" (not confirmed: it is often wrong about code)" if d.get("reviewer") == "local-brain" else "")
+                              if d.get("verdict") else
+                              f"{providers.display_name(d.get('reviewer', ''))} did not review a build")
+                             + (f" ({d['note']})" if d.get("note") else ""),
     "build_tests": lambda d: f"Tests after build: {d.get('state', '').lower()}"
                              + (f" — {d.get('summary')}" if d.get("summary") else ""),
     "roundtable_finished": lambda d: f"Roundtable {d.get('status', '').lower()} "
