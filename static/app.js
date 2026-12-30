@@ -3292,6 +3292,8 @@ function showTask(tid, el, openTask, rv) {
 
 // ---------- build + review (two AIs working together; the owner decides every next step) ----------
 const RV_LABEL = { approve: ["Approved", "ok"], changes: ["Changes requested", "warn"], unclear: ["Review not structured", "info"] };
+const UNSURE_LABEL = { approve: ["Nothing found, not confirmed", "info"], changes: ["Possible problems, not confirmed", "info"] };  // a small model's opinion is no verdict
+const reviewLabel = (r) => (r.often_wrong && UNSURE_LABEL[r.verdict]) || RV_LABEL[r.verdict] || RV_LABEL.unclear;
 function reviewPanel(tid, box, openTask, rv) {
   let timer = null; let sig = "";
   const stop = () => { clearTimeout(timer); timer = null; };
@@ -3325,6 +3327,10 @@ function reviewPanel(tid, box, openTask, rv) {
       h("div", { class: "row" }, icon(ok ? "check" : bad ? "alert" : "terminal", "sm"), h("span", {}, line), again),
       x.output ? h("details", {}, h("summary", {}, "Test output"), h("pre", { class: "out" }, x.output)) : null);
   };
+  const earlier = (r) => (r.earlier || []).length ? h("details", {}, h("summary", {}, `Earlier reviews (${r.earlier.length})`),
+    h("ul", {}, ...r.earlier.slice().reverse().map((x) => h("li", { class: "faint" },
+      `${routeName(x.reviewer)}${x.ended ? ", " + new Date(x.ended * 1000).toLocaleString() : ""}: `
+      + [x.state === "DONE" ? (x.note ? "Review incomplete" : reviewLabel(x)[0]) : x.state === "BLOCKED" ? "Not sent" : x.state === "SKIPPED" ? "Skipped" : "Failed", x.note || x.summary].filter(Boolean).join(". "))))) : null;
   const draw = (r, t) => {
     const who = r.reviewer ? routeName(r.reviewer) : "The reviewer";
     const head = h("div", { class: "rvhead" }, icon("users"), h("h4", {}, "Second opinion"), r.round > 1 ? h("span", { class: "faint" }, `round ${r.round} of ${(rv && rv.max_rounds) || 3}`) : null);
@@ -3341,7 +3347,17 @@ function reviewPanel(tid, box, openTask, rv) {
     }
     box.hidden = false;
     if (r.state === "WAITING_FOR_BUILD") { put(head, tv, h("p", { class: "muted" }, done ? `${who} is about to review…` : `${who} reviews the change as soon as the build finishes.`)); return; }
-    if (r.state === "REVIEWING") { put(head, tv, h("p", { class: "muted" }, `${who} is reviewing the change (${r.change_kind || "changes"}, ${Number(r.change_chars || 0).toLocaleString()} chars)…`)); return; }
+    if (r.state === "REVIEWING") {
+      const where = r.parts > 1 ? (r.parts_done < r.parts ? ` Part ${r.parts_done + 1} of ${r.parts}.` : " Last look at the whole change.") : "";
+      put(head, tv, h("p", { class: "muted" }, `${who} is reviewing the change (${r.change_kind || "changes"}, ${Number(r.change_chars || 0).toLocaleString()} chars)…${where}`),
+        h("div", { class: "row" }, abtn("Stop review", async () => {
+          try { await api("POST", `/api/tasks/${tid}/review/stop`); sig = ""; setTimeout(tick, 800); } catch (e) { banner(e.message, "bad"); }
+        }, "ghost sm", "x")));
+      return;
+    }
+    const goOn = () => abtn("Continue review", async () => {
+      try { await api("POST", `/api/tasks/${tid}/review`, { continue: true }); sig = ""; tick(); } catch (e) { banner(e.message, "bad"); }
+    }, "sm", "eye");
     if (r.state !== "DONE") {
       const sel = reviewerPick(r.reviewer);
       const fix = r.state === "BLOCKED" ? abtn(`Allow files to ${who}`, async () => {
@@ -3351,15 +3367,17 @@ function reviewPanel(tid, box, openTask, rv) {
         await api("POST", `/api/tasks/${tid}/review`, { reviewer: r.reviewer }); sig = ""; tick();
       }, "sm") : null;
       put(head, tv, h("div", { class: "note " + (r.state === "SKIPPED" ? "" : "bad") }, icon(r.state === "SKIPPED" ? "info" : "alert"), h("span", {}, r.note || r.state.toLowerCase())),
-        h("div", { class: "row" }, fix, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null));
+        h("div", { class: "row" }, fix, r.can_continue ? goOn() : null, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null), earlier(r));
       return;
     }
-    const [lbl, tone_] = RV_LABEL[r.verdict] || RV_LABEL.unclear;
+    const partial = r.verdict === "unclear" && (r.note || (r.left_out || []).length);
+    const [lbl, tone_] = partial ? ["Review incomplete", "warn"] : reviewLabel(r);
     const checks = (r.issues || []).map((it, n) => {
-      const cb = h("input", { type: "checkbox", id: `rvi-${tid}-${n}` }); cb.checked = it.severity !== "low";
+      const cb = h("input", { type: "checkbox", id: `rvi-${tid}-${n}` }); cb.checked = it.picked ?? it.severity !== "low";
       return { cb, li: h("li", { class: "rvissue sev-" + it.severity }, h("label", { for: `rvi-${tid}-${n}` }, cb,
         h("span", { class: "rvsev" }, it.severity),
-        h("span", {}, h("strong", {}, `${it.file || "general"}${it.line ? ":" + it.line : ""} `), it.problem, it.fix ? h("span", { class: "faint" }, ` — fix: ${it.fix}`) : null))) };
+        h("span", {}, h("strong", {}, `${it.file || "general"}${it.line ? ":" + it.line : ""} `), it.problem, it.fix ? h("span", { class: "faint" }, ` — fix: ${it.fix}`) : null,
+          it.shown === false ? h("span", { class: "faint" }, it.removed ? " (about a line that this change removed, so not ticked)" : " (not tied to a line of the change, so not ticked)") : null))) };
     });
     const note = h("textarea", { rows: "2", placeholder: "Anything to add for the builder (optional)", "aria-label": "Note for the builder" });
     const builder = t ? routeName(t.provider) : "the builder";
@@ -3375,17 +3393,28 @@ function reviewPanel(tid, box, openTask, rv) {
     }, "sm", "check");
     acceptBtn.disabled = !!r.accepted_at;
     const resel = r.accepted_at ? null : reviewerPick(r.reviewer);
-    const reviewText = () => [`${lbl} by ${who}`, r.summary, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
+    const some = (l) => l.slice(0, 8).join(", ") + (l.length > 8 ? ` and ${l.length - 8} more` : "");
+    const gaps = [
+      r.often_wrong ? `${who} is a small model on this PC and is often wrong about code. Treat its findings as questions, not facts: none is ticked, so tick only what you have checked, or ask another reviewer too.` : "",
+      r.note ? `This review is not finished: ${who} did ${r.parts_done} of ${r.parts} parts${r.parts > 1 && r.parts_done === r.parts ? ", but not the last look at the whole change" : ""}. Reason: ${r.note}. Finished parts are kept.` : "",
+      (r.left_out || []).length ? `Studio could not give these files to ${who}, so check them yourself: ${some(r.left_out)}.` : "",
+      r.task_cut ? `Your task is ${r.task_cut[1].toLocaleString()} characters long, and ${who} could only be shown the first ${r.task_cut[0].toLocaleString()}.` : "",
+      (r.named_only || []).length ? `Named to the reviewer without their contents: ${some(r.named_only)}.` : ""].filter(Boolean);
+    const said = `What ${who} wrote, not confirmed`;
+    const reviewText = () => [`${lbl} by ${who}`, r.often_wrong && r.summary ? `${said}: ${r.summary}` : r.summary, ...gaps, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
+    const summary = h("div", {}, ...String(r.summary || "").split("\n").filter(Boolean).map((l) => h("p", {}, l)));
     put(head, tv,
       h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`), copyBtn(reviewText, "review")),
-      r.summary ? h("p", {}, r.summary) : null,
+      r.often_wrong ? null : summary,
+      ...gaps.map((g) => h("p", { class: "faint" }, g)),
+      r.often_wrong && r.summary ? h("details", {}, h("summary", {}, said), summary) : null,
       checks.length ? h("ul", { class: "rvissues" }, ...checks.map((c) => c.li)) : h("p", { class: "muted" }, "No issues listed."),
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
       !r.fix_task && !last && r.verdict !== "approve" ? note : null,
-      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
+      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, r.can_continue && !r.accepted_at ? goOn() : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
         r.saved ? h("span", { class: "faint" }, r.saved.state === "SAVED"
           ? `Saved ${r.saved.files} file${r.saved.files === 1 ? "" : "s"} on this PC, branch ${r.saved.branch} (${r.saved.commit.slice(0, 7)}). Nothing was uploaded.` : `Accepted: ${r.saved.note}.`) : null,
-        last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null));
+        last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null), earlier(r));
   };
   tick();
 }

@@ -90,6 +90,9 @@ class DualGpuBrainEngine:
                 log("wish")
                 LOG.with_name("wish.txt").write_text(text, encoding="utf-8")
                 return {"content": os.environ.get("FAKE_WISH", '{"ask": false, "to": "any", "goal": ""}')}
+            if "verdict" in json_schema["properties"]:
+                log("review")
+                return {"content": json.dumps({"verdict": "approve", "summary": "ok", "issues": []}), "finish_reason": "stop"}
             log("write")
             LOG.with_name("told.txt").write_text(messages[0]["content"], encoding="utf-8")
             LOG.with_name("asked.txt").write_text(text, encoding="utf-8")
@@ -169,6 +172,16 @@ class LocalBrain(unittest.TestCase):
         self.assertIn("too long for Local Brain", proc.stderr)
         self.assertEqual(self.log()[-2:], ["start", "stop"])
         self.assertFalse(out.exists())
+
+    def test_a_second_opinion_is_read_and_never_sorted_or_run(self):
+        from aesop_studio import team
+        prompt = team._frame({"name": "P"}, {"provider": "codex", "prompt": "Fix `saveRoom`, count the lines"}, "x = 1", 12_000)
+        answer, log = self.ask(prompt, FAKE_KIND="code")
+        self.assertEqual(team._parse(answer)["verdict"], "approve")
+        self.assertEqual(log, ["review"])
+        proc = self.run_client("chat", str(self.tmp / "a.txt"), prompt=prompt, FAKE_LONG="1")
+        self.assertIn("too long for Local Brain", proc.stderr)
+        self.assertEqual(self.log()[-1], "stop")
 
     def ask(self, prompt, **env):
         """(answer, what happened) for one question."""

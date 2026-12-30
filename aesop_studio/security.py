@@ -9,7 +9,9 @@ import os
 import re
 import socket
 import stat
+import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -52,9 +54,10 @@ _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _PEM_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 
 
-def redact(text: str) -> str:
+def redact(text: str, keep_lines: bool = False) -> str:
+    """keep_lines leaves an empty line for each one a key took up, so that the lines after it keep their numbers."""
     for p in _SECRET_PATTERNS:
-        text = p.sub("[REDACTED]", text)
+        text = p.sub((lambda m: "[REDACTED]" + "\n" * m[0].count("\n")) if keep_lines else "[REDACTED]", text)
     return _URL_USERINFO.sub(r"\1[REDACTED]@", text)
 
 
@@ -455,3 +458,11 @@ def safe_fetch(url: str, allow_hosts: set[str] | None = None, max_redirects: int
             charset = m.group(1)
         return url, ctype, body.decode(charset, errors="replace")
     raise FetchError("too many redirects")
+
+
+def log(text: str) -> None:
+    """One dated line in the server log, without secrets. A full disk or a missing log never stops the work."""
+    try:
+        sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(redact(text).split()) + "\n")
+    except (OSError, ValueError, AttributeError):
+        pass

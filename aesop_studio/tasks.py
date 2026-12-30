@@ -15,6 +15,7 @@ import codecs
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -24,7 +25,7 @@ import time
 from pathlib import Path
 
 from . import ledger, openai_api, perplexity_api, providers, winjob
-from .security import redact, validate_root
+from .security import log, redact, validate_root
 from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
@@ -199,6 +200,10 @@ TRANSIENT_MARKERS = ("429", "rate limit", "rate_limit", "overloaded", "503", "50
 AGENT_ACK_STATEMENT = ("Agent tasks run the provider's official CLI as your Windows user. The project folder is its "
                        "working directory, not a sandbox: it can read files outside the folder that you can read. "
                        "Studio records the files it changed inside the folder.")
+
+
+# No command line can hold a null character, and no pipe or database half a character; one of them fails the whole prompt.
+_UNSENDABLE = re.compile("[\0\ud800-\udfff]")
 
 
 def _is_link(path: str) -> bool:
@@ -386,6 +391,8 @@ class Supervisor:
         if lid:
             ledger.settle(self.store, lid, billed)
         self._set(tid, state, ended=time.time(), **fields)
+        if state not in ("COMPLETED", "CANCELLED"):  # the page's request was answered long ago, so nothing else says it
+            log(f"task {tid} ({(self.get(tid) or {}).get('provider')}) ended {state}: {str(fields.get('error') or '')[:300]}")
 
     def final(self, task_id: str) -> dict | None:
         """The task that finally answers a request: follows an automatic transient-error retry (at most 2 hops)."""
@@ -503,6 +510,7 @@ class Supervisor:
             saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
             if not saved or Path(saved["root"]) != root:
                 raise PermissionError("This workspace does not match the project")
+        prompt = _UNSENDABLE.sub("\ufffd", prompt)
         route = providers.recheck_sign_in(self.store, route_id)
         tid = new_id("task")
         now = time.time()
