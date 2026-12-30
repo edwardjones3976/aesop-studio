@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 from ctypes import wintypes
 
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 JobObjectExtendedLimitInformation = 9
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
+PROCESS_SUSPEND_RESUME = 0x0800
+CREATE_SUSPENDED = 0x0004
 
 
 class _IO(ctypes.Structure):
@@ -44,6 +47,9 @@ if os.name == "nt":
     _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _nt = ctypes.WinDLL("ntdll")
+    _nt.NtResumeProcess.restype = ctypes.c_long
+    _nt.NtResumeProcess.argtypes = (wintypes.HANDLE,)
     _k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
 
 
@@ -104,6 +110,32 @@ def contain(pid: int):
         _k32.CloseHandle(job)
         return None
     return job
+
+
+def start(argv: list[str], creationflags: int = 0, **more):
+    """(process, job). On Windows it runs nothing before it is in its job, so nothing that it starts can stay outside."""
+    if os.name != "nt":
+        return subprocess.Popen(argv, creationflags=creationflags, **more), None
+    p = subprocess.Popen(argv, creationflags=creationflags | CREATE_SUSPENDED, **more)
+    job = contain(p.pid)
+    if not _resume(p.pid):
+        p.kill()
+        p.wait()
+        if p.stdout:
+            p.stdout.close()
+        close(job)
+        raise OSError("Windows did not let the new process run")
+    return p, job
+
+
+def _resume(pid: int) -> bool:
+    handle = _k32.OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
+    if not handle:
+        return False
+    try:
+        return _nt.NtResumeProcess(handle) >= 0  # an NTSTATUS: negative is an error
+    finally:
+        _k32.CloseHandle(handle)
 
 
 def terminate(job) -> bool:

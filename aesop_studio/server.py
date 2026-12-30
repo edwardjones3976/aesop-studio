@@ -907,6 +907,11 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=team.run_tests, args=(self.app.store, self.app.sup, self.app.svc, tid), daemon=True).start()
         self.json({"started": True}, 202)
 
+    @route("POST", r"/api/tasks/(\w+)/tests/stop")
+    def task_tests_stop(self, sess, tid):
+        self._task(tid)
+        self.json(team.stop_tests(self.app.store, tid), 202)
+
     @route("POST", r"/api/tasks/(\w+)/fixes")
     def task_fixes(self, sess, tid):
         self._task(tid)
