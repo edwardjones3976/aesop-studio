@@ -867,6 +867,14 @@ class TestLongReviews(unittest.TestCase):
                              [(8, True, picked[0]), (5, False, False)])
             self.assertEqual(r["often_wrong"], rid == "local-brain")
 
+    def test_alike_issues_about_different_lines_are_both_kept(self):
+        code = "def mean(x, count):\n    return sum(x) / count\n\ndef offset(count):\n    return count + 1\n"
+        issues = [{"file": "m.py", "line": None, "severity": "high", "fix": "", "quote": q, "problem": p} for q, p in (
+            ("return sum(x) / count", "The mean calculation divides by zero when count is zero"),
+            ("return count + 1", "The offset calculation adds one too many when count is zero"))]
+        r = team._merge([{"verdict": "changes", "summary": "", "issues": issues}], None, True, files=[("m.py", code)])
+        self.assertEqual([i["line"] for i in r["issues"]], [2, 5])
+
     def test_the_same_issue_in_other_words_is_listed_once(self):
         def issue(problem, **more):
             return {"file": "native.rs", "line": None, "severity": "high", "problem": problem, "fix": "", "quote": "", **more}
