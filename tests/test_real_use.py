@@ -322,10 +322,11 @@ class TestProjects(Base):
     @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
     def test_what_a_program_starts_at_once_ends_with_it(self):
         """Its job is made slowly here. A program that was already running would have started its child outside of it."""
-        code = ("import subprocess, sys, time\n"
+        pid_file = (self.root / "pid.txt").as_posix()
+        code = ("import os, subprocess, sys, time\n"
                 "subprocess.Popen([sys.executable, '-c', \"import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(90)\"], "
                 "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x200)\n"
-                "time.sleep(1.5)\n") % str(self.root / "pid.txt")
+                "while not (os.path.exists(%r) and os.path.getsize(%r)): time.sleep(0.05)\n") % (pid_file, pid_file, pid_file)
         self.write("test_starts.py", code + "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
         real = testrun.winjob.contain
         ways = {"task": lambda: self.run_child(code)["state"], "test run": lambda: testrun.run(str(self.root))["state"],
