@@ -185,6 +185,7 @@ _T = {
     "chat_redo": lambda d: ("Message edited and resent" if d.get("edited") else "Answer retried")
                            + f" with {providers.display_name(d.get('provider', ''))}",
     "team_review": lambda d: (f"{providers.display_name(d.get('reviewer', ''))} reviewed a build: {d.get('verdict')}"
+                              + (" (not confirmed: it is often wrong about code)" if d.get("reviewer") == "local-brain" else "")
                               if d.get("verdict") else
                               f"{providers.display_name(d.get('reviewer', ''))} did not review a build")
                              + (f" ({d['note']})" if d.get("note") else ""),

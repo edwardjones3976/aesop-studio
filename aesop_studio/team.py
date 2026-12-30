@@ -745,7 +745,7 @@ def retry(store, sup, svc, build_tid: str, reviewer: str | None = None, go_on: b
         watch(store, sup, svc, build_tid)
         return rec
     if rec.get("state") in ("DONE", "FAILED", "BLOCKED", "SKIPPED") and rec.get("reviewer"):
-        past = {k: rec.get(k) for k in ("reviewer", "state", "verdict", "note", "summary", "ended")}
+        past = {k: rec.get(k) for k in ("reviewer", "state", "verdict", "note", "summary", "ended", "often_wrong")}
         rec["earlier"] = [*(rec.get("earlier") or []), past][-20:]
     if rec.get("state") == "DONE":  # the files may have changed since, so the old test result no longer counts
         rec["tests"] = {"state": "WAITING"}

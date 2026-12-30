@@ -3292,6 +3292,8 @@ function showTask(tid, el, openTask, rv) {
 
 // ---------- build + review (two AIs working together; the owner decides every next step) ----------
 const RV_LABEL = { approve: ["Approved", "ok"], changes: ["Changes requested", "warn"], unclear: ["Review not structured", "info"] };
+const UNSURE_LABEL = { approve: ["Nothing found, not confirmed", "info"], changes: ["Possible problems, not confirmed", "info"] };  // a small model's opinion is no verdict
+const reviewLabel = (r) => (r.often_wrong && UNSURE_LABEL[r.verdict]) || RV_LABEL[r.verdict] || RV_LABEL.unclear;
 function reviewPanel(tid, box, openTask, rv) {
   let timer = null; let sig = "";
   const stop = () => { clearTimeout(timer); timer = null; };
@@ -3328,7 +3330,7 @@ function reviewPanel(tid, box, openTask, rv) {
   const earlier = (r) => (r.earlier || []).length ? h("details", {}, h("summary", {}, `Earlier reviews (${r.earlier.length})`),
     h("ul", {}, ...r.earlier.slice().reverse().map((x) => h("li", { class: "faint" },
       `${routeName(x.reviewer)}${x.ended ? ", " + new Date(x.ended * 1000).toLocaleString() : ""}: `
-      + [x.state === "DONE" ? (x.note ? "Review incomplete" : (RV_LABEL[x.verdict] || RV_LABEL.unclear)[0]) : x.state === "BLOCKED" ? "Not sent" : x.state === "SKIPPED" ? "Skipped" : "Failed", x.note || x.summary].filter(Boolean).join(". "))))) : null;
+      + [x.state === "DONE" ? (x.note ? "Review incomplete" : reviewLabel(x)[0]) : x.state === "BLOCKED" ? "Not sent" : x.state === "SKIPPED" ? "Skipped" : "Failed", x.note || x.summary].filter(Boolean).join(". "))))) : null;
   const draw = (r, t) => {
     const who = r.reviewer ? routeName(r.reviewer) : "The reviewer";
     const head = h("div", { class: "rvhead" }, icon("users"), h("h4", {}, "Second opinion"), r.round > 1 ? h("span", { class: "faint" }, `round ${r.round} of ${(rv && rv.max_rounds) || 3}`) : null);
@@ -3366,7 +3368,7 @@ function reviewPanel(tid, box, openTask, rv) {
       return;
     }
     const partial = r.verdict === "unclear" && (r.note || (r.left_out || []).length);
-    const [lbl, tone_] = partial ? ["Review incomplete", "warn"] : r.often_wrong && r.verdict === "changes" ? ["Possible problems, not confirmed", "info"] : RV_LABEL[r.verdict] || RV_LABEL.unclear;
+    const [lbl, tone_] = partial ? ["Review incomplete", "warn"] : reviewLabel(r);
     const checks = (r.issues || []).map((it, n) => {
       const cb = h("input", { type: "checkbox", id: `rvi-${tid}-${n}` }); cb.checked = it.picked ?? it.severity !== "low";
       return { cb, li: h("li", { class: "rvissue sev-" + it.severity }, h("label", { for: `rvi-${tid}-${n}` }, cb,
@@ -3395,11 +3397,14 @@ function reviewPanel(tid, box, openTask, rv) {
       (r.left_out || []).length ? `Studio could not give these files to ${who}, so check them yourself: ${some(r.left_out)}.` : "",
       r.task_cut ? `Your task is ${r.task_cut[1].toLocaleString()} characters long, and ${who} could only be shown the first ${r.task_cut[0].toLocaleString()}.` : "",
       (r.named_only || []).length ? `Named to the reviewer without their contents: ${some(r.named_only)}.` : ""].filter(Boolean);
-    const reviewText = () => [`${lbl} by ${who}`, r.summary, ...gaps, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
+    const said = `What ${who} wrote, not confirmed`;
+    const reviewText = () => [`${lbl} by ${who}`, r.often_wrong && r.summary ? `${said}: ${r.summary}` : r.summary, ...gaps, ...(r.issues || []).map((it) => `- [${it.severity}] ${it.file || "general"}${it.line ? ":" + it.line : ""}: ${it.problem}${it.fix ? ` Fix: ${it.fix}` : ""}`)].filter(Boolean).join("\n");
+    const summary = h("div", {}, ...String(r.summary || "").split("\n").filter(Boolean).map((l) => h("p", {}, l)));
     put(head, tv,
       h("div", { class: "rvverdict" }, h("span", { class: "pill " + tone_ }, lbl), h("span", { class: "faint" }, `by ${who}`), copyBtn(reviewText, "review")),
-      ...String(r.summary || "").split("\n").filter(Boolean).map((l) => h("p", {}, l)),
+      r.often_wrong ? null : summary,
       ...gaps.map((g) => h("p", { class: "faint" }, g)),
+      r.often_wrong && r.summary ? h("details", {}, h("summary", {}, said), summary) : null,
       checks.length ? h("ul", { class: "rvissues" }, ...checks.map((c) => c.li)) : h("p", { class: "muted" }, "No issues listed."),
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
       !r.fix_task && !last && r.verdict !== "approve" ? note : null,
