@@ -1181,7 +1181,12 @@ class LocalBrain(unittest.TestCase):
         self.assertEqual([Path(p).name for p, _ in got], ["rules.txt", "_x_rules.txt"])
         self.assertFalse(Path(got[0][0]).exists())  # gone with the talk
         goal = json.loads((self.brain / "order.txt").read_text(encoding="utf-8"))["goal"]
-        self.assertIn("Only the start of ../x/rules.txt fits", goal)
+        self.assertIn("Only the start of ../x/rules.txt fits. Change nothing that depends on what is missing", goal)
+        whole = '<file name="a.txt" sha256="1">\nx\n</file>\n\n'
+        for before, says in ((whole, False), ("[2 files attached: a.txt, b.txt. Not included (no room left for this provider): b.txt]\n\n" + whole, True)):
+            self.job("Update C:\\a.txt as they say.", before=before)
+            goal = json.loads((self.brain / "order.txt").read_text(encoding="utf-8"))["goal"]
+            self.assertEqual(("There was no room for b.txt. Change nothing" in goal, "Change nothing" in goal), (says, says))
         for question, before in (("Update C:\\a.txt as rules.txt says and ask Codex.", files), ("Update C:\\a.txt as it says.", files.replace("Alpha", "\u4e2d" * 5000))):
             self.job(question, before=before, FAKE_ANSWER="x")  # another assistant would see them, or they are too long
             self.assertEqual(json.loads((self.brain / "files.txt").read_text(encoding="utf-8")), [])
