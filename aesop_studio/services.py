@@ -82,8 +82,8 @@ CHAT_TIMEOUT = 900  # a hard question with files can take a CLI more than 5 minu
 
 def _chat_timeout(route: str) -> int:
     """Seconds for one answer; Stop ends it sooner. Local Brain keeps to a time of its own, and may first wait for
-    another job, which must not cost it answer time."""
-    return 300 + local_brain_client.WAIT_FOR_BRAIN if route == "local-brain" else CHAT_TIMEOUT
+    another job or ask other assistants, which must not cost it answer time."""
+    return 300 + local_brain_client.WAIT_FOR_BRAIN + local_brain_client.talk_time() if route == "local-brain" else CHAT_TIMEOUT
 
 
 def _cut(provider: str, text: str, room: int) -> str:
