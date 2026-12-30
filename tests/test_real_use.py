@@ -19,7 +19,7 @@ from unittest import mock
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import awake, local_builder, plan, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
+from aesop_studio import awake, local_builder, locks, plan, providers, roundtable_live, server, services, study, tasks, team, testrun  # noqa: E402
 from aesop_studio.security import extract  # noqa: E402
 from aesop_studio.server import _sendable, make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
@@ -709,6 +709,86 @@ class TestFullDisk(Base):
             t = self.run_child("for _ in range(4000): print('y' * 50)\nprint('the end')")
         self.assertEqual(t["state"], "COMPLETED", t["error"])
         self.assertTrue(json.loads(t["checkpoint"])["result"].strip().endswith("the end"))
+
+    def waits_without_keeping_others_out(self, work, *others):
+        """work, in the background on a full disk, waits; meanwhile the page is told at once, and `others` can go on."""
+        free, out = self.full(), []
+        worker = threading.Thread(target=self.store.background(lambda: out.append(work())), daemon=True)
+        worker.start()
+        time.sleep(0.4)
+        self.assertTrue(worker.is_alive(), "it did not wait")
+
+        def page():
+            try:
+                self.store.x("INSERT INTO kv(k,v) VALUES('page','1')")
+            except sqlite3.OperationalError as e:
+                out.append(str(e))
+            for lock in others:
+                with lock:
+                    out.append("free")
+        t = threading.Thread(target=page, daemon=True)
+        t.start()
+        t.join(5)
+        self.assertEqual(out, ["database or disk is full"] + ["free"] * len(others))
+        free()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        return out[-1]
+
+    def test_notes_about_a_model_wait_without_keeping_the_page_out(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES('routes',?)", (json.dumps({"cursor": {"state": "READY_INCLUDED"}}),))
+        rid = "antigravity"
+        self.waits_without_keeping_others_out(lambda: providers.record_model_success(self.store, rid, "m1"))
+        self.assertEqual(providers._model_state(self.store, rid)["model_in_use"], "m1")
+        self.waits_without_keeping_others_out(lambda: providers.record_model_quota(self.store, rid, "m1", 1, "429 quota reached"))
+        self.assertEqual([e["model"] for e in providers._model_state(self.store, rid)["models_exhausted"]], ["m1"])
+        self.waits_without_keeping_others_out(lambda: providers.mark_signed_out(self.store, "cursor"), providers._REFRESH_LOCK)
+        self.assertEqual(json.loads(self.store.one("SELECT v FROM kv WHERE k='routes'")["v"])["cursor"]["state"], "AUTH_REQUIRED")
+
+    def test_plan_steps_and_a_finished_study_wait_without_keeping_the_page_out(self):
+        self.waits_without_keeping_others_out(lambda: plan.add(self.store, self.pid, "first step"))
+        study.ensure_schema(self.store)
+        self.store.x("INSERT INTO studies(id,project_id,ref_id,ref_name,topic,provider,state,created) VALUES('s',?,'r','R','t','codex','RUNNING',1)",
+                     (self.pid,))
+        task = {"id": "t", "state": "COMPLETED", "checkpoint": json.dumps({"result": "text"})}
+        found = {"findings": [{"claim": "c", "evidence": "e", "limitation": ""}], "steps": ["first step", "second step"], "report": "r"}
+        with mock.patch.object(study, "parse", return_value=found):
+            ref = {"name": "R", "id": "r", "path": "p", "target": "p", "kind": "folder"}
+            self.waits_without_keeping_others_out(
+                lambda: study.finish(self.store, self.sup, self.svc, self.pid, "s", task, ref, "t", "codex"), study._finish_lock(self.pid))
+        self.assertEqual([i["content"] for i in plan.list_items(self.store, self.sup, self.pid)], ["first step", "second step"])
+        self.assertEqual(study.get(self.store, "s")["state"], "DONE")
+        self.assertEqual(self.store.one("SELECT COUNT(*) n FROM findings")["n"], 1)
+
+    def test_a_live_roundtable_waits_without_blocking_its_own_stop(self):
+        live = roundtable_live.Broker(self.store, self.sup)
+        s = {"state": {"a": {"state": "idle"}}}
+        with mock.patch.object(live, "_save") as save:
+            save.side_effect = lambda rt, **k: self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES('said',?)", (json.dumps(k),))
+            self.waits_without_keeping_others_out(lambda: live._set_speaker("rt", s, "a", state="working"), live.lock)
+        self.assertIn("working", self.store.one("SELECT v FROM kv WHERE k='said'")["v"])
+        self.waits_without_keeping_others_out(lambda: live._event("rt", "system", "hello"), live.lock)
+        self.assertEqual([e["content"] for e in live.events("rt")], ["hello"])
+
+    def test_nothing_waits_for_the_disk_while_it_holds_a_lock(self):
+        """The rule itself: whichever of Studio's locks is held, the fault comes back at once."""
+        for lock in (self.store.write_lock, locks.Lock(), locks.RLock(), locks.Condition()):
+            free, out = self.full(), []
+
+            def work():
+                try:
+                    with lock:
+                        self.store.x("INSERT INTO kv(k,v) VALUES('x','1')")
+                except sqlite3.OperationalError as e:
+                    out.append((str(e), locks.held()))
+            t = threading.Thread(target=self.store.background(work), daemon=True)
+            t.start()
+            t.join(5)
+            free()
+            self.assertEqual(out, [("database or disk is full", 0)])
+        for f in Path(locks.__file__).parent.glob("*.py"):  # and every lock is one that is counted
+            if f.name != "locks.py":
+                self.assertNotRegex(f.read_text(encoding="utf-8"), r"threading\.(R?Lock|Condition|Semaphore|BoundedSemaphore)\b|\bimport R?Lock\b", f.name)
 
     def test_studio_says_why_it_does_not_start(self):
         said = io.StringIO()

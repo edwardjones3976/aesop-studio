@@ -11,6 +11,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import locks
 from .security import log, profile_user
 
 
@@ -101,7 +102,7 @@ class Store:
         (self.data_dir / "files").mkdir(exist_ok=True)
         (self.data_dir / "task-output").mkdir(exist_ok=True)
         self._local = threading.local()
-        self.write_lock = threading.RLock()
+        self.write_lock = locks.RLock()
         self.closed = False
         with self.conn() as c:
             c.executescript(SCHEMA)
@@ -149,14 +150,21 @@ class Store:
         return rows[0] if rows else None
 
     def x(self, sql: str, args=()) -> None:
+        def write():
+            with self.tx() as c:
+                c.execute(sql, args)
+        self.patiently(write)
+
+    def patiently(self, save):
+        """save(), which may run more than once. In a background thread it is repeated until there is room on the disk.
+        Never while the thread holds a lock: then the fault goes up to the caller, and the code that takes the lock is what
+        has to be called patiently, so that the lock is free in between."""
         said = False
         while True:
             try:
-                with self.tx() as c:
-                    c.execute(sql, args)
-                return
+                return save()
             except sqlite3.OperationalError as e:
-                if self.closed or not getattr(self._local, "background", False) or not (
+                if self.closed or locks.held() or not getattr(self._local, "background", False) or not (
                         disk_full(e) or getattr(e, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY):
                     raise
                 if not said:
@@ -165,8 +173,8 @@ class Store:
             time.sleep(1)
 
     def background(self, work):
-        """work, for a thread of its own. Nobody is there to repeat what it saves with x(), so while the disk is full it
-        waits instead of losing the result and leaving a task that never ends."""
+        """work, for a thread of its own. Nobody is there to repeat what it saves, so while the disk is full x() and
+        patiently() wait there instead of losing the result and leaving a task that never ends."""
         def go(*args, **kw):
             self._local.background = True
             work(*args, **kw)

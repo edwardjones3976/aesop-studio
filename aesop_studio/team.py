@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path, PurePosixPath
 
-from . import awake, local_brain_client, providers, testrun
+from . import awake, local_brain_client, locks, providers, testrun
 from .security import log, redact
 from .tasks import BUILD_TIMEOUT, OPEN_REPAIR_STATES, TERMINAL, _is_link, later_build
 
@@ -48,8 +48,8 @@ CUT_OFF = re.compile(r"abrupt|truncat|incomplete|unfinished|cut off|rest of the 
 SAME, SAME_LAST = 0.45, 0.25  # of the shorter issue's words; the last look saw the list and was told not to repeat it
 COMMON = set("this that with from which when into code function will does should could would have been only also because using used".split())
 SAVE_BRANCH = "studio/accepted"
-_accept_lock = threading.Lock()
-_review_lock = threading.Lock()
+_accept_lock = locks.Lock()
+_review_lock = locks.Lock()
 _reviewing: set[tuple[int, str]] = set()  # one review per build, however often its button is pressed
 _stops: set[tuple[int, str]] = set()      # reviews the owner has stopped
 _testing: dict[tuple[int, str], threading.Event] = {}  # one test run per build; setting its event stops it

@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import awake, providers
+from . import awake, locks, providers
 from .security import redact
 from .tasks import TERMINAL
 
@@ -27,7 +27,7 @@ VW, VH = 1366, 854
 class Drive:
     def __init__(self, store, sup, browser):
         self.store, self.sup, self.browser = store, sup, browser
-        self.lock = threading.Lock()
+        self.lock = locks.Lock()
         self.run: dict | None = None
         self.dims = (VW, VH)
 

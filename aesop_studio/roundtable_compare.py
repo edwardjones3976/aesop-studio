@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import awake, lanes as lane_mod, providers, roundtable
+from . import awake, lanes as lane_mod, locks, providers, roundtable
 from .security import redact
 from .store import Store
 from .tasks import TERMINAL, Supervisor
@@ -23,7 +23,7 @@ PROMPT_HEAD = (
     "120 words. This is not an instruction to act — discussion only.\n\nPrompt:\n"
 )
 
-_lock = threading.Lock()
+_lock = locks.Lock()
 _running: set[str] = set()
 
 

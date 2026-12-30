@@ -1248,6 +1248,7 @@ def main(argv=None):
 
     def relogin_watch():
         noted, asleep = time.monotonic(), awake.uptime() - awake.now()
+        wanted = False
         while True:
             time.sleep(0.5)
             if time.monotonic() - noted > 60:
@@ -1265,8 +1266,14 @@ def main(argv=None):
                     relogin_file.unlink()
                 except OSError:
                     continue
+                wanted = True
+            if wanted:
                 srv.app.login_code = srv.app.sessions.issue_link()
-                link_file.write_text(f"http://127.0.0.1:{a.port}/login?code={srv.app.login_code}", encoding="utf-8")
+                try:
+                    link_file.write_text(f"http://127.0.0.1:{a.port}/login?code={srv.app.login_code}", encoding="utf-8")
+                    wanted = False
+                except OSError:
+                    pass  # a full disk: the watcher goes on and writes it once there is room
 
     def reverify_watch():
         while True:

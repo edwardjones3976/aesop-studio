@@ -25,9 +25,9 @@ import threading
 import time
 from pathlib import Path
 
-from . import awake, ledger, openai_api, perplexity_api, providers, winjob
+from . import awake, ledger, locks, openai_api, perplexity_api, providers, winjob
 from .security import log, redact, validate_root
-from .store import Store, new_id
+from .store import Store, disk_full, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # production full-reply capture ceiling (was 512 KiB; issue #8)
@@ -405,7 +405,7 @@ class Supervisor:
         self.cancel_flags: set[str] = set()
         self.saving: set[str] = set()  # projects whose accepted work is being committed; changed inside store.tx()
         self.retry_successors: dict[str, str] = {}  # original task id -> its automatic retry, so Stop reaches both
-        self.lock = threading.Lock()
+        self.lock = locks.Lock()
 
     # ---- state ----
     def _set(self, task_id: str, state: str, **fields) -> None:
@@ -452,8 +452,13 @@ class Supervisor:
         time.sleep(2)  # brief back-off before the single retry
         if tid in self.cancel_flags or tid + ":timeout" in self.cancel_flags:
             return None  # Stop landed during the back-off: do not start the successor at all
-        new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
-                          images=cp.get("images"))
+        try:
+            new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
+                              images=cp.get("images"))
+        except sqlite3.OperationalError as e:
+            if not disk_full(e):
+                raise
+            return None  # no room for a second try: the first one ends with its own reason
         # Publish the successor, then re-read the flag; cancel() sets the flag, then reads the successor. Whichever
         # side runs second sees the other, so a Stop during creation can never leave the retry running.
         with self.lock:

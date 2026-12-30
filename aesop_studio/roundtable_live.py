@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 
-from . import lanes as lane_mod, providers, researcher
+from . import lanes as lane_mod, locks, providers, researcher
 from .security import redact
 from .store import Store, new_id
 from .tasks import TERMINAL, Supervisor
@@ -57,7 +57,7 @@ class Broker:
     def __init__(self, store: Store, sup: Supervisor):
         self.store, self.sup = store, sup
         self.sessions: dict[str, dict] = {}
-        self.lock = threading.RLock()
+        self.lock = locks.RLock()
         self._auto_off_timers: list[threading.Timer] = []
         ensure_schema(store)
 
@@ -93,12 +93,15 @@ class Broker:
             mentions = sorted({lid for lid, nm in names.items()
                                if lid != speaker and (f"@{nm.split()[0].lower()}" in low or f"@{lid}" in low)})
             reply_to = sorted(set(re.findall(r"\[(E\d+)\]", content)))
-        with self.store.tx() as c:
-            c.execute("INSERT INTO roundtable_events(rt_id,event_id,kind,speaker,phase,content,seen_upto,mentions,"
-                      "reply_to,task_id,latency_s,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (rt_id, new_id("ev"), kind, speaker, phase, content, seen_upto, json.dumps(mentions),
-                       json.dumps(reply_to), task_id, latency, time.time()))
-            return c.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        def save():
+            with self.store.tx() as c:
+                c.execute("INSERT INTO roundtable_events(rt_id,event_id,kind,speaker,phase,content,seen_upto,mentions,"
+                          "reply_to,task_id,latency_s,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (rt_id, new_id("ev"), kind, speaker, phase, content, seen_upto, json.dumps(mentions),
+                           json.dumps(reply_to), task_id, latency, time.time()))
+                return c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        return self.store.patiently(save)
 
     def events(self, rt_id: str, after: int = 0) -> list[dict]:
         """Events labelled E1, E2, … per session (global seq stays the causal key)."""
@@ -216,7 +219,7 @@ class Broker:
                     "turn_timeout": (clock or {}).get("turn_timeout", self._turn_timeout(rec)),
                     "closing_s": (clock or {}).get("closing_s", min(45, limit * 0.15)),
                     "paused": threading.Event(), "stop": threading.Event(), "paused_at": None, "inflight": {},
-                    "cond": threading.Condition(), "research_on": r_on, "rinflight": 0}
+                    "cond": locks.Condition(), "research_on": r_on, "rinflight": 0}
             self._event(rec["id"], "system", f"Roundtable started ({rec['mode'].replace('_', ' ')}). Speakers: "
                         + ", ".join(names.values()) + f". Hard limit {round(limit / 60, 1)} min. Votes are advisory; "
                         "nothing said here is executed."
@@ -297,7 +300,11 @@ class Broker:
     def _set_speaker(self, rt_id, s, lid, **kw):
         with self.lock:
             s["state"][lid].update(kw)
-            self._save(rt_id, speaker_state=s["state"])
+
+        def save():  # always the latest state, whoever saves last
+            with self.lock:
+                self._save(rt_id, speaker_state=s["state"])
+        self.store.patiently(save)
 
     def _prompt(self, s, lane, phase, transcript) -> str:
         rec = s["rec"]
@@ -400,7 +407,7 @@ class Broker:
             with s["cond"]:
                 s["cond"].notify_all()
 
-        threading.Thread(target=wait, daemon=True).start()
+        threading.Thread(target=self.store.background(wait), daemon=True).start()
 
     def _others_since(self, rt_id, lid, seen) -> bool:
         return self.store.one("SELECT COUNT(*) n FROM roundtable_events WHERE rt_id=? AND seq>? AND kind IN "
@@ -417,12 +424,14 @@ class Broker:
             raise ValueError("the Researcher is not on for this session")
         st = s["state"]["researcher"]
         with self.lock:
-            if st["lookups"] >= st["cap"]:
-                self._event(rt_id, "gap", f"Research request from {asked_by} skipped: the session's research cap "
-                                          f"({st['cap']}) is used up.", phase="research")
-                return {"queued": False, "reason": "research cap reached"}
-            st["lookups"] += 1
-            s["rinflight"] += 1
+            allowed = st["lookups"] < st["cap"]
+            if allowed:
+                st["lookups"] += 1
+                s["rinflight"] += 1
+        if not allowed:
+            self._event(rt_id, "gap", f"Research request from {asked_by} skipped: the session's research cap "
+                                      f"({st['cap']}) is used up.", phase="research")
+            return {"queued": False, "reason": "research cap reached"}
         reply = [self._label(rt_id, ask_seq)] if ask_seq else []
         self._set_speaker(rt_id, s, "researcher", state="working", since=time.time(), query=query[:120])
 
@@ -446,26 +455,22 @@ class Broker:
             except sqlite3.OperationalError:
                 pass  # store closed/removed while the lookup was in flight
             finally:
-                # Single rinflight release + speaker snapshot must stay under one lock so two
+                # Single rinflight release + speaker change must stay under one lock so two
                 # completions cannot both read the same turns/failures or leave state=working
-                # after the last lookup has finished (Codex P2 on #24).
+                # after the last lookup has finished (Codex P2 on #24). It is saved after the lock is free.
                 with self.lock:
                     s["rinflight"] = max(0, s["rinflight"] - 1)
-                    remaining = s["rinflight"]
-                    turns = st["turns"] + (1 if res["ok"] else 0)
-                    failures = st["failures"] + (0 if res["ok"] else 1)
-                    try:
-                        if not getattr(self.store, "closed", False):
-                            self._set_speaker(rt_id, s, "researcher",
-                                              state="working" if remaining else "idle",
-                                              turns=turns, failures=failures,
-                                              last_latency_s=res.get("latency_s"))
-                    except sqlite3.OperationalError:
-                        pass
+                    st.update(state="working" if s["rinflight"] else "idle", turns=st["turns"] + (1 if res["ok"] else 0),
+                              failures=st["failures"] + (0 if res["ok"] else 1), last_latency_s=res.get("latency_s"))
+                try:
+                    if not getattr(self.store, "closed", False):
+                        self._set_speaker(rt_id, s, "researcher")
+                except sqlite3.OperationalError:
+                    pass
                 with s["cond"]:
                     s["cond"].notify_all()
 
-        threading.Thread(target=go, daemon=True).start()
+        threading.Thread(target=self.store.background(go), daemon=True).start()
         return {"queued": True, "query": query, "lookups_left": st["cap"] - st["lookups"]}
 
     def _study(self, s, ref_name, topic, asked_by) -> dict:
@@ -653,7 +658,7 @@ class Broker:
                          valid=cov["valid"], spoke=cov["spoke"])
         # Owner rule: once a session concludes, the Live roundtables switch returns to off within 30s
         # (unless another session is still live). The saved record/history is unaffected.
-        t = threading.Timer(AUTO_OFF_S, self._auto_off, args=(rt_id,))
+        t = threading.Timer(AUTO_OFF_S, self.store.background(self._auto_off), args=(rt_id,))
         t.daemon = True
         with self.lock:
             self._auto_off_timers.append(t)

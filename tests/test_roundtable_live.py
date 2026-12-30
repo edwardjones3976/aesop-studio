@@ -270,8 +270,8 @@ class TestResearcher(TestBroker):
         order_lock = threading.Lock()
 
         def flaky_set(rt_id, sess, lid, **kw):
-            # Fail only on the first post-lookup speaker update (has turns).
-            if lid == "researcher" and "turns" in kw and errors["n"] == 0:
+            # Fail only on the first save after a lookup (the one before it names the query).
+            if lid == "researcher" and "query" not in kw and errors["n"] == 0:
                 errors["n"] += 1
                 raise sqlite3.OperationalError("simulated lock")
             return real_set(rt_id, sess, lid, **kw)

@@ -13,10 +13,12 @@ import os
 import threading
 import time
 
+from . import locks
+
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
 CHECK_S = 5  # how often a time limit looks at the clock
 
-_changed = threading.Condition()
+_changed = locks.Condition()
 _open = 0
 _keeper: threading.Thread | None = None
 log = None  # set by the server; takes one line

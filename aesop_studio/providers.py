@@ -10,11 +10,11 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
+from . import locks
 from .store import Store
 
 STATES = ("UNVERIFIED", "AUTH_REQUIRED", "READY_INCLUDED", "READY_LOCAL", "READY_METERED", "READY_METERED_DISABLED",
@@ -183,23 +183,28 @@ def record_model_quota(store: Store, rid: str, model: str, code: int, output: st
                 reset_text = "Resets at " + reset_at[1]
             except ValueError:
                 pass  # unparseable reset: retry eligibility returns after the bounded 24-hour hold
-    with store.write_lock:
-        state = _model_state(store, rid)
-        state["models_exhausted"] = [e for e in state["models_exhausted"] if e["model"] != model]
-        state["models_exhausted"].append({"model": model, "reset_text": reset_text, "at": now,
-                                          "expires_at": now + delay})
-        if state["model_in_use"] == model:
-            state["model_in_use"] = None
-        _save_model_state(store, rid, state)
+
+    def save():
+        with store.write_lock:
+            state = _model_state(store, rid)
+            state["models_exhausted"] = [e for e in state["models_exhausted"] if e["model"] != model]
+            state["models_exhausted"].append({"model": model, "reset_text": reset_text, "at": now,
+                                              "expires_at": now + delay})
+            if state["model_in_use"] == model:
+                state["model_in_use"] = None
+            _save_model_state(store, rid, state)
+    store.patiently(save)
     return True
 
 
 def record_model_success(store: Store, rid: str, model: str) -> None:
-    with store.write_lock:
-        state = _model_state(store, rid)
-        state["model_in_use"] = model
-        state["models_exhausted"] = [e for e in state["models_exhausted"] if e["model"] != model]
-        _save_model_state(store, rid, state)
+    def save():
+        with store.write_lock:
+            state = _model_state(store, rid)
+            state["model_in_use"] = model
+            state["models_exhausted"] = [e for e in state["models_exhausted"] if e["model"] != model]
+            _save_model_state(store, rid, state)
+    store.patiently(save)
 
 
 def _overlay_models(store: Store, routes: dict) -> dict:
@@ -462,11 +467,14 @@ def why_not(route: dict | None, rid: str, mode: str) -> str:
 def mark_signed_out(store: Store, rid: str) -> None:
     """A run found the sign-in gone, so stop offering the route as ready. Its verification record stays: after a new
     sign-in the route is ready again without another test message."""
-    with _REFRESH_LOCK:
-        path = f'$."{rid}"'
-        store.x("UPDATE kv SET v=json_set(v, ?, 'AUTH_REQUIRED', ?, 'not_signed_in', ?, 'login', ?, ?) "
-                "WHERE k='routes' AND json_extract(v, ?) IS NOT NULL",
-                (path + ".state", path + ".auth_status", path + ".next_step", path + ".evidence", CURSOR_SIGN_IN, path))
+    path = f'$."{rid}"'
+
+    def save():
+        with _REFRESH_LOCK:
+            store.x("UPDATE kv SET v=json_set(v, ?, 'AUTH_REQUIRED', ?, 'not_signed_in', ?, 'login', ?, ?) "
+                    "WHERE k='routes' AND json_extract(v, ?) IS NOT NULL",
+                    (path + ".state", path + ".auth_status", path + ".next_step", path + ".evidence", CURSOR_SIGN_IN, path))
+    store.patiently(save)
     store.event("route_signed_out", None, route=rid)
 
 
@@ -675,7 +683,7 @@ def probe(store=None) -> dict[str, dict]:
     return routes
 
 
-_REFRESH_LOCK = threading.Lock()
+_REFRESH_LOCK = locks.Lock()
 
 
 def refresh(store: Store) -> dict[str, dict]:
