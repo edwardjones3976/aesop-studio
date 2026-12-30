@@ -257,7 +257,7 @@ class TestProjects(Base):
     def test_no_program_from_an_older_accounts_git_settings_runs(self):
         """Studio trusts such a folder now, so the programs that its own git settings name must still not run."""
         ran, program = self.tmp / "ran.txt", self.tmp / "program.sh"
-        program.write_text(f'#!/bin/sh\necho ran >> "{ran.as_posix()}"\ncat\n', encoding="utf-8")
+        program.write_text(f'#!/bin/sh\necho ran >> "{ran.as_posix()}"\ncat\n', encoding="utf-8", newline="\n")
         program.chmod(0o755)
         run = f'sh "{program.as_posix()}"'
         self.write("a.txt", "one\n")
@@ -381,6 +381,10 @@ class TestRoundtable(Base):
 class TestSleepAndPowerLoss(Base):
     CONTINUOUS, SYSTEM = awake.ES_CONTINUOUS, awake.ES_SYSTEM_REQUIRED
 
+    def setUp(self):
+        super().setUp()
+        self.until(lambda: awake._open == 0)  # a task of an earlier test may still be ending
+
     def until(self, what, seconds=20):
         end = time.time() + seconds
         while not what() and time.time() < end:
@@ -389,7 +393,8 @@ class TestSleepAndPowerLoss(Base):
 
     def test_windows_is_asked_to_stay_up_only_while_something_runs(self):
         calls = []
-        with mock.patch.object(awake, "_keeper", mock.Mock()), \
+        # On Windows the real keeper of earlier tests lives on in this process; a condition of its own keeps it out of this.
+        with mock.patch.object(awake, "_keeper", mock.Mock()), mock.patch.object(awake, "_changed", threading.Condition()), \
                 mock.patch.object(awake, "_request", lambda flags: calls.append(flags) or 1):
             threading.Thread(target=awake._keep, daemon=True).start()
             time.sleep(0.1)
