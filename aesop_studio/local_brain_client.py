@@ -71,6 +71,9 @@ ALONE = "\n\n[Brain wanted to ask another assistant, but that did not work ({}),
 HAVE_ASKED = ("[You have asked the other assistants already. What they said is in the file above, and the owner gets to read it below your "
               "answer. So do the rest of the latest message, use what they said where it helps, and don't repeat what they were asked.]\n\n")
 NOT_READ = "\n\n[Brain could not load again to finish this, so this is what it got from them.]"
+# How services.py opens every chat of the owner, and nothing else that Studio sends. A "[user]" line proves nothing: a git config
+# or a web page can hold one, and a roundtable turn, a review or a browsing step must never make Brain ask others or use its tools.
+OWNERS_CHAT = "You are assisting in the Aesop Studio project '"
 PARTIAL = "\n\n[An attached file was too long for Local Brain, so this covers only the start of it.]"
 COUNTING = re.compile(r"\b(how many|how often|count|number of|tally)\b", re.I)
 KINDS = {"compute": "run", "code": "run", "puzzle": "think", "other": "plain"}
@@ -427,7 +430,8 @@ def _talk(wish: dict) -> tuple[str, str, str]:
     unloaded: the program loads it itself. It prints one JSON object a line; the owner sees at once who is asked what."""
     asked, did, silent, heard, question, last, why = [], [], [], [], "", "", "no conclusion"
     python, program = _talker() or ("", "")
-    with tempfile.TemporaryDirectory(prefix="brain-talk-", ignore_cleanup_errors=True) as folder:
+    # In the working folder: Studio deletes that after every chat, also when Stop ends this program before it can clean up.
+    with tempfile.TemporaryDirectory(prefix="brain-talk-", dir=os.getcwd(), ignore_cleanup_errors=True) as folder:
         order = Path(folder) / "talk.json"
         order.write_text(json.dumps({"key": "studio-" + secrets.token_hex(8), "background": "Asked by Local Brain from an Aesop Studio chat.",
                                      "minutes": TALK_MINUTES, "wait": 3, **wish}), encoding="utf-8")
@@ -488,8 +492,7 @@ def _talk(wish: dict) -> tuple[str, str, str]:
 
 def _answer(prompt: str) -> str:
     try:
-        # Only a chat with the owner has this mark. Studio's own requests, such as a roundtable turn or a review, wait minutes at most.
-        return _chat(prompt, may_ask="[user]\n" in prompt and _talker() is not None)
+        return _chat(prompt, may_ask=prompt.startswith(OWNERS_CHAT) and _talker() is not None)
     except Asking as asking:
         wish = asking.args[0]
     text, note, heard = _talk(wish)
