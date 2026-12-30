@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path, PurePosixPath
 
-from . import local_brain_client, providers, testrun
+from . import awake, local_brain_client, providers, testrun
 from .security import log, redact
 from .tasks import BUILD_TIMEOUT, OPEN_REPAIR_STATES, TERMINAL, _is_link
 
@@ -501,8 +501,8 @@ def _drop_work(store, tid: str) -> None:
 
 def _wait(sup, tid: str, stopped=lambda: False) -> dict:
     cancelled = None
-    end = time.time() + 2 * REVIEW_TIMEOUT + 60  # the supervisor may run a failed turn once more
-    while time.time() < end:
+    end = awake.now() + 2 * REVIEW_TIMEOUT + 60  # the supervisor may run a failed turn once more
+    while awake.now() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
             return t

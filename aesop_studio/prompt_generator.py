@@ -10,7 +10,7 @@ import json
 import re
 import time
 
-from . import providers
+from . import awake, providers
 from .security import redact
 from .tasks import TERMINAL
 
@@ -336,8 +336,8 @@ def enhance(store, sup, svc, pid: str, prompt: str, provider: str | None = None)
     # follow the call onto another route that rejects foreign models.
     tid = sup.create(_project_for_enhance(p, route), route, instruction, mode="chat",
                      timeout=ENHANCE_TIMEOUT)
-    end = time.time() + ENHANCE_TIMEOUT + 30
-    while time.time() < end:
+    end = awake.now() + ENHANCE_TIMEOUT + 30
+    while awake.now() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
             break

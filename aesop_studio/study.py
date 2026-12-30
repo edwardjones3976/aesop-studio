@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import plan, providers
+from . import awake, plan, providers
 from .security import ScopeError, redact, validate_root
 from .store import Store, new_id
 from .tasks import TERMINAL
@@ -238,9 +238,9 @@ def start(store: Store, sup, svc, pid: str, ref_id: str, topic: str, route: str 
 
 
 def _watch(store, sup, svc, pid, sid, tid, ref, topic, route) -> None:
-    end = time.time() + STUDY_TIMEOUT + 60
+    end = awake.now() + STUDY_TIMEOUT + 60
     t = sup.final(tid)
-    while time.time() < end and (not t or t["state"] not in TERMINAL):
+    while awake.now() < end and (not t or t["state"] not in TERMINAL):
         time.sleep(1.0)
         t = sup.final(tid)
     finish(store, sup, svc, pid, sid, t, ref, topic, route)

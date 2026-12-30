@@ -16,7 +16,7 @@ import json
 import re
 import time
 
-from . import providers
+from . import awake, providers
 from .security import redact
 from .tasks import TERMINAL
 
@@ -147,8 +147,8 @@ def _condense(store, sup, project, rec, cands, transcript) -> tuple[list[dict] |
         "Merge duplicates, drop questions the transcript already settled, keep each question under 20 words "
         "and each suggested answer under 25 words. Never invent facts about the owner.")
     tid = sup.create(project, rid, prompt, mode="chat", timeout=CONDENSE_TIMEOUT)
-    end = time.time() + CONDENSE_TIMEOUT + 30
-    while time.time() < end:
+    end = awake.now() + CONDENSE_TIMEOUT + 30
+    while awake.now() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
             break
