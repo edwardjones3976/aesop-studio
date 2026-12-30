@@ -306,6 +306,16 @@ class TestProjects(Base):
             studio.wait(20)
         self.assertTrue(self.ended(pid))
 
+    @unittest.skipUnless(os.name == "nt", "only Windows starts them paused")
+    def test_a_test_run_that_windows_does_not_let_go_on_leaves_nothing_behind(self):
+        self.write("test_a.py")
+        pids, real = [], testrun.winjob.contain
+        with mock.patch.object(testrun.winjob, "contain", lambda pid: pids.append(pid) or real(pid)), \
+                mock.patch.object(testrun.winjob, "_resume", return_value=False):
+            r = testrun.run(str(self.root))
+        self.assertEqual((r["state"], r["note"]), ("ERROR", "could not start: OSError"))
+        self.assertTrue(self.ended(pids[0]))
+
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
 
