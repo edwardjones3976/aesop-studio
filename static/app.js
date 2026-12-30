@@ -142,6 +142,7 @@ function signInCard() {
     h("p", {}, "Reopen Studio from its launch link (start.ps1 opens one for you). This keeps other websites and local programs from using your Studio."))));
 }
 function authFail() { signInCard(); banner("Studio session not recognised. Reopen Studio from its launch link.", "bad"); }
+const BODY_MAX = 1000000; // what the server takes; beyond it the browser would only say that the connection broke
 async function api(method, path, body, raw, retried) {
   if (method !== "GET" && !retried) {
     try { return await api(method, path, body, raw, true); }
@@ -156,9 +157,16 @@ async function api(method, path, body, raw, retried) {
   }
   const opts = { method, headers: { "X-Aesop-Key": apiKey() }, credentials: "same-origin" };
   if (method !== "GET") opts.headers["X-CSRF-Token"] = S.csrf;
-  if (raw) { opts.body = raw.data; opts.headers["X-Filename"] = encodeURIComponent(raw.name); }
-  else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json"; }
-  const r = await fetch(path, opts);
+  if (raw) {
+    if (raw.data.size > PHOTO_FILE_MAX) throw new Error(`${raw.name} is over the 5 MB file limit.`);
+    opts.body = raw.data; opts.headers["X-Filename"] = encodeURIComponent(raw.name);
+  } else if (body !== undefined) {
+    opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json";
+    if (new Blob([opts.body]).size > BODY_MAX) throw new Error("This text is too long to send at once (1 MB limit). Shorten it, or attach it as a file.");
+  }
+  let r;
+  try { r = await fetch(path, opts); }
+  catch { throw new Error("Studio doesn't answer. If it was closed, start it again." + (method === "GET" ? "" : " Then check whether your last step went through before you repeat it.")); }
   const ct = r.headers.get("Content-Type") || "";
   const data = ct.includes("json") ? await r.json() : await r.text();
   if (!r.ok) {

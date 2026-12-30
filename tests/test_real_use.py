@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -778,6 +779,13 @@ class TestFullDisk(Base):
         self.assertEqual(self.wait(tid)["state"], "COMPLETED")
         self.assertEqual(self.store.one("SELECT COUNT(*) n FROM tasks")["n"], 1)
         self.assertEqual(self.store.q("SELECT id FROM ledger WHERE status='reserved'"), [])
+
+    def test_the_page_says_it_in_words_when_studio_is_down_or_a_text_is_too_long(self):
+        root = Path(server.__file__).parent.parent
+        js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("Studio doesn't answer. If it was closed, start it again.", js)
+        limit = re.search(r"const BODY_MAX = (\d+);", js)[1]  # the same on both sides
+        self.assertIn(f"n > {int(limit):_}", (root / "aesop_studio" / "server.py").read_text(encoding="utf-8"))
 
     def test_nothing_waits_for_the_disk_while_it_holds_a_lock(self):
         """The rule itself: whichever of Studio's locks is held, the fault comes back at once."""
