@@ -630,7 +630,7 @@ class TestLongReviews(unittest.TestCase):
         project = Services(self.store, sup).create_project("P", str(self.root), "simulated")
         with patch("sys.stderr", new_callable=io.StringIO) as err:
             t = team._wait(sup, sup.create(project, "simulated", "FAIL", mode="chat", timeout=30))
-            sup._end(t["id"], "FAILED", None, None, error="key sk-abcdefghijklmnopqrstuvwx\nx")
+            sup._end(t["id"], "FAILED", None, None, error="key sk-" + "abcdefgh" * 3 + "\nx")
         self.assertIn(f"task {t['id']} (simulated) ended FAILED: exit code 3", err.getvalue())
         self.assertNotIn("sk-abc", err.getvalue())
 
