@@ -1,5 +1,6 @@
 """What real projects, files and answers bring along: long texts, Windows files, big folders, slow answers, signed-out CLIs."""
 import http.client
+import importlib.util
 import json
 import os
 import subprocess
@@ -382,8 +383,11 @@ class TestSleepAndPowerLoss(Base):
     CONTINUOUS, SYSTEM = awake.ES_CONTINUOUS, awake.ES_SYSTEM_REQUIRED
 
     def setUp(self):
+        """A copy of awake for this test alone: threads that earlier tests left behind still use the real one."""
         super().setUp()
-        self.until(lambda: awake._open == 0)  # a task of an earlier test may still be ending
+        spec = importlib.util.find_spec("aesop_studio.awake")
+        self.awake = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.awake)
 
     def until(self, what, seconds=20):
         end = time.time() + seconds
@@ -393,19 +397,18 @@ class TestSleepAndPowerLoss(Base):
 
     def test_windows_is_asked_to_stay_up_only_while_something_runs(self):
         calls = []
-        # On Windows the real keeper of earlier tests lives on in this process; a condition of its own keeps it out of this.
-        with mock.patch.object(awake, "_keeper", mock.Mock()), mock.patch.object(awake, "_changed", threading.Condition()), \
-                mock.patch.object(awake, "_request", lambda flags: calls.append(flags) or 1):
-            threading.Thread(target=awake._keep, daemon=True).start()
+        self.awake._request = lambda flags: calls.append(flags) or 1
+        self.awake._keeper = threading.Thread(target=self.awake._keep, daemon=True)  # by hand, so that it runs on Linux too
+        self.awake._keeper.start()
+        time.sleep(0.1)
+        self.assertEqual(calls, [])
+        with self.awake.holding():
+            self.until(lambda: calls == [self.CONTINUOUS | self.SYSTEM])
+            with self.awake.holding():
+                pass
             time.sleep(0.1)
-            self.assertEqual(calls, [])
-            with awake.holding():
-                self.until(lambda: calls == [self.CONTINUOUS | self.SYSTEM])
-                with awake.holding():
-                    pass
-                time.sleep(0.1)
-                self.assertEqual(len(calls), 1)  # the other one is still at work
-            self.until(lambda: calls[1:] == [self.SYSTEM, self.CONTINUOUS])
+            self.assertEqual(len(calls), 1)  # the other one is still at work
+        self.until(lambda: calls[1:] == [self.SYSTEM, self.CONTINUOUS])
 
     @unittest.skipUnless(os.name == "nt", "asks Windows itself")
     def test_windows_takes_the_request(self):
@@ -417,17 +420,18 @@ class TestSleepAndPowerLoss(Base):
         for code, state in (("print('hi')", "COMPLETED"), ("raise SystemExit(3)", "FAILED")):
             seen = []
             real = tasks._cap_output
-            with mock.patch.object(tasks, "_cap_output", lambda text: seen.append(awake._open) or real(text)):
+            with mock.patch.object(tasks, "awake", self.awake), \
+                    mock.patch.object(tasks, "_cap_output", lambda text: seen.append(self.awake._open) or real(text)):
                 self.assertEqual(self.run_child(code)["state"], state)
             self.assertEqual(seen, [1])
-            self.until(lambda: awake._open == 0)
+            self.until(lambda: self.awake._open == 0)
 
     def test_the_time_the_pc_slept_does_not_count(self):
         clock = {"now": 100.0, "up": 100.0}
         ended = []
-        with mock.patch.object(awake, "now", lambda: clock["now"]), mock.patch.object(awake, "uptime", lambda: clock["up"]), \
-                mock.patch.object(awake, "CHECK_S", 0.02):
-            limit = awake.Limit(60)
+        with mock.patch.object(self.awake, "now", lambda: clock["now"]), mock.patch.object(self.awake, "uptime", lambda: clock["up"]), \
+                mock.patch.object(self.awake, "CHECK_S", 0.02):
+            limit = self.awake.Limit(60)
             limit.watch(lambda: ended.append(1))
             clock["up"] += 8 * 3600  # a night's sleep
             time.sleep(0.2)
