@@ -1,6 +1,5 @@
 """Owner deletions: conversations and roundtable sessions, including derived copies."""
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -13,7 +12,7 @@ from aesop_studio import deletion, providers, roundtable  # noqa: E402
 from aesop_studio.roundtable_live import ensure_schema  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 
 class TestDeletion(unittest.TestCase):
@@ -28,7 +27,7 @@ class TestDeletion(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def test_delete_conversation_scrubs_requests(self):
         c = self.svc.new_conversation(self.p["id"])

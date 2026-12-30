@@ -1,7 +1,6 @@
 """Metered OpenAI route against a local fake Responses API (offline simulation, never a live call)."""
 import json
 import os
-import shutil
 import socket
 import tempfile
 import threading
@@ -16,7 +15,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"  # never launch real provider CLIs in te
 from aesop_studio import ledger, openai_api, providers  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 
 class FakeResponses(BaseHTTPRequestHandler):
@@ -80,7 +79,7 @@ class TestOpenAIRoute(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def send(self, text="Which CLI?"):
         r = self.svc.send(self.p["id"], self.c["id"], text, [], None)
@@ -194,7 +193,7 @@ class TestReviewFixes(unittest.TestCase):
         self.assertNotIn("a1b2c3d4e5a1b2", out)
         self.assertIn("[REDACTED]", out)
         self.assertIn("some more words", out)
-        shutil.rmtree(d, ignore_errors=True)
+        remove_tree(d)
 
     def test_test_override_refuses_real_keys(self):
         old = os.environ.get("OPENAI_API_KEY")
@@ -227,4 +226,4 @@ class TestReviewFixes(unittest.TestCase):
         ledger.settle(s, lid2, 0.005)
         self.assertEqual(len(s.q("SELECT * FROM events WHERE kind='reservation_overshoot'")), 1)
         s.close()
-        shutil.rmtree(tmp, ignore_errors=True)
+        remove_tree(tmp)

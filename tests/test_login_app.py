@@ -1,7 +1,6 @@
 """Login app: shortcut install helpers, stale state cleanup, port selection, and error surfacing (no GUI)."""
 import importlib.util
 import os
-import shutil
 import socket
 import struct
 import subprocess
@@ -17,6 +16,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 
 from aesop_studio.server import _lock_data_dir  # noqa: E402
+from aesop_studio.tasks import remove_tree  # noqa: E402
 
 _ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("aesop_login_app", _ROOT / "tools" / "login_app.py")
@@ -28,7 +28,7 @@ _spec.loader.exec_module(login_app)  # noqa: E402
 class TestLoginApp(unittest.TestCase):
     def _patch_data(self) -> Path:
         tmp = Path(tempfile.mkdtemp(prefix="aesop-login-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(remove_tree, tmp)
         patches = [
             mock.patch.object(login_app, "DATA", tmp),
             mock.patch.object(login_app, "PID_FILE", tmp / "server.pid"),

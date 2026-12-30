@@ -1,6 +1,5 @@
 """Live broker with four simulated speakers (offline adapter simulation; never counted as a live provider)."""
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -14,7 +13,7 @@ from aesop_studio import lanes, providers, roundtable  # noqa: E402
 from aesop_studio.roundtable_live import Broker  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 
 
 def _ci_flaky_retry(test_method):
@@ -64,7 +63,7 @@ class TestBroker(unittest.TestCase):
         self.patch.stop()
         self.broker.shutdown()  # cancel auto-off timers + join session threads before deleting the DB
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def draft(self):
         return roundtable.save(self.store, self.p["id"], {

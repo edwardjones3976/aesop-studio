@@ -440,7 +440,7 @@ def _talk(wish: dict) -> tuple[str, str, str]:
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:
-            return "", "its program did not start"
+            return "", "its program did not start", ""
         lines: queue.Queue[str | None] = queue.Queue()
 
         def read() -> None:  # in a thread of its own: a program that the talk started could keep the pipe open for ever

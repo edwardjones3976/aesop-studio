@@ -2,7 +2,6 @@
 import http.client
 import json
 import os
-import shutil
 import socket
 import tempfile
 import threading
@@ -19,7 +18,7 @@ from aesop_studio import providers  # noqa: E402
 from aesop_studio.server import make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,7 +41,7 @@ class ChatStop(unittest.TestCase):
         cls.srv.shutdown()
         cls.srv.server_close()
         cls.srv.app.store.close()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        remove_tree(cls.tmp)
 
     def call(self, method, path, body=None):
         app = self.srv.app
@@ -123,7 +122,7 @@ class StopDuringRetry(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("AESOP_SIM_FLAKY_FILE", None)
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def _tasks(self):
         return self.store.q("SELECT id,state,checkpoint FROM tasks WHERE project_id=? ORDER BY created", (self.p["id"],))

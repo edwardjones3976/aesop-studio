@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import ledger, openai_api, perplexity_api, providers, winjob
+from . import awake, ledger, openai_api, perplexity_api, providers, winjob
 from .security import log, redact, validate_root
 from .store import Store, new_id
 
@@ -34,8 +34,10 @@ _TRUNCATED_SUFFIX = "\n[output truncated at limit]\n"
 READ_CHUNK = 64 * 1024
 DEFAULT_TIMEOUT = 15 * 60
 BUILD_TIMEOUT = 60 * 60  # a real build ran into 15 minutes while it was still working; the owner can cancel at any time
-SNAPSHOT_LIMIT = 5000
-SNAPSHOT_SECONDS = 20
+# Past these a list of changed files is incomplete, and then Accept can't save the work. They only stop a runaway.
+SNAPSHOT_LIMIT = 200_000
+SNAPSHOT_SECONDS = 60
+TAIL_CHARS = 32 * 1024  # the end of a longer output, where a CLI says why it failed
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".aesop"}
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CHAT_DIR_PREFIX = "aesop-chat-"
@@ -291,6 +293,23 @@ def _same_process(pid: int, identity: str | None) -> bool:
     return not now or now == identity
 
 
+def remove_tree(path, tries: int = 6) -> bool:
+    """Delete a folder that Studio made, also where Windows refuses: read-only files (git makes them) and files that a
+    process which just ended still holds. Links inside are removed, never followed. False when something is left."""
+    def unlock(func, p, _err):
+        try:
+            os.chmod(p, stat.S_IRWXU)
+            func(p)
+        except OSError:
+            pass  # still in use; the next try gets it
+    for attempt in range(tries):
+        shutil.rmtree(path, onerror=unlock)
+        if not os.path.lexists(path):
+            return True
+        time.sleep(0.04 * (attempt + 1))
+    return False
+
+
 def _remove_chat_dir(cwd: str | None) -> None:
     """Delete a per-request chat sandbox — only ever a directory we created under the temp dir."""
     if not cwd:
@@ -303,11 +322,7 @@ def _remove_chat_dir(cwd: str | None) -> None:
         p.relative_to(tmp)
     except ValueError:
         return
-    for attempt in range(6):
-        shutil.rmtree(p, ignore_errors=True)
-        if not p.exists():
-            return
-        time.sleep(0.04 * (attempt + 1))
+    remove_tree(p)
 
 
 class _RedactingLog:
@@ -502,9 +517,10 @@ class Supervisor:
     # ---- lifecycle ----
     def create(self, project: dict, route_id: str, prompt: str, mode: str = "agent",
                timeout: int = DEFAULT_TIMEOUT, images: list[str] | None = None, research: dict | None = None,
-               study: dict | None = None) -> str:
+               study: dict | None = None, continues: str | None = None) -> str:
         """mode: "agent" (writes in the project root), "chat" (temp sandbox), or "study" (read-only reference study in
-        Studio's own studies/ folder with the R.E.A. MCP server attached; never counts as the project's writer)."""
+        Studio's own studies/ folder with the R.E.A. MCP server attached; never counts as the project's writer).
+        continues: the build that this one finishes. Its changes count from where that one began."""
         if mode == "agent":
             root = validate_root(project["root"], self.store.data_dir)
             saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
@@ -523,18 +539,16 @@ class Supervisor:
                       (tid, project["id"], route_id, prompt, "CREATED", project["root"] if mode == "agent" else None,
                        out_path, now, json.dumps({"mode": mode, "timeout": timeout,
                                                   **({"images": images} if images else {}),
-                                                  **({"study": study} if study else {})})))
+                                                  **({"study": study} if study else {}),
+                                                  **({"continues": continues} if continues else {})})))
         self.store.event("task_state", project["id"], task_id=tid, state="CREATED", mode=mode)
         if busy:
             self._end(tid, "BLOCKED_OWNER", None, None,
                       error=f"one agent writer per project: {busy[0]} is still active or awaiting repair review")
             return tid
         if not route or not providers.usable(route, mode):
-            state = route["state"] if route else "UNKNOWN_ROUTE"
             self._end(tid, "BLOCKED_OWNER", None, None,
-                      error=providers.CURSOR_SIGN_IN if route_id == "cursor" and state == "AUTH_REQUIRED"
-                      else f"route {route_id} can't be used for {mode}" if state in providers.READY_STATES
-                      else f"route {route_id} not usable for {mode}: {state}")
+                      error=providers.why_not(route, route_id, mode))
             return tid
         if mode == "agent":
             ack = self.store.one("SELECT v FROM kv WHERE k=?", (f"agent_ack:{project['id']}",))
@@ -554,7 +568,7 @@ class Supervisor:
         try:
             if mode == "agent":
                 cwd = project["root"]
-                before, truncated = snapshot(cwd)
+                before, truncated = self._before(continues) or snapshot(cwd)
                 Path(out_path + ".before.json").write_text(json.dumps({"entries": before, "truncated": truncated}),
                                                            encoding="utf-8")
             elif mode == "study":  # Studio's own folder for this study (holds mcp.json); the project is untouched
@@ -564,14 +578,38 @@ class Supervisor:
                 cwd, before, truncated = tempfile.mkdtemp(prefix=CHAT_DIR_PREFIX), {}, False
             cp = {"mode": mode, "timeout": timeout, "ledger_id": lid, "before_count": len(before),
                   "snapshot_truncated": truncated, **({"images": images} if images else {}),
-                  **({"study": study} if study else {})}
+                  **({"study": study} if study else {}), **({"continues": continues} if continues else {})}
             self._set(tid, "RESERVED", checkpoint=json.dumps(cp), cwd=cwd)
         except Exception as e:  # noqa: BLE001 - nothing was dispatched: release the reservation
             self._end(tid, "FAILED", lid, 0, error=f"could not prepare the task: {type(e).__name__}: {str(e)[:200]}")
             return tid
-        threading.Thread(target=self._run, args=(tid, route_id, mode, cwd, prompt, out_path, timeout, lid,
+        threading.Thread(target=self._awake, args=(self._run, tid, route_id, mode, cwd, prompt, out_path, timeout, lid,
                                                  project.get("model"), images, study), daemon=True).start()
         return tid
+
+    @staticmethod
+    def _awake(work, *args) -> None:
+        with awake.holding():
+            work(*args)
+
+    def _before(self, tid: str | None) -> tuple[dict, bool] | None:
+        """How the project looked when that build began, or None."""
+        t = self.get(tid) if tid else None
+        try:
+            saved = json.loads(Path(t["output_path"] + ".before.json").read_text(encoding="utf-8"))
+            return saved["entries"], bool(saved.get("truncated"))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def note_changes(self, outcomes: list[dict]) -> None:
+        """After a restart: what an interrupted build had changed by then, so that the owner can see it."""
+        for tid in [o["task_id"] for o in outcomes if o.get("to") == "INTERRUPTED" and "task_id" in o]:
+            t = self.get(tid)
+            before = self._before(tid)
+            if before and t["cwd"] and not t["changed_files"] and Path(t["cwd"]).is_dir():
+                after, cut = snapshot(t["cwd"])
+                self.store.x("UPDATE tasks SET changed_files=? WHERE id=? AND changed_files IS NULL",
+                             (json.dumps(diff_snapshots(before[0], after, before[1] or cut)), tid))
 
     # ---- research API route (Firecrawl): one bounded HTTPS call, no subprocess ----
     def _start_research(self, tid, route_id, route, payload, out_path) -> str:
@@ -606,7 +644,7 @@ class Supervisor:
                   "credits_estimate": out.get("credits"), **({"output_truncated": True} if text_truncated else {})}
             self._end(tid, "COMPLETED", lid, 0.0, exit_code=0, checkpoint=json.dumps(cp))
 
-        threading.Thread(target=go, daemon=True).start()
+        threading.Thread(target=self._awake, args=(go,), daemon=True).start()
         return tid
 
     # ---- metered API route (no subprocess; streamed, reserved, settled from real usage) ----
@@ -635,7 +673,7 @@ class Supervisor:
         ev = threading.Event()
         with self.lock:
             self.api_cancel[tid] = ev
-        threading.Thread(target=self._run_api, args=(tid, prompt, out_path, timeout, lid, model, max_out, ev, images, api, rates),
+        threading.Thread(target=self._awake, args=(self._run_api, tid, prompt, out_path, timeout, lid, model, max_out, ev, images, api, rates),
                          daemon=True).start()
         return tid
 
@@ -697,9 +735,9 @@ class Supervisor:
     # ---- CLI routes ----
     def _run(self, tid, route_id, mode, cwd, prompt, out_path, timeout, lid, model, images=None, study=None):
         last_file = out_path + ".last.txt"
-        proc = job = timer = None
+        proc = job = end_watch = None
         multi = mode == "chat" and route_id in providers.MODEL_PREFERENCES
-        deadline = time.time() + timeout
+        limit = awake.Limit(timeout)
         try:
             try:
                 rel = _stage_images(cwd, images) if images else []
@@ -732,18 +770,18 @@ class Supervisor:
             tried: list[str | None] = []
             complete = False
             # Last attempt's stdout slice (shared log stays append-only for poll offsets).
-            attempt_out = ""
+            attempt_out = said_last = signed_out = ""
             env = {k: v for k, v in os.environ.items() if k.upper() not in providers.BILLING_ENV}
             if route_id == "claude":  # Claude Code puts this above --effort, saved settings, skills and subagents
                 env["CLAUDE_CODE_EFFORT_LEVEL"] = providers.EFFORT
 
             for attempt_i, attempt_model in enumerate(models):
-                proc = job = timer = None
+                proc = job = end_watch = None
+                signed_out = ""
                 if tid in self.cancel_flags:
                     state, err, code = "CANCELLED", "cancelled by owner (local process tree terminated)", -1
                     break
-                remaining = deadline - time.time()
-                if remaining <= 0:
+                if limit.left() <= 0:
                     state, err, code = "FAILED", f"timed out after {timeout}s", -1
                     break
                 # Keep the task output stream append-only across model attempts (poll offsets stay valid).
@@ -755,7 +793,7 @@ class Supervisor:
                         pass
                 try:
                     argv = providers.build_argv(route_id, mode, cwd, last_file, attempt_model,
-                                                prompt=prompt, images=rel, study=study)
+                                                prompt=prompt, images=rel, study=study, timeout=timeout)
                 except RuntimeError as e:
                     if mode == "chat":
                         _remove_chat_dir(cwd)
@@ -796,15 +834,15 @@ class Supervisor:
                     kill_tree(proc.pid)
                 # watchdog and output drain start BEFORE the prompt is written: a child that never reads stdin or that
                 # fills stdout first can no longer deadlock the supervisor outside the timeout
-                timer = threading.Timer(remaining, lambda: (self.cancel_flags.add(tid + ":timeout"),
-                                                            winjob.terminate(job), kill_tree(proc.pid)))
-                timer.daemon = True
-                timer.start()
+                end_watch = limit.watch(lambda: (self.cancel_flags.add(tid + ":timeout"),
+                                                 winjob.terminate(job), kill_tree(proc.pid)))
                 # Slice this attempt out of the shared poll log for quota/result classification.
                 attempt_off = os.path.getsize(out_path) if attempt_i > 0 and os.path.exists(out_path) else 0
                 log = _RedactingLog(out_path, append=attempt_i > 0)
 
-                def reader(proc=proc, log=log):
+                end = [""]  # the last of the output, which the log no longer holds once it is full
+
+                def reader(proc=proc, log=log, end=end):
                     dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     try:
                         while True:
@@ -812,8 +850,10 @@ class Supervisor:
                                 proc.stdout.read(READ_CHUNK)
                             if not chunk:
                                 break
+                            text = dec.decode(chunk)
+                            end[0] = (end[0] + text)[-TAIL_CHARS:]
                             if log.left > 0:
-                                log.write(dec.decode(chunk))
+                                log.write(text)
                             # past the cap: keep draining so the child never blocks on a full pipe
                         log.write(dec.decode(b"", final=True))
                     finally:
@@ -837,7 +877,7 @@ class Supervisor:
                 running_cp["process_identity"] = winjob.process_identity(proc.pid)  # reconcile(): PIDs get reused
                 self._set(tid, "RUNNING", pid=proc.pid, checkpoint=json.dumps(running_cp))
                 code = proc.wait()
-                timer.cancel()
+                end_watch()
                 wt.join(5)
                 rt.join(10)
                 descendants_killed, orphaned = False, False
@@ -861,6 +901,9 @@ class Supervisor:
                         changed = json.dumps({"added": [], "removed": [], "modified": [], "incomplete": True,
                                               "note": "change snapshot unavailable"})
                 attempt_out = _log_from(out_path, attempt_off)
+                said_last = attempt_out
+                if log.truncated:  # its first line may have lost its start, and with it what marks a key: leave it out
+                    said_last = redact(end[0].partition("\n")[2])
                 result = ""
                 try:
                     with open(last_file, "rb") as f:  # bounded read, then the raw (unredacted) file is removed
@@ -876,7 +919,8 @@ class Supervisor:
                         pass
                 # Routes without last_file (e.g. Antigravity argv-prompt) use this attempt's stdout only.
                 if not result:
-                    result = attempt_out[:MAX_OUTPUT_BYTES]
+                    result = attempt_out[:MAX_OUTPUT_BYTES] if not log.truncated else (
+                        "[the output was too long to keep whole; this is the end of it]\n" + said_last)
                 tried.append(attempt_model)
                 if tid in self.cancel_flags:
                     state, err = "CANCELLED", "cancelled by owner (local process tree terminated)"
@@ -901,16 +945,18 @@ class Supervisor:
                 # item.completed warnings (test_codex_*_ignored). Argv-prompt routes still need
                 # stdout-as-diag when .err is empty.
                 if route_id == "codex":
-                    diag = _codex_err_text(attempt_out) or _err_tail(out_path)
+                    diag = _codex_err_text(said_last) or _err_tail(out_path)
                 else:
-                    diag = _err_tail(out_path) or (attempt_out.strip().splitlines() or [""])[-1][:300]
+                    diag = _err_tail(out_path) or (said_last.strip().splitlines() or [""])[-1][:300]
                 if diag:
                     err += f": {diag}"
                 if providers.sign_in_fault(route_id, diag):
                     providers.mark_signed_out(self.store, route_id)
                     err = providers.CURSOR_SIGN_IN
+                if hint := providers.sign_in_help(route_id, diag):
+                    signed_out, err = diag, hint
                 # Quota / fault classification must not see earlier attempts' append-only bytes.
-                probe = (attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
+                probe = (said_last[-4000:] + " " + _err_tail(out_path, 2000)
                          + " " + (result or "") + " " + err)
                 if (multi and attempt_model
                         and providers.record_model_quota(self.store, route_id, attempt_model, code, probe)):
@@ -942,14 +988,18 @@ class Supervisor:
                 self._record_send_verification(route_id, ok=False, detail=detail, complete=True)
                 cp.update(providers._model_state(self.store, route_id))
             # Transient-retry classification: current attempt only (not the combined poll log).
-            tail = attempt_out[-4000:] + " " + _err_tail(out_path, 2000)
-            retry = None if err == providers.CURSOR_SIGN_IN else self._maybe_retry(
-                tid, route_id, mode, state, cp, tail + " " + (err or ""))
+            tail = said_last[-4000:] + " " + _err_tail(out_path, 2000)
+            said = tail + " " + (err or "")
+            if signed_out:  # only a fault of the service is worth a second try, not Studio's or the CLI's "sign in and try again"
+                said = re.sub("try again", "", tail + " " + signed_out, flags=re.I)
+            retry = None if err == providers.CURSOR_SIGN_IN else self._maybe_retry(tid, route_id, mode, state, cp, said)
             if not retry and state == "FAILED" and tid in self.cancel_flags:
                 state, err = "CANCELLED", "cancelled by owner (stopped during the automatic retry back-off)"
             if retry:  # recorded before going terminal, so readers following final() never see a dead end
                 cp["retried_as"] = retry
                 err = f"{err}; transient provider error, retried automatically as {retry}"
+            if state == "FAILED" and limit.slept() > 60:
+                err = f"{err}; the PC slept for {round(limit.slept() / 60)} min while this ran, which can cut a connection"
             if mode == "chat":
                 _remove_chat_dir(cwd)
             self._end(tid, state, lid, 0, exit_code=code, changed_files=changed, error=err, checkpoint=json.dumps(cp))
@@ -957,8 +1007,8 @@ class Supervisor:
                 self.open_repair(tid, f"RUNNING->{state}", "task supervision / descendant cleanup")
         except BaseException as e:  # noqa: BLE001 - supervision must always reach a terminal state
             try:
-                if timer:
-                    timer.cancel()
+                if end_watch:
+                    end_watch()
                 if proc is not None:
                     winjob.terminate(job)
                     kill_tree(proc.pid)
@@ -1039,8 +1089,12 @@ class Supervisor:
             api_ev.set()
             return True
         t = self.get(tid)
-        if not t or t["state"] in TERMINAL:
+        if not t:
             return False
+        if t["state"] in TERMINAL:  # it may have failed and be running again as its automatic retry
+            with self.lock:
+                successor = self.retry_successors.get(tid)
+            return bool(successor) and self.cancel(successor)
         # Remember Stop even when no process is registered (multi-model quota→next-model gap).
         self.cancel_flags.add(tid)
         with self.lock:
@@ -1066,18 +1120,26 @@ class Supervisor:
         """On restart: any non-terminal task from a previous process is never replayed; orphaned reservations
         (crash between reserve/link or settle/terminal) are settled conservatively."""
         outcomes = []
+        try:  # touched once a minute while Studio runs, so it says when the last run went down
+            seen = (self.store.data_dir / "server.running").stat().st_mtime
+        except OSError:
+            seen = None
         for t in self.store.q("SELECT * FROM tasks WHERE state NOT IN (%s)" % ",".join("?" * len(TERMINAL)),
                               tuple(TERMINAL)):
             cp = json.loads(t["checkpoint"] or "{}")
             if t["state"] in ("CREATED", "RESERVED"):
-                new_state, note = "INTERRUPTED", "no process was started; safe to resubmit manually"
+                new_state, note = "INTERRUPTED", "Studio or the PC went down before this began; nothing was changed."
             elif t["pid"] and _same_process(t["pid"], cp.get("process_identity")):
                 new_state, note = "EFFECT_UNKNOWN", "a process with the recorded PID is alive but ownership is unproven"
             else:
-                new_state, note = "INTERRUPTED", "process ended while Studio was down; effects need review"
+                down = max(seen, t["started"] or 0) if seen else None
+                when = time.strftime(" at about %H:%M on %Y-%m-%d", time.localtime(down)) if down else ""
+                new_state, note = "INTERRUPTED", f"Studio or the PC went down{when}, before this was finished."
             metered_started = bool(cp.get("reservation_usd")) and t["state"] in ("STARTING", "RUNNING")
             billed = None if (metered_started or new_state == "EFFECT_UNKNOWN") else 0
             self._end(t["id"], new_state, cp.get("ledger_id"), billed, error=note)
+            if new_state == "INTERRUPTED" and t["started"] and seen:
+                self.store.x("UPDATE tasks SET ended=? WHERE id=?", (max(seen, t["started"]), t["id"]))
             # Read-only chat and study turns have no side effects to review: only agent tasks get a repair packet.
             # An unknown mode stays conservative and opens a repair, matching the prior behavior.
             if t["state"] in ("STARTING", "RUNNING") and cp.get("mode") not in ("chat", "study"):
@@ -1091,7 +1153,7 @@ class Supervisor:
         for d in list(tmp.glob(CHAT_DIR_PREFIX + "*")) + list(tmp.glob("aesop-verify-*")):
             try:
                 if d.is_dir() and not _is_link(str(d)) and d.stat().st_mtime < cutoff:
-                    shutil.rmtree(d, ignore_errors=True)
+                    remove_tree(d, 1)
             except OSError:
                 pass
         # sweep: reservations still open whose task is terminal or unknown (crash between the two writes)

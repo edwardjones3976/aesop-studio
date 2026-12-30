@@ -1,7 +1,6 @@
 """Roundtable planning (design-ready, non-executing), lane discovery and the provider naming rule."""
 import json
 import os
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +12,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import lanes, ledger, providers, roundtable, roundtable_compare  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor  # noqa: E402
+from aesop_studio.tasks import Supervisor, remove_tree  # noqa: E402
 
 
 def fake_lane(lid, cls="speaker", speaker=True, readiness="VERIFIED_READY", route_id=None):
@@ -41,7 +40,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def draft(self, **kw):
         body = {"mode": "general", "objective": "Choose a storage engine for project notes", "deliverable": "memo",

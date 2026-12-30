@@ -11,14 +11,14 @@ import json
 import re
 import time
 
-from . import providers
+from . import awake, providers
 from .security import redact
 from .store import Store, new_id
 from .tasks import TERMINAL
 
 STATUSES = ("todo", "doing", "done", "failed")
 MAX_ITEMS = 200
-DRAFT_TIMEOUT = 120
+DRAFT_TIMEOUT = 300
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS plan_items(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'todo',
@@ -150,8 +150,8 @@ def draft(store: Store, sup, svc, pid: str) -> dict:
               'items: [{"step": "<one action, under 20 words>"}] with at most 8 items, most urgent first. '
               "Return [] if nothing new is needed.")
     tid = sup.create(p, route, prompt, mode="chat", timeout=DRAFT_TIMEOUT)
-    end = time.time() + DRAFT_TIMEOUT + 30
-    while time.time() < end:
+    end = awake.now() + DRAFT_TIMEOUT + 30
+    while awake.now() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
             break

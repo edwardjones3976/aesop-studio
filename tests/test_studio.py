@@ -18,7 +18,7 @@ from aesop_studio.security import ScopeError, contained_path, extract, redact, s
 from aesop_studio.server import make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import Supervisor, TERMINAL  # noqa: E402
+from aesop_studio.tasks import Supervisor, TERMINAL, remove_tree  # noqa: E402
 
 
 def wait_state(sup, tid, states=TERMINAL, timeout=30):
@@ -46,7 +46,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.store.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
 
 class TestWorkflow(Base):
@@ -327,7 +327,8 @@ class TestHttp(unittest.TestCase):
         cls.srv.shutdown()
         cls.srv.server_close()
         cls.srv.app.store.close()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        cls.srv.app._instance_lock.close()
+        remove_tree(cls.tmp)
 
     def req(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

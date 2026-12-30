@@ -21,9 +21,9 @@ import threading
 import time
 from pathlib import Path, PurePosixPath
 
-from . import local_brain_client, providers, testrun
+from . import awake, local_brain_client, providers, testrun
 from .security import log, redact
-from .tasks import BUILD_TIMEOUT, TERMINAL, _is_link
+from .tasks import BUILD_TIMEOUT, OPEN_REPAIR_STATES, TERMINAL, _is_link
 
 PROMPT_CHARS = 56_000   # one review turn, for a reviewer without a limit of its own
 TURNS_BEFORE_ASKING = 40  # then a review pauses for the owner's Continue; a metered reviewer pauses after every turn
@@ -444,6 +444,8 @@ def _same(a: dict, b: dict) -> bool:
     short = min(len(x), len(y))
     if a["problem"] == b["problem"]:
         return a["line"] == b["line"]
+    if a["line"] and b["line"] and a["line"] != b["line"] or a.get("shown") and b.get("shown") and _plain(a["quote"]) != _plain(b["quote"]):
+        return False  # alike in words, but about different code: a repeat in the list does less harm than a lost issue
     if a.get("last") and not b.get("last"):
         return any(re.search(r"[_\d]", w) for w in x & y) or short >= 4 and len(x & y) >= SAME_LAST * short
     return short >= 4 and len(x & y) >= SAME * short
@@ -499,8 +501,8 @@ def _drop_work(store, tid: str) -> None:
 
 def _wait(sup, tid: str, stopped=lambda: False) -> dict:
     cancelled = None
-    end = time.time() + 2 * REVIEW_TIMEOUT + 60  # the supervisor may run a failed turn once more
-    while time.time() < end:
+    end = awake.now() + 2 * REVIEW_TIMEOUT + 60  # the supervisor may run a failed turn once more
+    while awake.now() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
             return t
@@ -839,6 +841,51 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
     return {"task": sup.get(tid), "review_plan": nxt}
 
 
+def go_on(store, sup, svc, tid: str) -> dict:
+    """Owner: finish a build that was cut off or failed. The new build starts from the files as they are now, and its
+    review and Accept cover what the first one had changed too."""
+    with _accept_lock:
+        old = sup.get(tid)
+        cp = json.loads(old["checkpoint"] or "{}")
+        if old["state"] not in ("INTERRUPTED", "FAILED") or cp.get("mode") != "agent":
+            raise ValueError("only a build that was cut off or failed can be continued")
+        if cp.get("continued_as"):
+            raise ValueError("this build was already continued")
+        if store.one("SELECT id FROM tasks WHERE project_id=? AND created>? AND started IS NOT NULL AND checkpoint LIKE "
+                     "'%\"mode\": \"agent\"%'", (old["project_id"], old["created"])):
+            raise ValueError("another build has worked in this project since, so the two can't be told apart any more; "
+                             "start this one again as a new task")
+        first = old
+        while before := json.loads(first["checkpoint"] or "{}").get("continues"):
+            first = sup.get(before) or first
+            if first["id"] != before:
+                break
+        prompt = first["prompt"]
+        if old["started"]:
+            note = ("\n\n[This task was started in this project before, but it was cut off. Some files may be missing or half "
+                    "written. Look at what is there first, keep what is right, finish the rest, and don't start over.]")
+            from .local_builder import MAX_TASK
+            if old["provider"] != "local-brain" or len(prompt) + len(note) <= MAX_TASK:
+                prompt += note
+        new = sup.create(svc.project(old["project_id"]), old["provider"], prompt, mode="agent", timeout=BUILD_TIMEOUT,
+                         continues=tid)
+        t = sup.get(new)
+        if t["state"] == "BLOCKED_OWNER":
+            raise ValueError(t["error"])
+        from .plan import ensure_schema as plan_schema
+        plan_schema(store)
+        with store.tx() as c:
+            c.execute("UPDATE tasks SET checkpoint=? WHERE id=?", (json.dumps({**cp, "continued_as": new}), tid))
+            c.execute("UPDATE plan_items SET task_ref=? WHERE task_ref=?", (new, tid))  # the plan follows the build that goes on
+        for r in store.q("SELECT id,status FROM repairs WHERE task_id=?", (tid,)):
+            if r["status"] in OPEN_REPAIR_STATES:
+                sup.resolve_repair(r["id"], "the owner continued this build")
+        rec = get(store, tid) or {}
+        plan(store, new, rec.get("reviewer"), rec.get("round", 1), parent=rec.get("parent"))
+    watch(store, sup, svc, new)
+    return t
+
+
 def _chain_files(store, sup, build_tid: str) -> tuple[list[str], bool]:
     """(files, complete): every file this build changed, together with the earlier rounds it fixes."""
     files, complete, tid = set(), True, build_tid
@@ -889,8 +936,11 @@ def _git(root: str, *args: str, stdin: str | None = None) -> subprocess.Complete
     env.update(GIT_LITERAL_PATHSPECS="1", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="none")
     try:
         return subprocess.run(["git", "-C", root, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
-                               "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
+                               "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.longpaths=true",
+                               # The owner registered this folder. After a Windows reinstall, or on a drive from another
+                               # PC, its files belong to an old account, and git would refuse to work there at all.
+                               "-c", f"safe.directory={Path(root).as_posix()}", *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=env,
                               input=stdin,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -951,6 +1001,9 @@ def _save(root: str, rec: dict, build: dict) -> dict:
         top = _git(root, "rev-parse", "--show-toplevel")
     except ValueError:  # no git on this PC
         top = None
+    if top and top.returncode != 0 and (Path(root) / ".git").exists():  # there is a history, so don't say there is none
+        raise ValueError("git could not open this project's history, so nothing was accepted: "
+                         + redact(" ".join((top.stderr or top.stdout).split()))[:300])
     if not top or top.returncode != 0 or not top.stdout.strip() \
             or Path(top.stdout.strip()).resolve() != Path(root).resolve():
         return {"state": "NOT_GIT", "note": "this folder has no git history of its own, so only your yes was recorded"}
@@ -976,7 +1029,7 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     files = [f for f in reviewed["files"] if f not in ignored]
     # Asked in one go and matched here: a long list of names would not fit on a Windows command line.
     dirty = set(_git_ok(root, "diff", "--name-only", "--no-renames", "--relative", "--ignore-submodules=dirty",
-                            "-z", "HEAD").split("\0"))
+                            "--no-ext-diff", "--no-textconv", "-z", "HEAD").split("\0"))
     dirty |= set(_git_ok(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
     files = [f for f in files if f in dirty]
     if not files:

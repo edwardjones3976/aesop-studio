@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import providers
+from . import awake, providers
 from .security import redact
 from .tasks import TERMINAL
 
@@ -87,8 +87,8 @@ class Drive:
             "the goal is met or cannot be met.")
         tid = self.sup.create(run["project"], run["provider"], prompt, mode="chat", timeout=STEP_TIMEOUT,
                               images=[shot_path])
-        end = time.time() + STEP_TIMEOUT + 30
-        while time.time() < end:
+        end = awake.now() + STEP_TIMEOUT + 30
+        while awake.now() < end:
             t = self.sup.final(tid)
             if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
                 break

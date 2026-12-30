@@ -13,6 +13,7 @@ os.environ["AESOP_PROBE_OFFLINE"] = "1"
 from aesop_studio import safety  # noqa: E402
 from aesop_studio.server import App, _lock_data_dir  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
+from aesop_studio.tasks import remove_tree  # noqa: E402
 
 DAY = 86400
 
@@ -30,7 +31,7 @@ class TestSafety(unittest.TestCase):
         con.close()
 
     def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        remove_tree(self.tmp)
 
     def damage(self):
         raw = bytearray(self.db.read_bytes())
@@ -77,6 +78,29 @@ class TestSafety(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertTrue(mine.exists())
         self.assertEqual(len(list(mine.parent.iterdir())), safety.KEEP + 1)  # no half-made files
+
+    def test_a_clock_set_back_gives_one_copy_a_day_and_pushes_out_no_good_ones(self):
+        ahead = 1_800_000_000
+        for day in range(safety.KEEP):
+            safety.daily_copy(self.tmp, ahead + day * DAY)
+        back = ahead - 100 * DAY
+        made = safety.daily_copy(self.tmp, back)
+        self.assertTrue(made.exists())  # the newest work is in it, although its name sorts first
+        self.assertEqual([safety.daily_copy(self.tmp, back + h * 3600) for h in range(1, 20)], [None] * 19)
+        self.assertEqual(len(safety.copies(self.tmp)), safety.KEEP)
+
+    def test_a_cut_off_copy_is_cleared_and_owner_files_stay(self):
+        folder = self.tmp / "auto-backups"
+        folder.mkdir()
+        left = folder / "aesop-20260101-000000.partial"
+        mine = [folder / "aesop-before-update.db", folder / "aesop-mine.partial"]
+        for p in (left, *mine):
+            p.write_text("x", encoding="utf-8")
+        for day in range(safety.KEEP + 2):
+            safety.daily_copy(self.tmp, 1_800_000_000 + day * DAY)
+        self.assertFalse(left.exists())
+        self.assertTrue(all(p.exists() for p in mine))
+        self.assertNotIn(mine[0], safety.copies(self.tmp))
 
     def test_a_copy_that_fails_its_check_replaces_nothing(self):
         good = safety.daily_copy(self.tmp, 1_800_000_000)

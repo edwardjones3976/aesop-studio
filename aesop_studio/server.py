@@ -22,6 +22,7 @@ from pathlib import Path
 
 from . import (
     arena,
+    awake,
     backup,
     browse_agent,
     cost_planner,
@@ -142,6 +143,18 @@ def route(method: str, pattern: str):
     return deco
 
 
+def _sendable(value):
+    """What the page sent, without null characters and halves of characters (a cut emoji, for example). No command line
+    can hold the first and no database or pipe the second, so one of them would fail the whole request later."""
+    if isinstance(value, str):
+        return re.sub("[\0\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, list):
+        return [_sendable(v) for v in value]
+    if isinstance(value, dict):
+        return {_sendable(k): _sendable(v) for k, v in value.items()}
+    return value
+
+
 class Handler(BaseHTTPRequestHandler):
     app: App
     server_version = "AesopStudio"
@@ -186,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, default=str).encode(), "application/json")
 
     def err(self, code: int, msg: str):
+        if code not in (401, 404):  # why something was refused, or the log shows it as any other request
+            self._log(f"  refused ({code}): {redact(' '.join(str(msg).split()))[:300]}\n")
         self.json({"error": msg}, code)
 
     def _session(self) -> str | None:
@@ -202,7 +217,7 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > 1_000_000:
             raise ValueError("request too large")
         raw = self.rfile.read(n) if n else b"{}"
-        data = json.loads(raw or b"{}")
+        data = _sendable(json.loads(raw or b"{}"))
         if not isinstance(data, dict):
             raise ValueError("the request body must be a JSON object")
         return data
@@ -900,6 +915,11 @@ class Handler(BaseHTTPRequestHandler):
         self.json(team.send_fixes(self.app.store, self.app.sup, self.app.svc, tid,
                                   [int(x) for x in picked] if isinstance(picked, list) else None, b.get("note") or ""), 202)
 
+    @route("POST", r"/api/tasks/(\w+)/continue")
+    def task_continue(self, sess, tid):
+        self._task(tid)
+        self.json(team.go_on(self.app.store, self.app.sup, self.app.svc, tid), 202)
+
     @route("POST", r"/api/tasks/(\w+)/accept")
     def task_accept(self, sess, tid):
         self._task(tid)
@@ -1157,14 +1177,17 @@ def make_server(data_dir: str, port: int, tries: int = 1, fallback_ephemeral: bo
 
 
 def note_start(data: Path, store) -> Path:
-    """Write server.running, which only a wanted stop removes. When it is still there, the last run ended by a crash, a
-    forced close or a PC that went down: say so in the log and the events, or nobody could tell afterwards."""
+    """Write server.running, which only a wanted stop removes. When it is still there, the last run ended some other
+    way. Windows shutting down normally is one of them, so the words must not claim a crash."""
     running, stamp = data / "server.running", "%Y-%m-%d %H:%M:%S"
     try:
         began = running.read_text(encoding="utf-8").strip()[:40]
         seen = time.strftime(stamp, time.localtime(running.stat().st_mtime))
-        Handler._log(f"The last run was not stopped by the owner: started {began}, last seen running {seen}.\n")
-        store.event("studio_ended_unexpectedly", None, started=began, last_seen=seen)
+        went_down = time.time() - awake.uptime() > running.stat().st_mtime
+        Handler._log(f"The last run ended without Studio's own stop: started {began}, last seen running {seen}. "
+                     + ("The PC itself has been off or restarted since.\n" if went_down else "Windows shutting down or "
+                        "restarting, a power loss, a forced close and a crash all look like this.\n"))
+        store.event("studio_ended_without_stop", None, started=began, last_seen=seen)
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:
@@ -1211,8 +1234,10 @@ def main(argv=None):
     print(f"Aesop Studio listening on http://127.0.0.1:{a.port} (loopback only)")
     print(f"One-time launch link written to {link_file}")
 
+    awake.log = Handler._log
+
     def relogin_watch():
-        noted = time.monotonic()
+        noted, asleep = time.monotonic(), awake.uptime() - awake.now()
         while True:
             time.sleep(0.5)
             if time.monotonic() - noted > 60:
@@ -1221,6 +1246,10 @@ def main(argv=None):
                     os.utime(running)  # tells the next run how long this one lived
                 except OSError:
                     pass
+                slept, asleep = awake.uptime() - awake.now() - asleep, awake.uptime() - awake.now()
+                if slept > 60:
+                    Handler._log(f"The PC slept for about {round(slept / 60)} min and is awake again since "
+                                 f"{time.strftime('%Y-%m-%d %H:%M')}\n")
             if relogin_file.exists():
                 try:
                     relogin_file.unlink()
@@ -1245,6 +1274,7 @@ def main(argv=None):
                 Handler._log(f"The daily copy of the database was not made: {type(e).__name__}: {redact(str(e))}\n")
             time.sleep(3600)
 
+    threading.Thread(target=srv.app.sup.note_changes, args=(srv.app.reconciled,), daemon=True).start()
     threading.Thread(target=relogin_watch, daemon=True).start()
     threading.Thread(target=copy_watch, daemon=True).start()
     threading.Thread(target=reverify_watch, daemon=True).start()

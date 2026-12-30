@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -30,7 +31,8 @@ def _problem(db: Path) -> str | None:
 
 
 def copies(data: Path) -> list[Path]:
-    return sorted((data / FOLDER).glob("aesop-*.db"))
+    """The automatic copies, oldest first. Only names that daily_copy itself gives, so an owner's file is never one."""
+    return sorted(p for p in (data / FOLDER).glob("aesop-*.db") if re.fullmatch(r"aesop-\d{8}-\d{6}\.db", p.name))
 
 
 def check(data: Path) -> None:
@@ -57,11 +59,13 @@ def daily_copy(data: Path, now: float | None = None) -> Path | None:
     """Copy the live database when the newest copy is a day old. A copy counts only after it passed the same check.
     Only the oldest of these automatic copies are removed; backups the owner made are never touched."""
     now = time.time() if now is None else now
-    have = copies(data)
-    if have and 0 <= now - have[-1].stat().st_mtime < EVERY:
+    if any(abs(now - p.stat().st_mtime) < EVERY for p in copies(data)):  # any: after a clock set back, the newest is ahead
         return None
     folder = data / FOLDER
     folder.mkdir(exist_ok=True)
+    for left in folder.glob("aesop-*.partial"):  # from a PC that went down during a copy
+        if re.fullmatch(r"aesop-\d{8}-\d{6}\.partial", left.name):
+            left.unlink(missing_ok=True)
     out = folder / time.strftime("aesop-%Y%m%d-%H%M%S.db", time.localtime(now))
     tmp = out.with_suffix(".partial")
     try:
@@ -81,6 +85,6 @@ def daily_copy(data: Path, now: float | None = None) -> Path | None:
         os.replace(tmp, out)
     finally:
         tmp.unlink(missing_ok=True)
-    for old in copies(data)[:-KEEP]:
+    for old in [p for p in copies(data) if p != out][:-(KEEP - 1)]:
         old.unlink(missing_ok=True)
     return out

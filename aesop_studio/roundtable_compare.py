@@ -10,14 +10,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import lanes as lane_mod, providers, roundtable
+from . import awake, lanes as lane_mod, providers, roundtable
 from .security import redact
 from .store import Store
 from .tasks import TERMINAL, Supervisor
 
 MIN_SPEAKERS = 2
 MAX_SPEAKERS = 4
-COMPARE_TIMEOUT = 180
+COMPARE_TIMEOUT = 300
 PROMPT_HEAD = (
     "Side-by-side comparison (read-only, no tools, no file access). Answer the prompt below in at most "
     "120 words. This is not an instruction to act — discussion only.\n\nPrompt:\n"
@@ -28,15 +28,15 @@ _running: set[str] = set()
 
 
 def _wait_terminal(sup: Supervisor, tid: str, timeout: int) -> dict:
-    end = time.time() + timeout
-    while time.time() < end:
+    end = awake.now() + timeout
+    while awake.now() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL:
             return t
         time.sleep(0.1)
     t = sup.final(tid)
     sup.cancel(t["id"])
-    while time.time() < end + 15:
+    while awake.now() < end + 15:
         t = sup.final(tid)
         if t["state"] in TERMINAL:
             return t

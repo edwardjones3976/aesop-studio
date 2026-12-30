@@ -2,7 +2,6 @@
 import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 import threading
@@ -18,7 +17,7 @@ os.environ.setdefault("AESOP_SIMULATED_ROUTE", "1")
 from aesop_studio import perplexity_api, providers  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
 from aesop_studio.store import Store  # noqa: E402
-from aesop_studio.tasks import TERMINAL, Supervisor  # noqa: E402
+from aesop_studio.tasks import TERMINAL, Supervisor, remove_tree  # noqa: E402
 
 # what `agy models` printed on the owner's PC on 2026-12-28
 LISTED = [f"gemini-{family}-{level}" for family in ("4-neon", "4-carbon", "helium", "4-hydrogen")
@@ -29,7 +28,7 @@ LISTED = [f"gemini-{family}-{level}" for family in ("4-neon", "4-carbon", "heliu
 class EffortLock(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="aesop-effort-"))
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(remove_tree, self.tmp)
         self.store = Store(self.tmp / "data")
         self.addCleanup(self.store.close)
 

@@ -1128,6 +1128,12 @@ class LocalBrain(unittest.TestCase):
             self.talker(*self.SAID[:2], read, done)
             self.assertRegex(local_brain_client._talk({"goal": "x"})[1], r"\[Brain asked Codex \(its open chat\) and used its tools on this PC \(READ\) before")
 
+    def test_a_talk_program_that_does_not_start_leaves_brain_to_answer_alone(self):
+        self.talker(*self.SAID)
+        with mock.patch.object(local_brain_client.subprocess, "Popen", side_effect=PermissionError("no")), \
+                mock.patch.object(local_brain_client, "_chat", side_effect=[local_brain_client.Asking({"goal": "x"}), "Mine."]):
+            self.assertEqual(local_brain_client._answer("[user]\nAsk Codex."), "Mine." + local_brain_client.ALONE.format("its program did not start"))
+
     def test_a_talk_that_takes_too_long_is_ended(self):
         self.talker(*self.SAID, then="import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); time.sleep(60)")
         began = time.monotonic()
@@ -1137,9 +1143,9 @@ class LocalBrain(unittest.TestCase):
 
     def test_studio_waits_longer_only_when_brain_can_ask_others(self):
         from aesop_studio.services import _chat_timeout
-        self.assertEqual((_chat_timeout("local-brain"), _chat_timeout("codex")), (390, 300))
+        self.assertEqual((_chat_timeout("local-brain"), _chat_timeout("codex")), (390, 900))
         self.talker()
-        self.assertEqual((_chat_timeout("local-brain"), _chat_timeout("codex")), (2040, 300))
+        self.assertEqual((_chat_timeout("local-brain"), _chat_timeout("codex")), (2040, 900))
 
     def test_chat_and_build_are_the_only_modes_and_they_cost_nothing(self):
         argv = providers.build_argv("local-brain", "chat", "cwd", "out.txt", prompt="hi")
