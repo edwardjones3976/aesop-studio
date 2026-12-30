@@ -14,7 +14,7 @@ from unittest import mock
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import providers, roundtable_live, services, tasks, team, testrun  # noqa: E402
+from aesop_studio import awake, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
 from aesop_studio.security import extract  # noqa: E402
 from aesop_studio.server import _sendable, make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
@@ -281,6 +281,131 @@ class TestRoundtable(Base):
         broker._synthesize("r", {"speakers": lanes, "state": state, "stop": threading.Event()})
         self.assertIn("## The memo", saved["memo"])
         self.assertEqual(seen[0], ("gap", "claude could not write the memo (FAILED: quota)."))
+
+
+class TestSleepAndPowerLoss(Base):
+    CONTINUOUS, SYSTEM = awake.ES_CONTINUOUS, awake.ES_SYSTEM_REQUIRED
+
+    def until(self, what, seconds=20):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue(what())
+
+    def test_windows_is_asked_to_stay_up_only_while_something_runs(self):
+        calls = []
+        with mock.patch.object(awake, "_keeper", mock.Mock()), \
+                mock.patch.object(awake, "_request", lambda flags: calls.append(flags) or 1):
+            threading.Thread(target=awake._keep, daemon=True).start()
+            time.sleep(0.1)
+            self.assertEqual(calls, [])
+            with awake.holding():
+                self.until(lambda: calls == [self.CONTINUOUS | self.SYSTEM])
+                with awake.holding():
+                    pass
+                time.sleep(0.1)
+                self.assertEqual(len(calls), 1)  # the other one is still at work
+            self.until(lambda: calls[1:] == [self.SYSTEM, self.CONTINUOUS])
+
+    @unittest.skipUnless(os.name == "nt", "asks Windows itself")
+    def test_windows_takes_the_request(self):
+        self.assertTrue(awake._request(self.CONTINUOUS | self.SYSTEM))
+        self.assertEqual(awake._request(self.CONTINUOUS), self.CONTINUOUS | self.SYSTEM)  # what was set before this call
+        self.assertGreaterEqual(awake.uptime() + 1, awake.now())
+
+    def test_a_task_holds_it_and_lets_go_even_when_it_fails(self):
+        for code, state in (("print('hi')", "COMPLETED"), ("raise SystemExit(3)", "FAILED")):
+            seen = []
+            real = tasks._cap_output
+            with mock.patch.object(tasks, "_cap_output", lambda text: seen.append(awake._open) or real(text)):
+                self.assertEqual(self.run_child(code)["state"], state)
+            self.assertEqual(seen, [1])
+            self.until(lambda: awake._open == 0)
+
+    def test_the_time_the_pc_slept_does_not_count(self):
+        clock = {"now": 100.0, "up": 100.0}
+        ended = []
+        with mock.patch.object(awake, "now", lambda: clock["now"]), mock.patch.object(awake, "uptime", lambda: clock["up"]), \
+                mock.patch.object(awake, "CHECK_S", 0.02):
+            limit = awake.Limit(60)
+            limit.watch(lambda: ended.append(1))
+            clock["up"] += 8 * 3600  # a night's sleep
+            time.sleep(0.2)
+            self.assertEqual((ended, limit.left(), limit.slept()), ([], 60, 8 * 3600))
+            clock["now"] += 61
+            self.until(lambda: ended == [1], 5)
+
+    def cut_off(self, prompt="Write two files", created=None):
+        """A build that had written one file when the power went."""
+        tid = new_id("task")
+        out = self.store.data_dir / "task-output" / f"{tid}.log"
+        out.parent.mkdir(exist_ok=True)
+        Path(str(out) + ".before.json").write_text(json.dumps({"entries": tasks.snapshot(str(self.root))[0], "truncated": False}))
+        (self.root / "one.txt").write_text("half")
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,cwd,output_path,created,started,checkpoint) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?)", (tid, self.pid, "simulated", prompt, "RUNNING", str(self.root), str(out),
+                                                     (created or time.time()) - 600, time.time() - 600, json.dumps({"mode": "agent"})))
+        team.plan(self.store, tid, None)
+        self.sup.note_changes(self.sup.reconcile())
+        return tid
+
+    def test_a_build_that_was_cut_off_says_when_and_what_it_had_changed(self):
+        running = self.store.data_dir / "server.running"
+        running.write_text("then")
+        os.utime(running, (time.time() - 300,) * 2)
+        t = self.sup.get(self.cut_off())
+        self.assertEqual(t["state"], "INTERRUPTED")
+        self.assertRegex(t["error"], r"^Studio or the PC went down at about \d\d:\d\d on [\d-]+, before this was finished\.$")
+        self.assertAlmostEqual(t["ended"], time.time() - 300, delta=30)
+        self.assertEqual(json.loads(t["changed_files"])["added"], ["one.txt"])
+
+    def test_continue_finishes_it_and_covers_what_both_changed(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (f"agent_ack:{self.pid}", "on"))
+        first = self.cut_off()
+        told = []
+
+        def build(route, mode, cwd, last, model, prompt=None, **_more):
+            told.append(prompt)
+            return [sys.executable, "-c", "open('two.txt', 'w').write('done')"]
+        with mock.patch.object(providers, "build_argv", build):
+            second = team.go_on(self.store, self.sup, self.svc, first)["id"]
+            t = self.wait(second)
+        self.assertEqual(t["state"], "COMPLETED", t["error"])
+        self.assertTrue(told[0].startswith("Write two files\n\n[This task was started in this project before"))
+        self.assertEqual(sorted(json.loads(t["changed_files"])["added"]), ["one.txt", "two.txt"])
+        self.assertEqual(json.loads(self.sup.get(first)["checkpoint"])["continued_as"], second)
+        self.assertEqual(self.store.q("SELECT id FROM repairs WHERE status LIKE 'OPEN%'"), [])
+        for tid, why in ((first, "already continued"), (second, "cut off or failed")):
+            with self.assertRaisesRegex(ValueError, why):
+                team.go_on(self.store, self.sup, self.svc, tid)
+        self.store.x("UPDATE tasks SET state='FAILED' WHERE id=?", (second,))  # cut off a second time: the task is not wrapped twice
+        with mock.patch.object(providers, "build_argv", build):
+            self.wait(team.go_on(self.store, self.sup, self.svc, second)["id"])
+        self.assertEqual(told[1], told[0])
+
+    def test_continue_is_refused_when_another_build_came_after(self):
+        old, _new = self.cut_off(created=time.time() - 60), self.cut_off("Another")
+        with self.assertRaisesRegex(ValueError, "another build has worked"):
+            team.go_on(self.store, self.sup, self.svc, old)
+
+    def test_a_chat_that_was_cut_off_offers_retry(self):
+        sent = self.svc.send(self.pid, self.cid, "Hi", [], "simulated")
+        self.wait(sent["task_id"])
+        self.store.x("UPDATE tasks SET state='RUNNING', started=? WHERE id=?", (time.time(), sent["task_id"]))
+        self.store.x("UPDATE messages SET status='submitted', content='' WHERE role='assistant'")
+        self.sup.reconcile()
+        m = self.svc.messages(self.pid, self.cid)[-1]
+        self.assertEqual(m["status"], "failed")
+        self.assertRegex(m["content"], r"^Interrupted: Studio or the PC went down.*Press Retry to ask again\.$")
+
+    def test_the_log_says_when_the_pc_itself_was_off(self):
+        for up, said in ((60, "The PC itself has been off"), (10 ** 7, "a crash all look like this")):
+            running = self.store.data_dir / "server.running"
+            running.write_text("then")
+            os.utime(running, (time.time() - 3600,) * 2)
+            with mock.patch.object(awake, "uptime", return_value=up), mock.patch.object(server.Handler, "_log") as log:
+                server.note_start(self.store.data_dir, self.store)
+            self.assertIn(said, log.call_args_list[0][0][0])
 
 
 class TestFolders(Base):

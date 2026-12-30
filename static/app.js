@@ -1515,7 +1515,11 @@ async function bootData() {
     S.csrf = s.csrf;
     S.profile = s.profile;
     $("signOutBtn").hidden = false;
-    if (s.reconciled && s.reconciled.length) recovered = `Recovered after restart: ${s.reconciled.length} unfinished task(s) marked ${[...new Set(s.reconciled.map((r) => r.to))].join(", ")}. Nothing was replayed automatically.`;
+    if (s.reconciled && s.reconciled.length) {
+      const cut = s.reconciled.filter((r) => r.task_id && r.to === "INTERRUPTED").length, n = s.reconciled.length;
+      recovered = cut === n ? `Studio or the PC went down while ${n === 1 ? "a task was" : `${n} tasks were`} running. Press Continue on a build, or Retry on a chat message, to go on. Nothing was started again by itself.`
+        : `Recovered after restart: ${n} unfinished item(s) marked ${[...new Set(s.reconciled.map((r) => r.to))].join(", ")}. Nothing was started again by itself.`;
+    }
   } catch (e) {
     $("view").replaceChildren(h("div", { class: "empty welcome" }, h("div", { class: "eico" }, icon("shield")), h("div", { class: "et" }, h("strong", {}, "Sign-in needed"),
       h("p", {}, "Open the one-time launch link from launch-link.txt (start.ps1 opens it for you). This keeps other websites and local programs from using your Studio."))));
@@ -3179,7 +3183,7 @@ async function renderAgent(selected) {
     h("option", { value: "" }, "No review"),
     ...rv.reviewers.map((r) => h("option", { value: r, selected: r === rvPick }, `${routeName(r)} reviews it`)));
   const rvRow = h("div", { class: "row rv-row" }, h("label", { for: "buildReviewer", class: "faint" }, "Second opinion"), rvSel,
-    h("span", { class: "faint", id: "buildReviewerHelp" }, `When the build finishes, Studio runs the project's tests on this PC (3-minute limit, no keys in the environment), then another AI reviews the change and the results (read-only). Fixes go back only when you say so; at most ${rv.max_rounds} rounds.`));
+    h("span", { class: "faint", id: "buildReviewerHelp" }, `When the build finishes, Studio runs the project's tests on this PC (15-minute limit, no keys in the environment), then another AI reviews the change and the results (read-only). Fixes go back only when you say so; at most ${rv.max_rounds} rounds.`));
   const blockNote = h("div");
   const draftKey = "aesop.draft.build." + pid;
   const ta = h("textarea", { "aria-label": "Agent task", placeholder: "Describe a bounded coding task to run inside the project folder…" });
@@ -3257,6 +3261,12 @@ function showTask(tid, el, openTask, rv) {
   const cancelBtn = abtn("Cancel", () => guard(async () => { const c = await api("POST", `/api/tasks/${tid}/cancel`); banner(c.note, ""); }), "danger sm", "stop");
   const saveBtn = abtn("Save result", () => guard(async () => { const a = await api("POST", `/api/tasks/${tid}/save`); S.preview = a && a.id; banner("Task result saved to project.", "ok"); }), "sm", "bookmark");
   const copyResult = copyBtn(() => arenaParseCheckpoint(W.tid === tid && W.task).result || (W.tid === tid ? W.text : ""), "result", { label: "Copy result", cls: "btn sm" });
+  const contBtn = abtn("Continue", async () => {
+    try { const t = await api("POST", `/api/tasks/${tid}/continue`); banner(`Continued as task ${t.id}.`, "ok"); openTask(t.id); }
+    catch (e) { banner(e.message, "bad"); }
+  }, "primary sm", "send");
+  contBtn.title = "Finish this build from the files as they are now"; contBtn.hidden = true;
+  const contLine = h("p", { hidden: true });
   cancelBtn.hidden = true; saveBtn.hidden = true; copyResult.hidden = true;
   const fProv = h("b"), fCwd = h("b"), fStart = h("b"), fEnd = h("b"), fExit = h("b");
   const exitSpan = h("span", {}, "exit ", fExit);
@@ -3267,8 +3277,8 @@ function showTask(tid, el, openTask, rv) {
     h("button", { type: "button", class: "linkish", onclick: (e) => openInspector("changes", e.currentTarget) }, icon("diff", "sm"), "View changes"));
   facts.hidden = true; chLine.hidden = true;
   const review = h("section", { class: "rvbox", "aria-label": "Review", "aria-live": "polite" });
-  el.replaceChildren(h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "ttl" }, title, pill), h("div", { class: "row" }, cancelBtn, copyResult, saveBtn)),
-    h("div", { class: "section" }, loading, facts, errBox, chLine, views)), review);
+  el.replaceChildren(h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "ttl" }, title, pill), h("div", { class: "row" }, contBtn, cancelBtn, copyResult, saveBtn)),
+    h("div", { class: "section" }, loading, facts, errBox, contLine, chLine, views)), review);
   reviewPanel(tid, review, openTask, rv);
   let wasDone = null; let errSig = null; let pillState = null;
   const upd = () => {
@@ -3279,6 +3289,9 @@ function showTask(tid, el, openTask, rv) {
     loading.hidden = true; facts.hidden = false;
     const done = DONE.includes(t.state);
     title.textContent = `Task ${t.id}`;
+    const went = arenaParseCheckpoint(t).continued_as;
+    contBtn.hidden = !!went || !(t.state === "INTERRUPTED" || (t.state === "FAILED" && t.started));
+    if (went && contLine.hidden) { contLine.hidden = false; contLine.replaceChildren(h("button", { type: "button", class: "linkish", onclick: () => openTask(went) }, `Continued as task ${went} →`)); }
     if (pillState !== t.state) { pillState = t.state; pill.replaceChildren(statePill(t.state)); }
     fProv.textContent = routeName(t.provider); fCwd.textContent = t.cwd || "—"; fStart.textContent = fmtTime(t.started); fEnd.textContent = fmtTime(t.ended);
     const hasExit = t.exit_code !== null && t.exit_code !== undefined; exitSpan.hidden = !hasExit; if (hasExit) fExit.textContent = String(t.exit_code);

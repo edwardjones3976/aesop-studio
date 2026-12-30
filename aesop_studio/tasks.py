@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import ledger, openai_api, perplexity_api, providers, winjob
+from . import awake, ledger, openai_api, perplexity_api, providers, winjob
 from .security import redact, validate_root
 from .store import Store, new_id
 
@@ -510,9 +510,10 @@ class Supervisor:
     # ---- lifecycle ----
     def create(self, project: dict, route_id: str, prompt: str, mode: str = "agent",
                timeout: int = DEFAULT_TIMEOUT, images: list[str] | None = None, research: dict | None = None,
-               study: dict | None = None) -> str:
+               study: dict | None = None, continues: str | None = None) -> str:
         """mode: "agent" (writes in the project root), "chat" (temp sandbox), or "study" (read-only reference study in
-        Studio's own studies/ folder with the R.E.A. MCP server attached; never counts as the project's writer)."""
+        Studio's own studies/ folder with the R.E.A. MCP server attached; never counts as the project's writer).
+        continues: the build that this one finishes. Its changes count from where that one began."""
         if mode == "agent":
             root = validate_root(project["root"], self.store.data_dir)
             saved = self.store.one("SELECT root FROM projects WHERE id=? AND archived=0", (project["id"],))
@@ -530,7 +531,8 @@ class Supervisor:
                       (tid, project["id"], route_id, prompt, "CREATED", project["root"] if mode == "agent" else None,
                        out_path, now, json.dumps({"mode": mode, "timeout": timeout,
                                                   **({"images": images} if images else {}),
-                                                  **({"study": study} if study else {})})))
+                                                  **({"study": study} if study else {}),
+                                                  **({"continues": continues} if continues else {})})))
         self.store.event("task_state", project["id"], task_id=tid, state="CREATED", mode=mode)
         if busy:
             self._end(tid, "BLOCKED_OWNER", None, None,
@@ -558,7 +560,7 @@ class Supervisor:
         try:
             if mode == "agent":
                 cwd = project["root"]
-                before, truncated = snapshot(cwd)
+                before, truncated = self._before(continues) or snapshot(cwd)
                 Path(out_path + ".before.json").write_text(json.dumps({"entries": before, "truncated": truncated}),
                                                            encoding="utf-8")
             elif mode == "study":  # Studio's own folder for this study (holds mcp.json); the project is untouched
@@ -568,14 +570,38 @@ class Supervisor:
                 cwd, before, truncated = tempfile.mkdtemp(prefix=CHAT_DIR_PREFIX), {}, False
             cp = {"mode": mode, "timeout": timeout, "ledger_id": lid, "before_count": len(before),
                   "snapshot_truncated": truncated, **({"images": images} if images else {}),
-                  **({"study": study} if study else {})}
+                  **({"study": study} if study else {}), **({"continues": continues} if continues else {})}
             self._set(tid, "RESERVED", checkpoint=json.dumps(cp), cwd=cwd)
         except Exception as e:  # noqa: BLE001 - nothing was dispatched: release the reservation
             self._end(tid, "FAILED", lid, 0, error=f"could not prepare the task: {type(e).__name__}: {str(e)[:200]}")
             return tid
-        threading.Thread(target=self._run, args=(tid, route_id, mode, cwd, prompt, out_path, timeout, lid,
+        threading.Thread(target=self._awake, args=(self._run, tid, route_id, mode, cwd, prompt, out_path, timeout, lid,
                                                  project.get("model"), images, study), daemon=True).start()
         return tid
+
+    @staticmethod
+    def _awake(work, *args) -> None:
+        with awake.holding():
+            work(*args)
+
+    def _before(self, tid: str | None) -> tuple[dict, bool] | None:
+        """How the project looked when that build began, or None."""
+        t = self.get(tid) if tid else None
+        try:
+            saved = json.loads(Path(t["output_path"] + ".before.json").read_text(encoding="utf-8"))
+            return saved["entries"], bool(saved.get("truncated"))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def note_changes(self, outcomes: list[dict]) -> None:
+        """After a restart: what an interrupted build had changed by then, so that the owner can see it."""
+        for tid in [o["task_id"] for o in outcomes if o.get("to") == "INTERRUPTED" and "task_id" in o]:
+            t = self.get(tid)
+            before = self._before(tid)
+            if before and t["cwd"] and not t["changed_files"] and Path(t["cwd"]).is_dir():
+                after, cut = snapshot(t["cwd"])
+                self.store.x("UPDATE tasks SET changed_files=? WHERE id=? AND changed_files IS NULL",
+                             (json.dumps(diff_snapshots(before[0], after, before[1] or cut)), tid))
 
     # ---- research API route (Firecrawl): one bounded HTTPS call, no subprocess ----
     def _start_research(self, tid, route_id, route, payload, out_path) -> str:
@@ -610,7 +636,7 @@ class Supervisor:
                   "credits_estimate": out.get("credits"), **({"output_truncated": True} if text_truncated else {})}
             self._end(tid, "COMPLETED", lid, 0.0, exit_code=0, checkpoint=json.dumps(cp))
 
-        threading.Thread(target=go, daemon=True).start()
+        threading.Thread(target=self._awake, args=(go,), daemon=True).start()
         return tid
 
     # ---- metered API route (no subprocess; streamed, reserved, settled from real usage) ----
@@ -639,7 +665,7 @@ class Supervisor:
         ev = threading.Event()
         with self.lock:
             self.api_cancel[tid] = ev
-        threading.Thread(target=self._run_api, args=(tid, prompt, out_path, timeout, lid, model, max_out, ev, images, api, rates),
+        threading.Thread(target=self._awake, args=(self._run_api, tid, prompt, out_path, timeout, lid, model, max_out, ev, images, api, rates),
                          daemon=True).start()
         return tid
 
@@ -701,9 +727,9 @@ class Supervisor:
     # ---- CLI routes ----
     def _run(self, tid, route_id, mode, cwd, prompt, out_path, timeout, lid, model, images=None, study=None):
         last_file = out_path + ".last.txt"
-        proc = job = timer = None
+        proc = job = end_watch = None
         multi = mode == "chat" and route_id in providers.MODEL_PREFERENCES
-        deadline = time.time() + timeout
+        limit = awake.Limit(timeout)
         try:
             try:
                 rel = _stage_images(cwd, images) if images else []
@@ -742,12 +768,11 @@ class Supervisor:
                 env["CLAUDE_CODE_EFFORT_LEVEL"] = providers.EFFORT
 
             for attempt_i, attempt_model in enumerate(models):
-                proc = job = timer = None
+                proc = job = end_watch = None
                 if tid in self.cancel_flags:
                     state, err, code = "CANCELLED", "cancelled by owner (local process tree terminated)", -1
                     break
-                remaining = deadline - time.time()
-                if remaining <= 0:
+                if limit.left() <= 0:
                     state, err, code = "FAILED", f"timed out after {timeout}s", -1
                     break
                 # Keep the task output stream append-only across model attempts (poll offsets stay valid).
@@ -800,10 +825,8 @@ class Supervisor:
                     kill_tree(proc.pid)
                 # watchdog and output drain start BEFORE the prompt is written: a child that never reads stdin or that
                 # fills stdout first can no longer deadlock the supervisor outside the timeout
-                timer = threading.Timer(remaining, lambda: (self.cancel_flags.add(tid + ":timeout"),
-                                                            winjob.terminate(job), kill_tree(proc.pid)))
-                timer.daemon = True
-                timer.start()
+                end_watch = limit.watch(lambda: (self.cancel_flags.add(tid + ":timeout"),
+                                                 winjob.terminate(job), kill_tree(proc.pid)))
                 # Slice this attempt out of the shared poll log for quota/result classification.
                 attempt_off = os.path.getsize(out_path) if attempt_i > 0 and os.path.exists(out_path) else 0
                 log = _RedactingLog(out_path, append=attempt_i > 0)
@@ -845,7 +868,7 @@ class Supervisor:
                 running_cp["process_identity"] = winjob.process_identity(proc.pid)  # reconcile(): PIDs get reused
                 self._set(tid, "RUNNING", pid=proc.pid, checkpoint=json.dumps(running_cp))
                 code = proc.wait()
-                timer.cancel()
+                end_watch()
                 wt.join(5)
                 rt.join(10)
                 descendants_killed, orphaned = False, False
@@ -963,6 +986,8 @@ class Supervisor:
             if retry:  # recorded before going terminal, so readers following final() never see a dead end
                 cp["retried_as"] = retry
                 err = f"{err}; transient provider error, retried automatically as {retry}"
+            if state == "FAILED" and limit.slept() > 60:
+                err = f"{err}; the PC slept for {round(limit.slept() / 60)} min while this ran, which can cut a connection"
             if mode == "chat":
                 _remove_chat_dir(cwd)
             self._end(tid, state, lid, 0, exit_code=code, changed_files=changed, error=err, checkpoint=json.dumps(cp))
@@ -970,8 +995,8 @@ class Supervisor:
                 self.open_repair(tid, f"RUNNING->{state}", "task supervision / descendant cleanup")
         except BaseException as e:  # noqa: BLE001 - supervision must always reach a terminal state
             try:
-                if timer:
-                    timer.cancel()
+                if end_watch:
+                    end_watch()
                 if proc is not None:
                     winjob.terminate(job)
                     kill_tree(proc.pid)
@@ -1079,18 +1104,26 @@ class Supervisor:
         """On restart: any non-terminal task from a previous process is never replayed; orphaned reservations
         (crash between reserve/link or settle/terminal) are settled conservatively."""
         outcomes = []
+        try:  # touched once a minute while Studio runs, so it says when the last run went down
+            seen = (self.store.data_dir / "server.running").stat().st_mtime
+        except OSError:
+            seen = None
         for t in self.store.q("SELECT * FROM tasks WHERE state NOT IN (%s)" % ",".join("?" * len(TERMINAL)),
                               tuple(TERMINAL)):
             cp = json.loads(t["checkpoint"] or "{}")
             if t["state"] in ("CREATED", "RESERVED"):
-                new_state, note = "INTERRUPTED", "no process was started; safe to resubmit manually"
+                new_state, note = "INTERRUPTED", "Studio or the PC went down before this began; nothing was changed."
             elif t["pid"] and _same_process(t["pid"], cp.get("process_identity")):
                 new_state, note = "EFFECT_UNKNOWN", "a process with the recorded PID is alive but ownership is unproven"
             else:
-                new_state, note = "INTERRUPTED", "process ended while Studio was down; effects need review"
+                down = max(seen, t["started"] or 0) if seen else None
+                when = time.strftime(" at about %H:%M on %Y-%m-%d", time.localtime(down)) if down else ""
+                new_state, note = "INTERRUPTED", f"Studio or the PC went down{when}, before this was finished."
             metered_started = bool(cp.get("reservation_usd")) and t["state"] in ("STARTING", "RUNNING")
             billed = None if (metered_started or new_state == "EFFECT_UNKNOWN") else 0
             self._end(t["id"], new_state, cp.get("ledger_id"), billed, error=note)
+            if new_state == "INTERRUPTED" and t["started"] and seen:
+                self.store.x("UPDATE tasks SET ended=? WHERE id=?", (max(seen, t["started"]), t["id"]))
             # Read-only chat and study turns have no side effects to review: only agent tasks get a repair packet.
             # An unknown mode stays conservative and opens a repair, matching the prior behavior.
             if t["state"] in ("STARTING", "RUNNING") and cp.get("mode") not in ("chat", "study"):

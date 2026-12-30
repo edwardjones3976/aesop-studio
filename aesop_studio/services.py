@@ -302,6 +302,8 @@ class Services:
         name = providers.display_name(t["provider"])
         if t["state"] == "COMPLETED":
             content = result or f"{name} finished without an answer. Retry, or ask another provider."
+        elif t["state"] == "INTERRUPTED":
+            content = f"Interrupted: {why} Press Retry to ask again."
         elif re.fullmatch(r"exit code -?\d+", why):
             content = f"Request failed: {name} stopped without saying why ({why}). Retry, or ask another provider."
         else:

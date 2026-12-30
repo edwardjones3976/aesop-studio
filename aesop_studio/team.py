@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 
 from . import providers, testrun
 from .security import redact
-from .tasks import BUILD_TIMEOUT, TERMINAL, _is_link
+from .tasks import BUILD_TIMEOUT, OPEN_REPAIR_STATES, TERMINAL, _is_link
 
 DIFF_CHARS = 40_000
 MAX_ROUNDS = 3
@@ -311,6 +311,48 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
     rec["fix_task"] = tid
     _put(store, build_tid, rec)
     return {"task": sup.get(tid), "review_plan": nxt}
+
+
+def go_on(store, sup, svc, tid: str) -> dict:
+    """Owner: finish a build that was cut off or failed. The new build starts from the files as they are now, and its
+    review and Accept cover what the first one had changed too."""
+    with _accept_lock:
+        old = sup.get(tid)
+        cp = json.loads(old["checkpoint"] or "{}")
+        if old["state"] not in ("INTERRUPTED", "FAILED") or cp.get("mode") != "agent":
+            raise ValueError("only a build that was cut off or failed can be continued")
+        if cp.get("continued_as"):
+            raise ValueError("this build was already continued")
+        if store.one("SELECT id FROM tasks WHERE project_id=? AND created>? AND started IS NOT NULL AND checkpoint LIKE "
+                     "'%\"mode\": \"agent\"%'", (old["project_id"], old["created"])):
+            raise ValueError("another build has worked in this project since, so the two can't be told apart any more; "
+                             "start this one again as a new task")
+        first = old
+        while before := json.loads(first["checkpoint"] or "{}").get("continues"):
+            first = sup.get(before) or first
+            if first["id"] != before:
+                break
+        prompt = first["prompt"]
+        if old["started"]:
+            note = ("\n\n[This task was started in this project before, but it was cut off. Some files may be missing or half "
+                    "written. Look at what is there first, keep what is right, finish the rest, and don't start over.]")
+            from .local_builder import MAX_TASK
+            if old["provider"] != "local-brain" or len(prompt) + len(note) <= MAX_TASK:
+                prompt += note
+        new = sup.create(svc.project(old["project_id"]), old["provider"], prompt, mode="agent", timeout=BUILD_TIMEOUT,
+                         continues=tid)
+        t = sup.get(new)
+        if t["state"] == "BLOCKED_OWNER":
+            raise ValueError(t["error"])
+        with store.tx() as c:
+            c.execute("UPDATE tasks SET checkpoint=? WHERE id=?", (json.dumps({**cp, "continued_as": new}), tid))
+        for r in store.q("SELECT id,status FROM repairs WHERE task_id=?", (tid,)):
+            if r["status"] in OPEN_REPAIR_STATES:
+                sup.resolve_repair(r["id"], "the owner continued this build")
+        rec = get(store, tid) or {}
+        plan(store, new, rec.get("reviewer"), rec.get("round", 1), parent=rec.get("parent"))
+    watch(store, sup, svc, new)
+    return t
 
 
 def _chain_files(store, sup, build_tid: str) -> tuple[list[str], bool]:

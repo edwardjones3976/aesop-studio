@@ -15,6 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import awake
 from .security import redact
 
 TIMEOUT_S = 900  # for all of a project's tests together
@@ -103,6 +104,11 @@ def _summary(label: str, out: str, code: int | None) -> tuple[str, int | None, i
 
 
 def run(root: str) -> dict:
+    with awake.holding():
+        return _run(root)
+
+
+def _run(root: str) -> dict:
     cmd = detect(root)
     if not cmd:
         return {"state": "NO_TESTS", "note": "no tests found (looked for test_*.py files and an npm test script)"}
@@ -111,20 +117,21 @@ def run(root: str) -> dict:
     env = {k: v for k, v in os.environ.items() if not _SECRETISH.search(k)}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CI"] = "1"  # otherwise some npm runners wait for changes for ever instead of ending
-    t0, code, timed_out, text = time.time(), 0, False, ""
+    t0, code, timed_out, text, limit = time.time(), 0, False, "", awake.Limit(TIMEOUT_S)
     for argv in [cmd["argv"], *cmd.get("more", [])]:
         try:
             p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  env=env, creationflags=NEW_GROUP, start_new_session=os.name != "nt")
         except OSError as e:
             return {"state": "ERROR", "label": cmd["label"], "note": f"could not start: {type(e).__name__}"}
-        try:
-            out, _ = p.communicate(timeout=max(1, t0 + TIMEOUT_S - time.time()))
-        except subprocess.TimeoutExpired:
+        def end(p=p):
+            nonlocal timed_out
             from .tasks import kill_tree
-            kill_tree(p.pid)
-            out, _ = p.communicate()
             timed_out = True
+            kill_tree(p.pid)
+        end_watch = limit.watch(end)
+        out, _ = p.communicate()
+        end_watch()
         text += redact((out or b"").decode("utf-8", "replace")) + "\n"
         if timed_out:
             code = None
