@@ -373,7 +373,7 @@ WISH = (
     "conversation that they need. Leave out passwords, keys, names of people, addresses and anything else private. Empty when ask is false.")
 
 
-ON_PC = re.compile(r"(?<!\w)[a-z]:[\\/]|(?<!\S)\\\\\w|\b(?:this|my|the|your) (?:pc|computer|laptop|machine|desktop|downloads|documents|(?:hard )?drive)\b"
+ON_PC = re.compile(r"(?<!\w)[a-z]:[\\/]|(?<![\w\\/:])\\\\\w|\b(?:this|my|the|your) (?:pc|computer|laptop|machine|desktop|downloads|documents|(?:hard )?drive)\b"
                    r"|\b[a-z]: drive\b|\bdrive [a-z]\b|\b(?:sub)?folders?\b|\bdirector(?:y|ies)\b", re.I)
 PC_JOB = (
     "Decide whether the message below is a job on the owner's PC. Do not do the job and do not answer. Reply with JSON.\n"
@@ -556,7 +556,7 @@ def _answer(prompt: str) -> str:
     shown = said[:max(0, MAX_PROMPT - len(prompt) - 100 - len(have))]
     try:
         # Live, Brain once left out what Codex had said, so the owner always gets that too.
-        return (_chat(f'{before}<file name="{name}">\n{shown}\n</file>\n\n{have}{mark}{question}')
+        return (_chat(f'{before}<file name="{name}">\n{shown}\n</file>\n\n{have}{mark}{question}', done=bool(on_pc))
                 + f"\n\n**What Brain found out:**\n\n{said}{note}")
     except Exception:  # noqa: BLE001 - another job may have the cards now; what they said took minutes and may have cost money
         return said + note + NOT_READ
@@ -1469,9 +1469,10 @@ def _review(prompt: str) -> str:
     return reply["content"]
 
 
-def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str:
+def _chat(prompt: str, began: float | None = None, may_ask: bool = False, done: bool = False) -> str:
     """The answer. began is set when the coding agent stopped working and Brain has to answer by itself after all.
-    With may_ask it raises Asking, once Brain is unloaded, when Brain wants to ask the other assistants first."""
+    With may_ask it raises Asking, once Brain is unloaded, when Brain wants to ask the other assistants first.
+    With done, Brain has done the part on the owner's PC, so code that isn't in the prompt is neither missing nor to be written again."""
     from LocalBrain.agents_registry import load_registry
     from LocalBrain.engine import DualGpuBrainEngine
     engine = DualGpuBrainEngine(provider="lb-brain")
@@ -1485,7 +1486,7 @@ def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str
     if may_ask:  # an owner's chat, and the program with the tools is there
         system += (" You do have tools for files and programs on the owner's PC, but this message was not passed to them. If it needs them, ask "
                    "the owner to send the job again with the full path of the file or folder in it. Never say that you can't open files at all.")
-    note, missing = "", _missing(prompt)
+    note, missing = "", [] if done else _missing(prompt)
     coder, fault, verdict, alone, draft = False, False, "", began is not None, None
     _widen(engine)
     loaded = start_when_free(engine)
@@ -1497,6 +1498,8 @@ def _chat(prompt: str, began: float | None = None, may_ask: bool = False) -> str
             kind = "other" if missing else _kind(engine, prompt)  # nothing here to run or test
             if may_ask and not missing and (kind == "other" or ASKS_HELPERS.search(prompt.rsplit("[user]\n", 1)[-1]) or _told(prompt)[0]) and (wish := _wish(engine, prompt)):
                 raise Asking(wish)
+            if done and kind == "code":
+                kind = "other"
             if kind in ("compute", "puzzle") and _traces(prompt):
                 kind = "trace"
             how = KINDS.get(kind, "run")
