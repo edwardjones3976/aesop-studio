@@ -1091,11 +1091,11 @@ class LocalBrain(unittest.TestCase):
 
     PC = {"FAKE_PC": '{"pc": true}'}
 
-    def job(self, question, **env):
+    def job(self, question, before="", **env):
         """(answer, log) of a message that goes to the tools. The last thing is the talk, which starts only once Brain is unloaded."""
         out = self.tmp / "answer.txt"
         (self.brain / "log.txt").unlink(missing_ok=True)
-        proc = self.run_client("chat", str(out), prompt=self.CHAT + "[user]\n" + question, **{**self.PC, **env})
+        proc = self.run_client("chat", str(out), prompt=self.CHAT + before + "[user]\n" + question, **{**self.PC, **env})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return out.read_text(encoding="utf-8"), self.log()
 
@@ -1169,19 +1169,39 @@ class LocalBrain(unittest.TestCase):
         answer, log = self.job("Read C:\\a.txt" + " x" * 1200)
         self.assertEqual((log[2:], "Nothing was done" in answer), (["pc", "stop"], True))
 
+    def test_attached_files_go_along_with_a_job_that_stays_on_the_pc(self):
+        # Codex's review: "Update report.txt exactly as rules.txt says" reached the tools without the rules.
+        self.talker({"event": "done", "conclusion": "Updated."}, then="(here / 'files.txt').write_text(json.dumps([[p, Path(p).read_text(encoding='utf-8')] "
+                    "for p in json.loads(Path(sys.argv[3]).read_text(encoding='utf-8')).get('files', [])]), encoding='utf-8')")
+        files = '<file name="rules.txt" sha256="1">\nTitle: Alpha\n</file>\nmore\n</file>\n\n<file name="../x/rules.txt" sha256="2" truncated="5 of 9 chars">\nCaf\u00e9\n</file>\n\n'
+        history = "[assistant]\nHi.\n\n"
+        self.assertEqual(len(self.job("Update C:\\Work\\report.txt exactly as rules.txt says.", before=files + history)[1]), 5)  # one load, one talk
+        got = json.loads((self.brain / "files.txt").read_text(encoding="utf-8"))
+        self.assertEqual([text for _, text in got], ["Title: Alpha\n</file>\nmore", "Caf\u00e9"])
+        self.assertEqual([Path(p).name for p, _ in got], ["rules.txt", "_x_rules.txt"])
+        self.assertFalse(Path(got[0][0]).exists())  # gone with the talk
+        goal = json.loads((self.brain / "order.txt").read_text(encoding="utf-8"))["goal"]
+        self.assertIn("Only the start of ../x/rules.txt fits", goal)
+        for question, before in (("Update C:\\a.txt as rules.txt says and ask Codex.", files), ("Update C:\\a.txt as it says.", files.replace("Alpha", "\u4e2d" * 5000))):
+            self.job(question, before=before, FAKE_ANSWER="x")  # another assistant would see them, or they are too long
+            self.assertEqual(json.loads((self.brain / "files.txt").read_text(encoding="utf-8")), [])
+            self.assertIn("Change nothing that depends on them", json.loads((self.brain / "order.txt").read_text(encoding="utf-8"))["goal"])
+        self.talker(then="sys.exit('keys.txt looks as if it holds a secret. Nothing was started.')")
+        self.assertIn("keys.txt looks as if it holds a secret. Nothing was started. If", self.job("Read C:\\a.txt", before=files)[0])
+
     def test_an_attached_file_is_used_together_with_what_the_pc_gave(self):
         self.talker({"event": "done", "conclusion": "Folder holds two files."})
-        answer, log = self.ask(self.CHAT + '<file name="a.txt" sha256="1">\nSECRET\n</file>\n\n[user]\nWhich of these are in C:\\Work?', **self.PC)
+        answer, log = self.ask(self.CHAT + '<file name="a.txt" sha256="1">\nSECRET\n</file>\n\n[user]\nWhich of these are in C:\\Work? Ask Codex too.', **self.PC)
         self.assertEqual(log, ["pc", "stop", "talk", "lb-brain", "start", "sort"])
         self.assertIn('<file name="what you found and did on the PC">\nFolder holds two files.\n</file>\n\n[You have done the part', answer)
         order = (self.brain / "order.txt").read_text(encoding="utf-8")
         for kind in ("code", "other"):  # what the tools have mended is neither asked for nor written again
-            answer, log = self.ask(self.CHAT + '<file name="rules.txt" sha256="1">\nBe short.\n</file>\n\n[user]\nFix the function `saveRoom` in C:\\Work\\room.py as the file says.', FAKE_KIND=kind, **self.PC)
+            answer, log = self.ask(self.CHAT + '<file name="rules.txt" sha256="1">\nBe short.\n</file>\n\n[user]\nFix the function `saveRoom` in C:\\Work\\room.py as the file says and ask Codex.', FAKE_KIND=kind, **self.PC)
             self.assertEqual(log, ["pc", "stop", "talk", "lb-brain", "start", "sort"], kind)
             self.assertNotIn("not_given", answer)
             self.assertNotIn("does not define", answer)
         self.assertNotIn("SECRET", order)
-        self.assertIn("are not shown to you", order)
+        self.assertIn("are not shown to you", order)  # Codex could see them there
 
     def test_the_owner_says_who_is_asked(self):
         def wish(question, to="any", ask=True):
