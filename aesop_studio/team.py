@@ -872,8 +872,11 @@ def go_on(store, sup, svc, tid: str) -> dict:
         t = sup.get(new)
         if t["state"] == "BLOCKED_OWNER":
             raise ValueError(t["error"])
+        from .plan import ensure_schema as plan_schema
+        plan_schema(store)
         with store.tx() as c:
             c.execute("UPDATE tasks SET checkpoint=? WHERE id=?", (json.dumps({**cp, "continued_as": new}), tid))
+            c.execute("UPDATE plan_items SET task_ref=? WHERE task_ref=?", (new, tid))  # the plan follows the build that goes on
         for r in store.q("SELECT id,status FROM repairs WHERE task_id=?", (tid,)):
             if r["status"] in OPEN_REPAIR_STATES:
                 sup.resolve_repair(r["id"], "the owner continued this build")

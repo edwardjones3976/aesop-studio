@@ -14,7 +14,7 @@ from unittest import mock
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import awake, local_builder, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
+from aesop_studio import awake, local_builder, plan, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
 from aesop_studio.security import extract  # noqa: E402
 from aesop_studio.server import _sendable, make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
@@ -212,6 +212,12 @@ class TestProjects(Base):
         self.write("tests/test_bad.py", "import unittest\nclass T(unittest.TestCase):\n    def test_b(self): self.fail()\n")
         r = testrun.run(str(self.root))
         self.assertEqual((r["state"], r["summary"]), ("FAILED", "2 of 3 passed"), r)
+
+    def test_a_test_file_that_fits_both_names_runs_once(self):
+        for name in ("test_alpha_test.py", "beta_test.py", "text_test.py", "t_test.py", "_test.py", "test_gamma.py"):
+            self.write(name)
+        r = testrun.run(str(self.root))
+        self.assertEqual((r["state"], r["summary"]), ("PASSED", "all 6 passed"), r)
 
     def test_a_test_file_without_tests_is_neither_pass_nor_failure(self):
         self.write("tests/test_later.py", "# to do\n")
@@ -415,6 +421,8 @@ class TestSleepAndPowerLoss(Base):
     def test_continue_finishes_it_and_covers_what_both_changed(self):
         self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (f"agent_ack:{self.pid}", "on"))
         first = self.cut_off()
+        plan.add_for_task(self.store, self.pid, first, "Write two files")
+        self.assertEqual(plan.list_items(self.store, self.sup, self.pid)[0]["status"], "failed")
         told = []
 
         def build(route, mode, cwd, last, model, prompt=None, **_more):
@@ -427,6 +435,8 @@ class TestSleepAndPowerLoss(Base):
         self.assertTrue(told[0].startswith("Write two files\n\n[This task was started in this project before"))
         self.assertEqual(sorted(json.loads(t["changed_files"])["added"]), ["one.txt", "two.txt"])
         self.assertEqual(json.loads(self.sup.get(first)["checkpoint"])["continued_as"], second)
+        self.assertEqual([i["status"] for i in plan.effective_items(self.store, self.pid)], ["done"])  # the plan went along
+        self.assertEqual([i["status"] for i in plan.list_items(self.store, self.sup, self.pid)], ["done"])
         self.assertEqual(self.store.q("SELECT id FROM repairs WHERE status LIKE 'OPEN%'"), [])
         for tid, why in ((first, "already continued"), (second, "cut off or failed")):
             with self.assertRaisesRegex(ValueError, why):

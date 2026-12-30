@@ -48,7 +48,8 @@ def _py_tests(root: Path) -> list[tuple[Path, str]]:
             start = Path(dirpath)
             while start != root and (start / "__init__.py").is_file():
                 start = start.parent
-            key = (start, "test*.py" if f.startswith("test") else "*_test.py")
+            name = os.path.normcase(f)  # no two patterns may match the same file, or its tests run and count twice
+            key = (start, "test*.py" if name.startswith("test") else f if name[0] in "t_" else "[!t]*_test.py")
             found[key] = found.get(key, 0) + 1
         if time.monotonic() > deadline:
             break
