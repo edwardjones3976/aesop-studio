@@ -160,6 +160,12 @@ class TestAnswers(Base):
     def test_a_signed_out_cli_says_what_to_do(self):
         t = self.run_child("import sys; print('Not logged in · Please run /login'.encode().decode('ascii', 'replace')); sys.exit(1)")
         self.assertRegex(t["error"], "^Claude Code is signed out on this PC.*`claude auth login`")
+        for said, tries in (("Not logged in", 1), ("Not logged in, please log in and Try Again", 1),
+                            ("authentication_error: 503 service unavailable", 2)):  # a fault of the service may pass
+            with self.subTest(said):
+                self.store.x("DELETE FROM tasks")
+                self.run_child(f"import sys; print({said!r}, file=sys.stderr); sys.exit(1)")
+                self.assertEqual(self.store.one("SELECT COUNT(*) n FROM tasks")["n"], tries)
         self.assertIsNone(providers.sign_in_help("codex", "model not found"))
         self.assertRegex(providers.why_not({"state": "AUTH_REQUIRED", "evidence": "run `codex login`"}, "codex", "agent"),
                          "Codex can't be used for Build now: it is signed out .run `codex login`.")

@@ -770,13 +770,14 @@ class Supervisor:
             tried: list[str | None] = []
             complete = False
             # Last attempt's stdout slice (shared log stays append-only for poll offsets).
-            attempt_out = said_last = ""
+            attempt_out = said_last = signed_out = ""
             env = {k: v for k, v in os.environ.items() if k.upper() not in providers.BILLING_ENV}
             if route_id == "claude":  # Claude Code puts this above --effort, saved settings, skills and subagents
                 env["CLAUDE_CODE_EFFORT_LEVEL"] = providers.EFFORT
 
             for attempt_i, attempt_model in enumerate(models):
                 proc = job = end_watch = None
+                signed_out = ""
                 if tid in self.cancel_flags:
                     state, err, code = "CANCELLED", "cancelled by owner (local process tree terminated)", -1
                     break
@@ -952,7 +953,8 @@ class Supervisor:
                 if providers.sign_in_fault(route_id, diag):
                     providers.mark_signed_out(self.store, route_id)
                     err = providers.CURSOR_SIGN_IN
-                err = providers.sign_in_help(route_id, diag) or err
+                if hint := providers.sign_in_help(route_id, diag):
+                    signed_out, err = diag, hint
                 # Quota / fault classification must not see earlier attempts' append-only bytes.
                 probe = (said_last[-4000:] + " " + _err_tail(out_path, 2000)
                          + " " + (result or "") + " " + err)
@@ -987,8 +989,10 @@ class Supervisor:
                 cp.update(providers._model_state(self.store, route_id))
             # Transient-retry classification: current attempt only (not the combined poll log).
             tail = said_last[-4000:] + " " + _err_tail(out_path, 2000)
-            retry = None if err == providers.CURSOR_SIGN_IN else self._maybe_retry(
-                tid, route_id, mode, state, cp, tail + " " + (err or ""))
+            said = tail + " " + (err or "")
+            if signed_out:  # only a fault of the service is worth a second try, not Studio's or the CLI's "sign in and try again"
+                said = re.sub("try again", "", tail + " " + signed_out, flags=re.I)
+            retry = None if err == providers.CURSOR_SIGN_IN else self._maybe_retry(tid, route_id, mode, state, cp, said)
             if not retry and state == "FAILED" and tid in self.cancel_flags:
                 state, err = "CANCELLED", "cancelled by owner (stopped during the automatic retry back-off)"
             if retry:  # recorded before going terminal, so readers following final() never see a dead end
