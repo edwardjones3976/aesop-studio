@@ -1026,7 +1026,7 @@ def _save(root: str, rec: dict, build: dict) -> dict:
     files = [f for f in reviewed["files"] if f not in ignored]
     # Asked in one go and matched here: a long list of names would not fit on a Windows command line.
     dirty = set(_git_ok(root, "diff", "--name-only", "--no-renames", "--relative", "--ignore-submodules=dirty",
-                            "-z", "HEAD").split("\0"))
+                            "--no-ext-diff", "--no-textconv", "-z", "HEAD").split("\0"))
     dirty |= set(_git_ok(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
     files = [f for f in files if f in dirty]
     if not files:

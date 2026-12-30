@@ -14,7 +14,7 @@ from unittest import mock
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import awake, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
+from aesop_studio import awake, local_builder, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
 from aesop_studio.security import extract  # noqa: E402
 from aesop_studio.server import _sendable, make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
@@ -241,6 +241,59 @@ class TestProjects(Base):
             rec = {"reviewed": {"complete": True, "files": team._fingerprints(root, ["a.txt"])}}
             saved = team._save(root, rec, {"id": "task_1", "prompt": "p", "provider": "codex"})
         self.assertEqual((saved["state"], saved["files"]), ("SAVED", 1))
+
+    def test_no_program_from_an_older_accounts_git_settings_runs(self):
+        """Studio trusts such a folder now, so the programs that its own git settings name must still not run."""
+        ran, program = self.tmp / "ran.txt", self.tmp / "program.sh"
+        program.write_text(f'#!/bin/sh\necho ran >> "{ran.as_posix()}"\ncat\n', encoding="utf-8")
+        program.chmod(0o755)
+        run = f'sh "{program.as_posix()}"'
+        self.write("a.txt", "one\n")
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("commit", "-qm", "first")
+        (self.root / ".git" / "info" / "attributes").write_text("* filter=x diff=x merge=x\n", encoding="utf-8")
+        root = str(self.root.resolve())
+
+        def accept(text):
+            (self.root / "a.txt").write_text(text, encoding="utf-8")
+            team._change_files(root, {"modified": ["a.txt"]})
+            rec = {"reviewed": {"complete": True, "files": team._fingerprints(root, ["a.txt"])}}
+            return team._save(root, rec, {"id": "task_1", "prompt": "p", "provider": "codex"})["state"]
+
+        self.git("config", "filter.x.clean", run)  # first show that this program would run, and that the test sees it
+        (self.root / "a.txt").write_text("control\n", encoding="utf-8")
+        self.git("add", "a.txt")
+        self.assertTrue(ran.exists())
+        self.git("config", "--unset", "filter.x.clean")
+        self.git("reset", "-q")
+        ran.unlink()
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
+            for key in ("filter.x.clean", "filter.x.smudge", "filter.x.process", "lfs.extension.x.clean", "hook.x.command"):
+                with self.subTest(key):
+                    self.setting(key, run)
+                    with self.assertRaisesRegex(ValueError, key):
+                        accept("two\n")
+                    self.setting(key)
+            hooks = self.tmp / "hooks"
+            hooks.mkdir()
+            for name in ("pre-commit", "commit-msg", "post-commit", "post-checkout", "post-index-change", "reference-transaction"):
+                (hooks / name).write_bytes(program.read_bytes())
+                (hooks / name).chmod(0o755)
+            for key in ("diff.x.command", "diff.x.textconv", "diff.external", "merge.x.driver", "core.fsmonitor", "core.pager",
+                        "pager.diff", "core.editor", "gpg.program", "core.sshCommand", "credential.helper", "trailer.x.command"):
+                self.setting(key, program.as_posix() if key == "core.fsmonitor" else run)
+            self.setting("alias.commit", "!" + run)
+            self.setting("commit.gpgsign", "true")
+            self.setting("core.hooksPath", hooks.as_posix())
+            self.assertEqual(accept("three\n"), "SAVED")
+            self.assertIn("a.txt", local_builder.project_files(Path(root)))
+        self.assertFalse(ran.exists())
+
+    def setting(self, key, value=None):
+        """Written as the folder's owner would, which git allows without a look at who that is."""
+        file = str(self.root / ".git" / "config")
+        subprocess.run(["git", "config", "--file", file, *([key, value] if value else ["--unset", key])], check=True, capture_output=True)
 
     def test_accept_never_calls_a_broken_history_no_history(self):
         (self.root / ".git").mkdir()  # not a git folder that git can open
