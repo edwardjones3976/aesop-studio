@@ -3337,9 +3337,13 @@ function reviewPanel(tid, box, openTask, rv) {
     const line = x.state === "WAITING" ? (t && t.state === "COMPLETED" ? "Tests: starting…" : "Tests run here when the build finishes.")
       : x.state === "RUNNING" ? "Tests: running on this PC…"
       : x.state === "NO_TESTS" ? "Tests: none found in this project." : x.state === "SKIPPED" ? `Tests: skipped (${x.note}).`
+      : x.state === "STOPPED" ? "Tests: stopped by you."
       : x.state === "ERROR" ? `Tests: could not run — ${x.note}` : `Tests ${ok ? "passed" : "failed"}: ${x.summary} (${x.label}, ${x.duration_s}s)`;
     const again = t && t.state === "COMPLETED" && !["WAITING", "RUNNING"].includes(x.state)
-      ? abtn("Run tests again", async () => { await api("POST", `/api/tasks/${tid}/tests`); sig = ""; setTimeout(tick, 800); }, "ghost sm", "terminal") : null;
+      ? abtn("Run tests again", async () => { await api("POST", `/api/tasks/${tid}/tests`); sig = ""; setTimeout(tick, 800); }, "ghost sm", "terminal")
+      : x.state === "RUNNING" ? abtn("Stop tests", async () => {
+        try { await api("POST", `/api/tasks/${tid}/tests/stop`); sig = ""; setTimeout(tick, 800); } catch (e) { banner(e.message, "bad"); }
+      }, "ghost sm", "x") : null;
     return h("div", { class: "rvtests " + (ok ? "ok" : bad ? "bad" : "") },
       h("div", { class: "row" }, icon(ok ? "check" : bad ? "alert" : "terminal", "sm"), h("span", {}, line), again),
       x.output ? h("details", {}, h("summary", {}, "Test output"), h("pre", { class: "out" }, x.output)) : null);

@@ -52,6 +52,7 @@ _accept_lock = threading.Lock()
 _review_lock = threading.Lock()
 _reviewing: set[tuple[int, str]] = set()  # one review per build, however often its button is pressed
 _stops: set[tuple[int, str]] = set()      # reviews the owner has stopped
+_testing: dict[tuple[int, str], threading.Event] = {}  # one test run per build; setting its event stops it
 
 
 def _key(tid: str) -> str:
@@ -270,6 +271,8 @@ def _tests_text(t: dict | None, room: int = 3000) -> str:
         return f"Tests: not run ({t.get('note')})."
     if t["state"] == "NO_TESTS":
         return "Tests: the project has no tests Studio could find."
+    if t["state"] == "STOPPED":
+        return "Tests: the owner stopped them before they were done, so there is no result."
     if t["state"] == "ERROR":
         return f"Tests: could not run ({t.get('note')})."
     return (f"Tests, run by Studio on the owner's PC after the build ({t.get('label')}): {t['state']} — {t.get('summary')}."
@@ -702,19 +705,40 @@ def run_tests(store, sup, svc, build_tid: str) -> dict:
         rec["tests"] = {"state": "SKIPPED", "note": f"the build ended {build['state'].lower()}"}
         _put(store, build_tid, rec)
         return rec["tests"]
-    rec["tests"] = {"state": "RUNNING", "started": time.time()}
-    _put(store, build_tid, rec)
+    me, stop_run = (id(store), build_tid), threading.Event()
+    with _review_lock:
+        going = _testing.setdefault(me, stop_run)
+    if going is not stop_run:  # started twice, by the button and after the build: one run answers both
+        while _testing.get(me) is going:
+            time.sleep(0.5)
+        return (get(store, build_tid) or rec)["tests"]
     try:
-        result = testrun.run(svc.project(build["project_id"])["root"])
-    except Exception as e:  # noqa: BLE001 - a runner problem is reported, never fatal
-        result = {"state": "ERROR", "note": f"the test runner failed: {type(e).__name__}"}
-    result["ended"] = time.time()
-    rec = get(store, build_tid) or rec
-    rec["tests"] = result
-    _put(store, build_tid, rec)
+        rec["tests"] = {"state": "RUNNING", "started": time.time()}
+        _put(store, build_tid, rec)
+        try:
+            result = testrun.run(svc.project(build["project_id"])["root"], stop_run)
+        except Exception as e:  # noqa: BLE001 - a runner problem is reported, never fatal
+            result = {"state": "ERROR", "note": f"the test runner failed: {type(e).__name__}"}
+        result["ended"] = time.time()
+        rec = get(store, build_tid) or rec
+        rec["tests"] = result
+        _put(store, build_tid, rec)
+    finally:
+        with _review_lock:
+            _testing.pop(me, None)
     store.event("build_tests", build.get("project_id"), build_task=build_tid, state=result["state"],
                 summary=result.get("summary"))
     return result
+
+
+def stop_tests(store, build_tid: str) -> dict:
+    """Owner: end a running test run. A review that waits for it goes on without a result."""
+    with _review_lock:
+        going = _testing.get((id(store), build_tid))
+    if not going:
+        raise ValueError("no test run is going")
+    going.set()
+    return get(store, build_tid) or {}
 
 
 def watch(store, sup, svc, build_tid: str) -> None:

@@ -238,6 +238,56 @@ class TestProjects(Base):
         self.assertEqual((r["state"], r["summary"]), ("FAILED", "timed out after 2s"))
         self.assertLess(time.time() - t0, 30)
 
+    STUCK = "import os, time\nopen('pid.txt', 'w').write(str(os.getpid()))\nprint('begun', flush=True)\ntime.sleep(90)\n"
+
+    def stuck_test_runs(self):
+        """The process of a test that has begun and won't end by itself."""
+        end = time.time() + 20
+        while time.time() < end:
+            try:
+                return int((self.root / "pid.txt").read_text())
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        self.fail("the test did not begin")
+
+    def ended(self, pid):
+        end = time.time() + 15
+        while tasks.pid_alive(pid) and time.time() < end:
+            time.sleep(0.1)
+        return not tasks.pid_alive(pid)
+
+    def test_the_owner_stops_a_test_run(self):
+        self.write("test_stuck.py", self.STUCK)
+        self.store.x("INSERT INTO tasks(id,project_id,provider,prompt,state,cwd,created,checkpoint) VALUES('b',?,'codex','x','COMPLETED',?,1,'{}')",
+                     (self.pid, str(self.root)))
+        with self.assertRaisesRegex(ValueError, "no test run"):
+            team.stop_tests(self.store, "b")
+        runs = [threading.Thread(target=team.run_tests, args=(self.store, self.sup, self.svc, "b")) for _ in range(2)]
+        with mock.patch.object(testrun, "run", side_effect=testrun.run) as run:
+            for r in runs:
+                r.start()
+            pid = self.stuck_test_runs()
+            team.stop_tests(self.store, "b")
+            for r in runs:
+                r.join(20)
+        self.assertEqual((run.call_count, [r.is_alive() for r in runs]), (1, [False, False]))  # pressed twice, run once
+        tests = team.get(self.store, "b")["tests"]
+        self.assertEqual((tests["state"], "begun" in tests["output"]), ("STOPPED", True))
+        self.assertIn("the owner stopped them", team._tests_text(tests))
+        self.assertTrue(self.ended(pid))
+
+    @unittest.skipUnless(os.name == "nt", "only Windows ends them with Studio")
+    def test_a_test_run_ends_when_studio_goes_down(self):
+        self.write("test_stuck.py", self.STUCK)
+        studio = subprocess.Popen([sys.executable, "-c", f"from aesop_studio import testrun; testrun.run({str(self.root)!r})"],
+                                  cwd=Path(__file__).resolve().parent.parent)
+        try:
+            pid = self.stuck_test_runs()
+        finally:
+            studio.kill()
+            studio.wait(20)
+        self.assertTrue(self.ended(pid))
+
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
 

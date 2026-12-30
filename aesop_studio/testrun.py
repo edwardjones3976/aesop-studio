@@ -2,7 +2,7 @@
 
 The builders and reviewers often cannot start Python inside their sandboxes, so Studio runs the tests itself, on
 this PC as the owner's Windows user: the project's test command only, in the project folder, with a time limit,
-the whole process tree killed on timeout, and an environment with every key/token/secret variable removed.
+everything it started ended with it (also when Studio itself goes down, on Windows), and an environment with every key/token/secret variable removed.
 Detection is conservative and explained in the result; nothing runs when no tests are found.
 """
 from __future__ import annotations
@@ -12,10 +12,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
-from . import awake
+from . import awake, winjob
 from .security import redact
 
 TIMEOUT_S = 900  # for all of a project's tests together
@@ -104,12 +105,13 @@ def _summary(label: str, out: str, code: int | None) -> tuple[str, int | None, i
     return f"failed (exit code {code})", None, None
 
 
-def run(root: str) -> dict:
+def run(root: str, stop: threading.Event | None = None) -> dict:
+    """The result for the owner. Setting `stop` ends the run."""
     with awake.holding():
-        return _run(root)
+        return _run(root, stop or threading.Event())
 
 
-def _run(root: str) -> dict:
+def _run(root: str, stop: threading.Event) -> dict:
     cmd = detect(root)
     if not cmd:
         return {"state": "NO_TESTS", "note": "no tests found (looked for test_*.py files and an npm test script)"}
@@ -118,6 +120,7 @@ def _run(root: str) -> dict:
     env = {k: v for k, v in os.environ.items() if not _SECRETISH.search(k)}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CI"] = "1"  # otherwise some npm runners wait for changes for ever instead of ending
+    from .tasks import kill_tree
     t0, code, timed_out, text, limit = time.time(), 0, False, "", awake.Limit(TIMEOUT_S)
     for argv in [cmd["argv"], *cmd.get("more", [])]:
         try:
@@ -125,15 +128,27 @@ def _run(root: str) -> dict:
                                  env=env, creationflags=NEW_GROUP, start_new_session=os.name != "nt")
         except OSError as e:
             return {"state": "ERROR", "label": cmd["label"], "note": f"could not start: {type(e).__name__}"}
-        def end(p=p):
-            nonlocal timed_out
-            from .tasks import kill_tree
-            timed_out = True
-            kill_tree(p.pid)
-        end_watch = limit.watch(end)
-        out, _ = p.communicate()
-        end_watch()
+        job, out = winjob.contain(p.pid), b""
+        try:
+            while True:
+                try:
+                    out, _ = p.communicate(timeout=0.5)
+                    break
+                except subprocess.TimeoutExpired:
+                    timed_out = limit.left() <= 0
+                if timed_out or stop.is_set():
+                    winjob.terminate(job) or kill_tree(p.pid)
+                    try:
+                        out, _ = p.communicate(timeout=10)
+                    except subprocess.TimeoutExpired as e:  # something that got away still holds the output open
+                        out = e.output
+                    break
+        finally:
+            winjob.close(job)  # ends what the tests left running
         text += redact((out or b"").decode("utf-8", "replace")) + "\n"
+        if stop.is_set():
+            return {"state": "STOPPED", "label": cmd["label"], "note": "you stopped them", "duration_s": round(time.time() - t0, 1),
+                    "output": text[-OUTPUT_TAIL:]}
         if timed_out:
             code = None
             break
