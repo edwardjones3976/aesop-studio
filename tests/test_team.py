@@ -670,6 +670,16 @@ class TestLongReviews(unittest.TestCase):
         self.assertEqual(len(sup.turns), r["parts"] + 1)
         self.assertIn("print('new')", sup.turns[0] + sup.turns[1])
 
+    def test_going_on_keeps_the_test_result_only_for_the_same_files(self):
+        for edit, state in ((False, "PASSED"), (True, "WAITING")):
+            self.review(lambda p, n: ("BLOCKED_OWNER", "route off") if n else ("COMPLETED", APPROVE))
+            rec = team.get(self.store, "b")
+            team._put(self.store, "b", {**rec, "tests": {"state": "PASSED", "summary": "3 passed", "label": "unittest"}})
+            if edit:
+                (self.root / "mod 0.py").write_text("print('new')\n", encoding="utf-8")
+            r, _ = self.review(lambda p, n: ("COMPLETED", APPROVE), go_on=True)
+            self.assertEqual(r["tests"]["state"], state)
+
     def test_a_restart_goes_on_with_the_finished_parts(self):
         class Crash(BaseException):
             pass
@@ -712,6 +722,26 @@ class TestLongReviews(unittest.TestCase):
             self.assertEqual((len(sup.turns), r["parts_done"], r["can_continue"]), (1, 1, True))
             r, sup = self.review(lambda p, n: ("FAILED", "exit code 1: 503"), "paid")
             self.assertEqual((len(sup.turns), r["state"]), (1, "FAILED"))
+
+            r, sup = self.review(lambda p, n: ("FAILED", "maximum context length exceeded"), "paid")
+            self.assertEqual((len(sup.turns), r["state"], r["can_continue"]), (1, "FAILED", True))
+            r, more = self.review(lambda p, n: ("COMPLETED", APPROVE), "paid", go_on=True)
+            self.assertEqual((len(more.turns), r["parts_done"]), (1, 1))
+            self.assertLess(len(more.turns[0]), len(sup.turns[0]))
+
+    def test_stop_also_ends_the_turn_that_replaced_a_failed_one(self):
+        class Retried(FakeReviewer):
+            def final(self, tid):
+                if tid == self.build["id"]:
+                    return self.build
+                state = "CANCELLED" if "t0-again" in self.cancelled else "RUNNING"
+                if state == "RUNNING" and team.get(store, "b")["state"] == "REVIEWING" and not team._stops:
+                    team.stop(store, self, "b")
+                return {"id": "t0-again", "state": state, "error": None, "checkpoint": "{}"}
+        store = self.store
+        r, sup = self.review(Retried(self.build, lambda p, n: ("FAILED", "503")))
+        self.assertEqual((r["state"], r["note"]), ("FAILED", "the review stopped: you stopped it"))
+        self.assertIn("t0-again", sup.cancelled)
 
     def test_an_outage_does_not_split_for_ever(self):
         r, sup = self.review(lambda p, n: ("FAILED", "timed out after 300s"))
@@ -767,9 +797,10 @@ class TestLongReviews(unittest.TestCase):
             return i["file"], i["line"], i["shown"]
         self.assertEqual(checked(quote="return  os.system(x)", line=10 ** 15), ("src/a.py", 4, True))
         self.assertEqual(checked(file="b.py", quote="+value = eval(x)"), ("b.py", 21, True))
-        self.assertEqual(checked(quote="subprocess.run(x)", line=3), ("a.py", 3, False))
-        self.assertEqual(checked(line=10 ** 15), ("a.py", None, False))
-        self.assertEqual(checked(quote=")", line=2), ("a.py", 2, False))
+        self.assertEqual(checked(file="b.py", quote="-old = 2", line=20), ("b.py", None, False))
+        self.assertEqual(checked(quote="subprocess.run(x)", line=3), ("src/a.py", 3, False))
+        self.assertEqual(checked(line=10 ** 15), ("src/a.py", None, False))
+        self.assertEqual(checked(quote=")", line=2), ("src/a.py", 2, False))
         self.assertEqual(checked(["src/a.py"], quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, False))
         self.assertEqual(checked(quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, True))
 
@@ -788,14 +819,15 @@ class TestLongReviews(unittest.TestCase):
     def test_the_same_issue_in_other_words_is_listed_once(self):
         def issue(problem, **more):
             return {"file": "native.rs", "line": None, "severity": "high", "problem": problem, "fix": "", "quote": "", **more}
+        twin = issue("`allocate` leaks its buffer when the second allocation fails.", file="other/native.rs")
         first = issue("The `pop` method calls `ctx_pop` with a pointer to a null pointer, so the context is lost.")
         again = issue("The `pop` method calls `ctx_pop` with a null pointer and the previous context is lost.", severity="medium")
         other = issue("`allocate` leaks its buffer when the second allocation fails.")
         last = issue("The `ctx_pop` implementation is incorrect, likely causing crashes.")
         new = issue("Nothing checks that five balls were asked for.")
-        r = team._merge([{"verdict": "changes", "summary": "", "issues": [first, again, other]}],
+        r = team._merge([{"verdict": "changes", "summary": "", "issues": [first, again, other, twin]}],
                         {"verdict": "changes", "summary": "", "issues": [last, new]}, True)
-        self.assertEqual([i["problem"] for i in r["issues"]], [first["problem"], other["problem"], new["problem"]])
+        self.assertEqual([i["problem"] for i in r["issues"]], [first["problem"], other["problem"], twin["problem"], new["problem"]])
 
 
 if __name__ == "__main__":

@@ -3355,6 +3355,9 @@ function reviewPanel(tid, box, openTask, rv) {
         }, "ghost sm", "x")));
       return;
     }
+    const goOn = () => abtn("Continue review", async () => {
+      try { await api("POST", `/api/tasks/${tid}/review`, { continue: true }); sig = ""; tick(); } catch (e) { banner(e.message, "bad"); }
+    }, "sm", "eye");
     if (r.state !== "DONE") {
       const sel = reviewerPick(r.reviewer);
       const fix = r.state === "BLOCKED" ? abtn(`Allow files to ${who}`, async () => {
@@ -3364,7 +3367,7 @@ function reviewPanel(tid, box, openTask, rv) {
         await api("POST", `/api/tasks/${tid}/review`, { reviewer: r.reviewer }); sig = ""; tick();
       }, "sm") : null;
       put(head, tv, h("div", { class: "note " + (r.state === "SKIPPED" ? "" : "bad") }, icon(r.state === "SKIPPED" ? "info" : "alert"), h("span", {}, r.note || r.state.toLowerCase())),
-        h("div", { class: "row" }, fix, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null), earlier(r));
+        h("div", { class: "row" }, fix, r.can_continue ? goOn() : null, r.state !== "SKIPPED" ? sel : null, r.state !== "SKIPPED" ? again(sel, "Review again") : null), earlier(r));
       return;
     }
     const partial = r.verdict === "unclear" && (r.note || (r.left_out || []).length);
@@ -3374,7 +3377,7 @@ function reviewPanel(tid, box, openTask, rv) {
       return { cb, li: h("li", { class: "rvissue sev-" + it.severity }, h("label", { for: `rvi-${tid}-${n}` }, cb,
         h("span", { class: "rvsev" }, it.severity),
         h("span", {}, h("strong", {}, `${it.file || "general"}${it.line ? ":" + it.line : ""} `), it.problem, it.fix ? h("span", { class: "faint" }, ` — fix: ${it.fix}`) : null,
-          it.shown === false ? h("span", { class: "faint" }, " (not tied to a line of the change, so not ticked)") : null))) };
+          it.shown === false ? h("span", { class: "faint" }, it.removed ? " (about a line that this change removed, so not ticked)" : " (not tied to a line of the change, so not ticked)") : null))) };
     });
     const note = h("textarea", { rows: "2", placeholder: "Anything to add for the builder (optional)", "aria-label": "Note for the builder" });
     const builder = t ? routeName(t.provider) : "the builder";
@@ -3408,9 +3411,7 @@ function reviewPanel(tid, box, openTask, rv) {
       checks.length ? h("ul", { class: "rvissues" }, ...checks.map((c) => c.li)) : h("p", { class: "muted" }, "No issues listed."),
       r.fix_task ? h("p", {}, h("button", { type: "button", class: "linkish", onclick: () => openTask(r.fix_task) }, `Fixes sent as task ${r.fix_task} →`)) : null,
       !r.fix_task && !last && r.verdict !== "approve" ? note : null,
-      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, r.can_continue && !r.accepted_at ? abtn("Continue review", async () => {
-        try { await api("POST", `/api/tasks/${tid}/review`, { continue: true }); sig = ""; tick(); } catch (e) { banner(e.message, "bad"); }
-      }, "sm", "eye") : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
+      h("div", { class: "row" }, !r.fix_task && !last && (checks.length || r.verdict !== "approve") ? sendBtn : null, r.can_continue && !r.accepted_at ? goOn() : null, acceptBtn, resel, resel ? again(resel, "Review again") : null,
         r.saved ? h("span", { class: "faint" }, r.saved.state === "SAVED"
           ? `Saved ${r.saved.files} file${r.saved.files === 1 ? "" : "s"} on this PC, branch ${r.saved.branch} (${r.saved.commit.slice(0, 7)}). Nothing was uploaded.` : `Accepted: ${r.saved.note}.`) : null,
         last && !r.fix_task && !r.accepted_at ? h("span", { class: "faint" }, "Last automatic round reached: review it yourself before going on.") : null), earlier(r));

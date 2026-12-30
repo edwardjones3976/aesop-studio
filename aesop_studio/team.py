@@ -377,14 +377,15 @@ def _plain(line: str) -> str:
     return "".join(line.split()).replace("\\", "")
 
 
-def _where(body: str, quote: str) -> list[int]:
-    """The numbers of the lines that hold the quote, as in the file; for a diff, as in the new file."""
+def _where(body: str, quote: str) -> tuple[list[int], bool]:
+    """The numbers of the lines that hold the quote, as in the file; for a diff, as in the new file. Also whether a line
+    that the diff removed holds it: that line is not in the file any more."""
     wanted = max((_plain(x) for x in quote.split("\n")), key=len)
     if len(wanted) < 6:  # a lone bracket or "else:" is on every page
-        return []
+        return [], False
     diff = body.startswith(("diff --git ", "--- /dev/null\n"))
     also = _plain(re.sub(r"^\s*[+-]", "", quote)) if diff and "\n" not in quote else wanted
-    found, number = [], 1
+    found, removed, number = [], False, 1
     for n, line in enumerate(body.split("\n")):
         if diff and (hunk := re.match(r"@@ -\S+ \+(\d+)", line)):
             number = int(hunk[1])
@@ -392,10 +393,14 @@ def _where(body: str, quote: str) -> list[int]:
         if diff and n < 2 and line.startswith(("--- ", "+++ ")):
             continue
         plain = _plain(line)
+        gone = diff and line.startswith("-")
         if wanted in plain or len(also) >= 6 and also in plain:
-            found.append(number)
-        number += not (diff and line.startswith("-"))
-    return found
+            if gone:
+                removed = True
+            else:
+                found.append(number)
+        number += not gone
+    return found, removed
 
 
 def _check(issue: dict, files: list[tuple[str, str]], cut: set[str]) -> dict:
@@ -405,13 +410,19 @@ def _check(issue: dict, files: list[tuple[str, str]], cut: set[str]) -> dict:
     mine = [f for f in files if name and (f[0] == name or f[0].endswith("/" + name) or name.endswith("/" + f[0]))]
     out, quote = {**issue, "shown": False}, issue.get("quote") or ""
     for file, body in mine or files:
-        if quote and (lines := _where(body, quote)):
+        lines, removed = _where(body, quote) if quote else ([], False)
+        if removed and not lines:
+            out.update(file=file, line=None, removed=True)
+            break
+        if lines:
             near = issue["line"]
             out.update(file=file, shown=True, line=min(lines, key=lambda n: abs(n - near)) if near else lines[0] if len(lines) == 1 else None)
             break
     else:
         if not mine or issue["line"] and all(issue["line"] > body.count("\n") + 1 for _, body in mine):
             out["line"] = None
+        if len(mine) == 1:
+            out["file"] = mine[0][0]
     if out["file"] in cut and CUT_OFF.search(issue["problem"]):
         out["shown"] = False
     return out
@@ -424,7 +435,7 @@ def _words(text: str) -> set[str]:
 def _same(a: dict, b: dict) -> bool:
     """Whether issue a says the same as b: one file, and mostly the same words. From the last look, which only knows the
     file from the earlier issues, a shared name such as ctx_pop is enough."""
-    if PurePosixPath(a["file"]).name != PurePosixPath(b["file"]).name:
+    if a["file"] != b["file"]:
         return False
     x, y = _words(a["problem"]), _words(b["problem"])
     short = min(len(x), len(y))
@@ -482,14 +493,17 @@ def _drop_work(store, tid: str) -> None:
     store.x("DELETE FROM kv WHERE k=?", (_work_key(tid),))
 
 
-def _wait(sup, tid: str) -> dict:
+def _wait(sup, tid: str, stopped=lambda: False) -> dict:
+    cancelled = None
     end = time.time() + 2 * REVIEW_TIMEOUT + 60  # the supervisor may run a failed turn once more
     while time.time() < end:
         t = sup.final(tid)
         if t["state"] in TERMINAL and not json.loads(t["checkpoint"] or "{}").get("retried_as"):
             return t
+        if stopped() and cancelled != t["id"]:  # also the turn that the supervisor started in place of a failed one
+            sup.cancel(cancelled := t["id"])
         time.sleep(0.5)
-    sup.cancel(tid)
+    sup.cancel(sup.final(tid)["id"])
     return {**sup.final(tid), "state": "FAILED", "error": "no answer in time"}
 
 
@@ -504,7 +518,7 @@ def _ask(sup, project, reviewer, prompt, metered, started, stopped) -> tuple[str
         started(tid)
         if stopped():  # Stop came while the turn was being created
             sup.cancel(tid)
-        t = _wait(sup, tid)
+        t = _wait(sup, tid, stopped)
         if stopped() or t["state"] == "CANCELLED":
             return "stopped", ""
         if t["state"] == "COMPLETED":
@@ -549,6 +563,20 @@ def run_review(store, sup, svc, build_tid: str) -> dict:
             _stops.discard(me)
 
 
+def _material(store, sup, project, build, build_tid, reviewer) -> tuple:
+    """What there is to review: (kind, files, named only, unread, fingerprints for Accept, one mark for all of it)."""
+    try:
+        changed = json.loads(build.get("changed_files") or "null")
+    except ValueError:
+        changed = None
+    files, complete = _chain_files(store, sup, build_tid)
+    # Taken before the reviewer sees the change: Accept later refuses if a file is no longer what was reviewed.
+    reviewed = {"files": _fingerprints(project["root"], files), "complete": complete}
+    kind, files, named, unread = _change_files(project["root"], changed)
+    same = hashlib.sha256(json.dumps([reviewer, reviewed, files, named, unread]).encode()).hexdigest()
+    return kind, files, named, unread, reviewed, same
+
+
 def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     rec = get(store, build_tid)
     if not rec or rec["state"] != "WAITING_FOR_BUILD":
@@ -565,14 +593,7 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
                                          "project; allow it, then press Review again", ended=time.time())
         _put(store, build_tid, rec)
         return rec
-    try:
-        changed = json.loads(build.get("changed_files") or "null")
-    except ValueError:
-        changed = None
-    files, complete = _chain_files(store, sup, build_tid)
-    # Taken before the reviewer sees the change: Accept later refuses if a file is no longer what was reviewed.
-    reviewed = {"files": _fingerprints(project["root"], files), "complete": complete}
-    kind, files, named, unread = _change_files(project["root"], changed)
+    kind, files, named, unread, reviewed, same = _material(store, sup, project, build, build_tid, reviewer)
     if not files:
         rec.update(state="SKIPPED", note="the build changed no readable files"
                    + (f"; check these yourself: {', '.join((unread + named)[:5])}" if unread or named else ""))
@@ -582,7 +603,6 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     report = cp.get("result") or sup.output(build["id"])[0][-4000:]
     metered = (providers.cached(store).get(reviewer) or {}).get("billing_basis") == "metered"
     turns = _Turns(reviewer, project, build, kind, files, named + unread, report, rec.get("tests"))
-    same = hashlib.sha256(json.dumps([reviewer, reviewed, files, named, unread]).encode()).hexdigest()
     work = _load_work(store, build_tid)
     if not work or work["same"] != same:  # else go on where an earlier run stopped
         work = {"same": same, "parts": _split(files, turns.first, turns.rest, turns.size)}
@@ -633,7 +653,7 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
             slow += how == "slow"
             smaller = _halves(parts[n]) if how != "failed" and slow < 2 else None
             if smaller:
-                parts[n:n + 1], replies[n:n + 1] = smaller, [None, None]
+                parts[n:n + 1], replies[n:n + 1], work["split"] = smaller, [None, None], True
                 _save_work(store, build_tid, work)
                 save()
                 continue
@@ -647,7 +667,8 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
         rec.update(state="DONE", ended=time.time(), note=pause, can_continue=bool(pause),
                    **_merge(replies, final, whole=not unread and not pause, files=files, parts=parts, reviewer=reviewer))
     else:
-        rec.update(state="FAILED", note=f"the review stopped: {pause}" if pause == "you stopped it" else pause, ended=time.time())
+        rec.update(state="FAILED", note=f"the review stopped: {pause}" if pause == "you stopped it" else pause, ended=time.time(),
+                   can_continue=bool(work.get("split")))  # starting over would send the same too long part again
     save()
     if not pause:
         _drop_work(store, build_tid)
@@ -740,6 +761,9 @@ def retry(store, sup, svc, build_tid: str, reviewer: str | None = None, go_on: b
     if go_on:
         if not rec.get("can_continue"):
             raise ValueError("there is no paused review to continue")
+        build, work = sup.final(build_tid), _load_work(store, build_tid)
+        if not work or work["same"] != _material(store, sup, svc.project(build["project_id"]), build, build_tid, rec["reviewer"])[-1]:
+            rec["tests"] = {"state": "WAITING"}  # the files have changed, so the old test result no longer counts
         rec.update(state="WAITING_FOR_BUILD", note=None, can_continue=False)
         _put(store, build_tid, rec)
         watch(store, sup, svc, build_tid)
