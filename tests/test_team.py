@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -738,6 +739,63 @@ class TestLongReviews(unittest.TestCase):
         self.assertEqual((r["verdict"], r["summary"], len(r["issues"])), ("changes", "whole", len(sup.turns)))
         self.assertEqual(r["issues"][0]["severity"], "medium")
         self.assertIn("p0", sup.turns[-1])
+
+    def test_a_long_file_is_cut_between_functions_and_both_sides_say_so(self):
+        """2026-12-29: Local Brain saw a function that Studio had cut in two and reported that it "ends abruptly"."""
+        body = "".join(f"def f{n}(x):\n    if x:\n        a = {n}\n\n    return x\n\n\n" for n in range(200))
+        parts = team._split([("a.py", body)], 1500, 3000, len)
+        halves = team._halves(parts[1])
+        for group in (parts, halves):
+            for one, two in zip(group, group[1:]):
+                self.assertRegex(one, r"    return x\n\n\n\[Studio cut a\.py here, after line \d+, only to fit\. The file itself goes on, in another part\.\]\n$")
+                at = int(re.match(r"=== a\.py \(continued from line (\d+)", two)[1])
+                self.assertEqual(two.split("\n")[1], body.split("\n")[at - 1])
+                self.assertTrue(two.split("\n")[1].startswith("def f"))
+        self.assertLessEqual(max(map(len, parts)), 3000)
+        kept = "".join(re.sub(r"(?m)^(=== |\[Studio cut ).*\n", "", p) for p in parts)
+        self.assertEqual(kept.rstrip("\n"), body.rstrip("\n"))
+        _, sup = self.review(lambda p, n: ("COMPLETED", APPROVE))
+        self.assertIn("never report code as incomplete, missing or ending abruptly", sup.turns[0])
+
+    def test_an_issue_counts_only_with_a_line_of_the_change(self):
+        code = "import os\n\ndef run(x):\n    return os.system(x)\n"
+        diff = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -10,2 +20,2 @@ def g():\n keep = 1\n-old = 2\n+value = eval(x)\n"
+        files = [("src/a.py", code), ("b.py", diff)]
+
+        def checked(cut=(), **issue):
+            i = team._check({"file": "a.py", "line": None, "quote": "", "problem": "p", **issue}, files, set(cut))
+            return i["file"], i["line"], i["shown"]
+        self.assertEqual(checked(quote="return  os.system(x)", line=10 ** 15), ("src/a.py", 4, True))
+        self.assertEqual(checked(file="b.py", quote="+value = eval(x)"), ("b.py", 21, True))
+        self.assertEqual(checked(quote="subprocess.run(x)", line=3), ("a.py", 3, False))
+        self.assertEqual(checked(line=10 ** 15), ("a.py", None, False))
+        self.assertEqual(checked(quote=")", line=2), ("a.py", 2, False))
+        self.assertEqual(checked(["src/a.py"], quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, False))
+        self.assertEqual(checked(quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, True))
+
+    def test_the_owner_picks_a_small_models_findings(self):
+        def answer(p, n):
+            issue = {"file": "mod 0.py", "line": 5, "severity": "high", "fix": "", "quote": 'print("module 0", "line 7", "C:\\x\\")',
+                     "problem": "the module prints a wrong path because the slash is doubled"}
+            made_up = {**issue, "quote": "print(nothing)", "problem": "nothing is ever released again"}
+            return "COMPLETED", json.dumps({"verdict": "changes", "summary": "s", "issues": [issue, made_up]})
+        for rid, picked in (("antigravity", [True, False]), ("local-brain", [False, False])):
+            r, _ = self.review(answer, rid)
+            self.assertEqual([(i["line"], i["shown"], i["picked"]) for i in r["issues"]],
+                             [(8, True, picked[0]), (5, False, False)])
+            self.assertEqual(r["often_wrong"], rid == "local-brain")
+
+    def test_the_same_issue_in_other_words_is_listed_once(self):
+        def issue(problem, **more):
+            return {"file": "native.rs", "line": None, "severity": "high", "problem": problem, "fix": "", "quote": "", **more}
+        first = issue("The `pop` method calls `ctx_pop` with a pointer to a null pointer, so the context is lost.")
+        again = issue("The `pop` method calls `ctx_pop` with a null pointer and the previous context is lost.", severity="medium")
+        other = issue("`allocate` leaks its buffer when the second allocation fails.")
+        last = issue("The `ctx_pop` implementation is incorrect, likely causing crashes.")
+        new = issue("Nothing checks that five balls were asked for.")
+        r = team._merge([{"verdict": "changes", "summary": "", "issues": [first, again, other]}],
+                        {"verdict": "changes", "summary": "", "issues": [last, new]}, True)
+        self.assertEqual([i["problem"] for i in r["issues"]], [first["problem"], other["problem"], new["problem"]])
 
 
 if __name__ == "__main__":

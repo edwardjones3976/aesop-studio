@@ -43,6 +43,10 @@ CONTROL = bytes(set(range(32)) - set(b"\t\n\r\f\x1b"))
 MAX_ROUNDS = 3
 REVIEW_TIMEOUT = 300
 NOT_REVIEWERS = {"firecrawl"}
+OFTEN_WRONG = {"local-brain"}  # a small model: the owner picks each of its findings, none is picked for them
+CUT_OFF = re.compile(r"abrupt|truncat|incomplete|unfinished|cut off|rest of the .{0,40}missing", re.I)
+SAME, SAME_LAST = 0.45, 0.25  # of the shorter issue's words; the last look saw the list and was told not to repeat it
+COMMON = set("this that with from which when into code function will does should could would have been only also because using used".split())
 SAVE_BRANCH = "studio/accepted"
 _accept_lock = threading.Lock()
 _review_lock = threading.Lock()
@@ -158,9 +162,40 @@ def _change_files(root: str, changed: dict | None) -> tuple[str, list[tuple[str,
     return "changed files (no git history: current contents only, no before/after)", sorted(files, key=_read_last), named, unread
 
 
+HEAD = re.compile(r"^=== (.+?)(?: \((?:a long file|continued from line (\d+))[^\n]*\))? ===$", re.M)
+
+
+def _begin(name: str, line: int) -> str:
+    return (f"=== {name} (continued from line {line} of this text; the lines before it are in another part) ===\n" if line > 1
+            else f"=== {name} (a long file, it goes on in another part) ===\n")
+
+
+def _end(name: str, line: int) -> str:
+    return f"[Studio cut {name} here, after line {line}, only to fit. The file itself goes on, in another part.]\n"
+
+
+def _good_cut(lines: list[str], n: int) -> int:
+    """How well a text can be cut before line n: 4 before another file, 3 or 2 before a new function or section, 1 at an
+    empty line, 0 in the middle of something."""
+    if lines[n].startswith("=== "):
+        return 4
+    here, above = (re.sub(r"^[+\- ](?=\S| {2}|\t|$)", "", x.rstrip("\n")) for x in (lines[n], lines[n - 1]))
+    if here.startswith("@@"):
+        return 3
+    starts = bool(re.match(r"[^\s)\]}]", here)) and not re.match(r"(else|elif|except|finally|catch|end)\b", here)
+    if not above.strip():
+        return 3 if starts else 1 if here.strip() else 0
+    return 2 if starts and re.match(r"[)\]}]|\s", above) else 0  # not between a comment or decorator and its function
+
+
+def _best_cut(lines: list[str], low: int, high: int) -> int:
+    """The best line to cut before, from low to high; the later one of two that are equally good."""
+    return max(range(low, high + 1), key=lambda n: (_good_cut(lines, n), n))
+
+
 def _split(files: list[tuple[str, str]], first: int, rest: int, size) -> list[str]:
     """The files packed into as many texts as they need, `first` big for the first and `rest` for the others. A file
-    stays whole when it can; a longer one goes on in the next part."""
+    stays whole when it can; a longer one is cut between functions where possible, and both sides say so."""
     parts, text, left = [], "", first
     for name, body in files:
         whole = f"=== {name} ===\n{body}\n"
@@ -171,34 +206,56 @@ def _split(files: list[tuple[str, str]], first: int, rest: int, size) -> list[st
         if need <= left:
             text, left = text + whole, left - need
             continue
-        head = f"=== {name} (a long file, it goes on in the next part) ===\n"
-        text, left = text + head, left - size(head)
+        lines, numbers = [], []
         for number, line in enumerate(body.split("\n"), 1):
             for i in range(0, max(1, len(line)), 400):  # a very long line must not outgrow a part
-                piece = line[i:i + 400] + ("\n" if i + 400 >= len(line) else "")
-                need = size(piece)
-                if need > left:
-                    parts.append(text)
-                    head = f"=== {name} (a long file, continued from line {number} of this text) ===\n"
-                    text, left = head, rest - size(head)
-                text, left = text + piece, left - need
+                lines.append(line[i:i + 400] + ("\n" if i + 400 >= len(line) else ""))
+                numbers.append(number)
+        sizes, at = [size(x) for x in lines], 0
+        while at < len(lines):
+            head = _begin(name, numbers[at])
+            room, used, stop = left - size(head) - size(_end(name, numbers[-1])), 0, at
+            while stop < len(lines) and (used + sizes[stop] <= room or stop == at):
+                used += sizes[stop]
+                stop += 1
+            if stop < len(lines):
+                half, seen = at + 1, sizes[at]
+                while half < stop and seen < used // 2:
+                    seen += sizes[half]
+                    half += 1
+                stop = _best_cut(lines, half, stop)
+            text += head + "".join(lines[at:stop])
+            if stop < len(lines):
+                parts.append(text + ("" if text.endswith("\n") else "\n") + _end(name, numbers[stop - 1]))
+                text, left = "", rest
+            else:
+                left -= size(head) + sum(sizes[at:stop])
+            at = stop
     return parts + [text] if text else parts
 
 
 def _halves(text: str) -> list[str] | None:
-    """Two smaller parts, cut between lines where possible, or None when this one is short already."""
+    """Two smaller parts, cut between functions where possible, or None when this one is short already."""
     if len(text) < MIN_PART:
         return None
-    middle = len(text) // 2
-    cut = text.rfind("\n", len(text) // 4, middle) + 1 or middle
-    heads = re.findall(r"^=== (.+?)(?: \(a long file, .*\)| \(continued\))? ===$", text[:cut], re.M)
-    again = f"=== {heads[-1]} (continued) ===\n" if heads and not text[cut:].startswith("=== ") else ""
-    return [text[:cut], again + text[cut:]]
+    lines = [line[i:i + 400] for line in text.splitlines(keepends=True) for i in range(0, len(line), 400)]
+    ends, total = [], 0
+    for line in lines:
+        total += len(line)
+        ends.append(total)
+    low, high = (next(n for n, end in enumerate(ends, 1) if end >= total * share) for share in (0.3, 0.6))
+    cut = _best_cut(lines, low, min(high, len(lines) - 1))
+    one, two = "".join(lines[:cut]), "".join(lines[cut:])
+    heads = list(HEAD.finditer(one))
+    if not heads or two.startswith("=== "):
+        return [one, two]
+    name, line = heads[-1][1], int(heads[-1][2] or 1) + one[heads[-1].end() + 1:].count("\n")
+    return [one + ("" if one.endswith("\n") else "\n") + _end(name, max(1, line - 1)), _begin(name, max(2, line)) + two]
 
 
 def _names(part: str) -> str:
     """The files in a part, for a message."""
-    names = list(dict.fromkeys(re.findall(r"^=== (.+?)(?: \(a long file, .*\)| \(continued\))? ===$", part, re.M)))
+    names = list(dict.fromkeys(m[1] for m in HEAD.finditer(part)))
     return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
@@ -230,8 +287,10 @@ def _frame(project, build, middle, task_room) -> str:
         f"The task it was given:\n{_cut(build['prompt'], task_room)}\n\n{middle}\n\n"
         "Review for correctness, bugs, security problems, missing pieces of the task, and anything that would break. "
         "Ignore style nits. Report only what the text above shows: never report a guess about a file or a part you "
-        "were not shown. Return ONLY JSON: {\"verdict\": \"approve\" or \"changes\", \"summary\": \"<two sentences>\", "
-        "\"issues\": [{\"file\": \"<path>\", \"line\": <number or null>, \"severity\": \"high\"|\"medium\"|\"low\", "
+        "were not shown, and don't call code broken unless you can say what input or step makes it fail. For each issue, "
+        "copy the one line of code it is about into \"quote\", exactly as shown; use null only for something that is "
+        "missing altogether. Return ONLY JSON: {\"verdict\": \"approve\" or \"changes\", \"summary\": \"<two sentences>\", "
+        "\"issues\": [{\"file\": \"<path>\", \"line\": <number or null>, \"quote\": \"<the line of code>\", \"severity\": \"high\"|\"medium\"|\"low\", "
         "\"problem\": \"<what is wrong>\", \"fix\": \"<what to do>\"}]}. Use \"approve\" only if nothing high or medium remains.")
 
 
@@ -267,7 +326,8 @@ class _Turns:
         if of > 1:
             about += (f"The change is too long for one turn, so this is part {number} of {of}; the other parts are "
                       "reviewed separately. Judge only what you see here, and don't report something as missing because it "
-                      f"may be in another part. All changed files: {_cut(', '.join(self.names), self.room // 24)}\n\n")
+                      "may be in another part. A file can begin or end in the middle here: Studio cut it to fit, and the rest exists, "
+                      f"so never report code as incomplete, missing or ending abruptly for that. All changed files: {_cut(', '.join(self.names), self.room // 24)}\n\n")
         return redact(_frame(self.project, self.build, f"{about}The change ({self.kind}):\n{change}",
                              self.room // 5))
 
@@ -283,7 +343,8 @@ class _Turns:
                 f"The change was too long for one turn, so you reviewed it in {len(replies)} parts. Your notes on the parts:\n"
                 f"{_cut(notes, room // 4)}\n\nProblems already reported:\n{_cut(found, room // 8) or 'none'}\n\n"
                 "Now judge the change as a whole. Report only what the parts could not show: pieces of the task that are "
-                "missing everywhere, and parts that contradict each other. Don't repeat problems already reported."), room // 3))
+                "missing everywhere, and parts that contradict each other. The problems above are not confirmed: don't repeat "
+                "them, in the issues or in the summary."), room // 3))
             if self.fits(text) or room < 500:
                 self.task_shown = max(self.task_shown, room // 3)
                 return text
@@ -301,7 +362,8 @@ def _parse(text: str) -> dict:
     issues = []
     for it in d.get("issues") or []:
         if isinstance(it, dict) and str(it.get("problem") or "").strip():
-            issues.append({"file": str(it.get("file") or "")[:200], "line": it.get("line") if isinstance(it.get("line"), int) else None,
+            issues.append({"file": str(it.get("file") or "")[:200], "line": it["line"] if type(it.get("line")) is int and it["line"] > 0 else None,
+                           "quote": redact(str(it.get("quote") or "")).strip()[:300],
                            "severity": it.get("severity") if it.get("severity") in ("high", "medium", "low") else "medium",
                            "problem": redact(str(it["problem"]))[:600], "fix": redact(str(it.get("fix") or ""))[:600]})
     verdict = d.get("verdict") if d.get("verdict") in ("approve", "changes") else "unclear"
@@ -310,22 +372,97 @@ def _parse(text: str) -> dict:
     return {"verdict": verdict, "summary": redact(str(d.get("summary") or ""))[:1500], "issues": issues[:20]}
 
 
+def _plain(line: str) -> str:
+    """Without what a model often gets wrong when it copies a line into JSON: spaces and backslashes."""
+    return "".join(line.split()).replace("\\", "")
+
+
+def _where(body: str, quote: str) -> list[int]:
+    """The numbers of the lines that hold the quote, as in the file; for a diff, as in the new file."""
+    wanted = max((_plain(x) for x in quote.split("\n")), key=len)
+    if len(wanted) < 6:  # a lone bracket or "else:" is on every page
+        return []
+    diff = body.startswith(("diff --git ", "--- /dev/null\n"))
+    also = _plain(re.sub(r"^\s*[+-]", "", quote)) if diff and "\n" not in quote else wanted
+    found, number = [], 1
+    for n, line in enumerate(body.split("\n")):
+        if diff and (hunk := re.match(r"@@ -\S+ \+(\d+)", line)):
+            number = int(hunk[1])
+            continue
+        if diff and n < 2 and line.startswith(("--- ", "+++ ")):
+            continue
+        plain = _plain(line)
+        if wanted in plain or len(also) >= 6 and also in plain:
+            found.append(number)
+        number += not (diff and line.startswith("-"))
+    return found
+
+
+def _check(issue: dict, files: list[tuple[str, str]], cut: set[str]) -> dict:
+    """The issue with its real line, and `shown`: whether the line it quotes is in the change. A reviewer can make up both.
+    `cut` are the files that were reviewed in pieces, where "it ends abruptly" is most likely Studio's own cut."""
+    name = issue["file"].replace("\\", "/").removeprefix("./")
+    mine = [f for f in files if name and (f[0] == name or f[0].endswith("/" + name) or name.endswith("/" + f[0]))]
+    out, quote = {**issue, "shown": False}, issue.get("quote") or ""
+    for file, body in mine or files:
+        if quote and (lines := _where(body, quote)):
+            near = issue["line"]
+            out.update(file=file, shown=True, line=min(lines, key=lambda n: abs(n - near)) if near else lines[0] if len(lines) == 1 else None)
+            break
+    else:
+        if not mine or issue["line"] and all(issue["line"] > body.count("\n") + 1 for _, body in mine):
+            out["line"] = None
+    if out["file"] in cut and CUT_OFF.search(issue["problem"]):
+        out["shown"] = False
+    return out
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_]+", text.lower()) if len(w) > 3 or any(c.isdigit() for c in w)} - COMMON
+
+
+def _same(a: dict, b: dict) -> bool:
+    """Whether issue a says the same as b: one file, and mostly the same words. From the last look, which only knows the
+    file from the earlier issues, a shared name such as ctx_pop is enough."""
+    if PurePosixPath(a["file"]).name != PurePosixPath(b["file"]).name:
+        return False
+    x, y = _words(a["problem"]), _words(b["problem"])
+    short = min(len(x), len(y))
+    if a["problem"] == b["problem"]:
+        return a["line"] == b["line"]
+    if a.get("last") and not b.get("last"):
+        return any(re.search(r"[_\d]", w) for w in x & y) or short >= 4 and len(x & y) >= SAME_LAST * short
+    return short >= 4 and len(x & y) >= SAME * short
+
+
 def _issues(replies: list[dict]) -> list[dict]:
-    """Every reported issue once, the serious ones first."""
-    found = {(i["file"], i["line"], i["problem"]): i for r in replies for i in r["issues"]}
-    return sorted(found.values(), key=lambda i: ("high", "medium", "low").index(i["severity"]))
+    """Every reported issue once: the serious ones first, and of those the ones tied to a line of the change."""
+    def order(i):
+        return ("high", "medium", "low").index(i["severity"])
+    kept = []
+    for i in sorted((i for r in replies for i in r["issues"]),
+                    key=lambda i: (bool(i.get("last")), order(i), not i.get("shown", True))):
+        if not any(_same(i, k) for k in kept):
+            kept.append(i)
+    return sorted(kept, key=lambda i: (order(i), not i.get("shown", True)))
 
 
-def _merge(replies: list[dict | None], final: dict | None, whole: bool) -> dict:
+def _merge(replies: list[dict | None], final: dict | None, whole: bool, files=(), parts=(), reviewer: str = "") -> dict:
     """One result from the parts and the last look. It is an approval only when everything was read and approved."""
-    every = [r for r in replies if r] + ([final] if final else [])
+    cut = {m[1] for p in parts for m in HEAD.finditer(p) if m[0] != f"=== {m[1]} ==="}
+    every = [{**r, "issues": [_check(i, files, cut) for i in r["issues"]]} for r in [*replies, final] if r]
     verdicts = {r["verdict"] for r in every}
     verdict = "changes" if "changes" in verdicts else "approve" if whole and verdicts == {"approve"} else "unclear"
     if final or len(replies) == 1:
         summary = every[-1]["summary"]
     else:
         summary = "\n".join(f"Part {n}: {r['summary'][:500]}" for n, r in enumerate(replies, 1) if r)
-    return {"verdict": verdict, "summary": summary, "issues": _issues(every)}
+    for i in every[-1]["issues"] if final else []:
+        i["last"] = True
+    issues = _issues(every)
+    for i in issues:
+        i["picked"] = i["shown"] and i["severity"] != "low" and reviewer not in OFTEN_WRONG
+    return {"verdict": verdict, "summary": summary, "issues": issues, "often_wrong": reviewer in OFTEN_WRONG}
 
 
 def _work_key(tid: str) -> str:
@@ -508,7 +645,7 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     rec["task_cut"] = [turns.task_shown, task] if turns.task_shown < task else None
     if any(replies):
         rec.update(state="DONE", ended=time.time(), note=pause, can_continue=bool(pause),
-                   **_merge(replies, final, whole=not unread and not pause))
+                   **_merge(replies, final, whole=not unread and not pause, files=files, parts=parts, reviewer=reviewer))
     else:
         rec.update(state="FAILED", note=f"the review stopped: {pause}" if pause == "you stopped it" else pause, ended=time.time())
     save()
@@ -652,7 +789,9 @@ def send_fixes(store, sup, svc, build_tid: str, picked: list[int] | None, note: 
     opening = "Follow-up to your earlier task in this project:\n"
     points = (f"\n\nA reviewer ({providers.display_name(rec['reviewer'])}) checked your change and the owner asks you to fix "
               "these points:\n" + "\n".join(lines) + (f"\n\nOwner note: {note.strip()}" if note.strip() else "")
-              + "\n\nFix only these points; keep everything else as it is. Summarize what you changed.")
+              + "\n\nA reviewer can be wrong, so check each point against the code first, and leave the code as it is where a point "
+                "is not true. Fix only these points; keep everything else as it is. Summarize what you changed, and which "
+                "points you left alone and why.")
     earlier = build["prompt"]
     if build["provider"] == "local-brain":  # it takes short tasks only: the points stay whole, the earlier task gives way
         from .local_builder import MAX_TASK

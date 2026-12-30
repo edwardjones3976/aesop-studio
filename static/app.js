@@ -3366,12 +3366,13 @@ function reviewPanel(tid, box, openTask, rv) {
       return;
     }
     const partial = r.verdict === "unclear" && (r.note || (r.left_out || []).length);
-    const [lbl, tone_] = partial ? ["Review incomplete", "warn"] : RV_LABEL[r.verdict] || RV_LABEL.unclear;
+    const [lbl, tone_] = partial ? ["Review incomplete", "warn"] : r.often_wrong && r.verdict === "changes" ? ["Possible problems, not confirmed", "info"] : RV_LABEL[r.verdict] || RV_LABEL.unclear;
     const checks = (r.issues || []).map((it, n) => {
-      const cb = h("input", { type: "checkbox", id: `rvi-${tid}-${n}` }); cb.checked = it.severity !== "low";
+      const cb = h("input", { type: "checkbox", id: `rvi-${tid}-${n}` }); cb.checked = it.picked ?? it.severity !== "low";
       return { cb, li: h("li", { class: "rvissue sev-" + it.severity }, h("label", { for: `rvi-${tid}-${n}` }, cb,
         h("span", { class: "rvsev" }, it.severity),
-        h("span", {}, h("strong", {}, `${it.file || "general"}${it.line ? ":" + it.line : ""} `), it.problem, it.fix ? h("span", { class: "faint" }, ` — fix: ${it.fix}`) : null))) };
+        h("span", {}, h("strong", {}, `${it.file || "general"}${it.line ? ":" + it.line : ""} `), it.problem, it.fix ? h("span", { class: "faint" }, ` — fix: ${it.fix}`) : null,
+          it.shown === false ? h("span", { class: "faint" }, " (not tied to a line of the change, so not ticked)") : null))) };
     });
     const note = h("textarea", { rows: "2", placeholder: "Anything to add for the builder (optional)", "aria-label": "Note for the builder" });
     const builder = t ? routeName(t.provider) : "the builder";
@@ -3389,6 +3390,7 @@ function reviewPanel(tid, box, openTask, rv) {
     const resel = r.accepted_at ? null : reviewerPick(r.reviewer);
     const some = (l) => l.slice(0, 8).join(", ") + (l.length > 8 ? ` and ${l.length - 8} more` : "");
     const gaps = [
+      r.often_wrong ? `${who} is a small model on this PC and is often wrong about code. Treat its findings as questions, not facts: none is ticked, so tick only what you have checked, or ask another reviewer too.` : "",
       r.note ? `This review is not finished: ${who} did ${r.parts_done} of ${r.parts} parts${r.parts > 1 && r.parts_done === r.parts ? ", but not the last look at the whole change" : ""}. Reason: ${r.note}. Finished parts are kept.` : "",
       (r.left_out || []).length ? `Studio could not give these files to ${who}, so check them yourself: ${some(r.left_out)}.` : "",
       r.task_cut ? `Your task is ${r.task_cut[1].toLocaleString()} characters long, and ${who} could only be shown the first ${r.task_cut[0].toLocaleString()}.` : "",

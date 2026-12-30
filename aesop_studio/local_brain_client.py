@@ -42,6 +42,7 @@ from pathlib import Path
 
 CONTEXT = 12_288          # tokens for question, program and answer together; Local Brain's own setting is 6,144
 MAX_ANSWER_TOKENS = 2048
+MAX_REVIEW_TOKENS = 4096  # eight issues, each with a quoted line and a fix
 CODER_DONE_WITHIN = 280       # the coding agent starts no further answer that would end after this many seconds; Studio waits 300
 MAX_TEST_TOKENS = 1600     # the tests of an answer that it thought through; more than this and it repeats itself
 MAX_PROGRAM_TOKENS = 3072  # the program that works out or tests an answer
@@ -78,8 +79,8 @@ REVIEW_REPLY = {
     "type": "object", "additionalProperties": False, "required": ["verdict", "summary", "issues"], "properties": {
         "verdict": {"type": "string", "enum": ["approve", "changes"]}, "summary": {"type": "string"},
         "issues": {"type": "array", "maxItems": 8, "items": {
-            "type": "object", "additionalProperties": False, "required": ["file", "severity", "problem", "fix"], "properties": {
-                "file": {"type": "string"}, "line": {"type": "integer"},
+            "type": "object", "additionalProperties": False, "required": ["file", "quote", "severity", "problem", "fix"], "properties": {
+                "file": {"type": "string"}, "quote": {"type": "string"},
                 "severity": {"type": "string", "enum": ["high", "medium", "low"]},
                 "problem": {"type": "string"}, "fix": {"type": "string"}}}}}}
 SORT = (
@@ -1404,7 +1405,7 @@ def _review(prompt: str) -> str:
         reply = engine.chat([
             {"role": "system", "content": "You are a careful code reviewer. You only have the text you are given: you can't open "
              "files or run anything. Report only problems you can point to in that text. Reply with JSON."},
-            {"role": "user", "content": prompt}], max_tokens=MAX_ANSWER_TOKENS, json_schema=REVIEW_REPLY)
+            {"role": "user", "content": prompt}], max_tokens=MAX_REVIEW_TOKENS, json_schema=REVIEW_REPLY)
     except urllib.error.HTTPError as exc:
         if exc.code == 400:
             raise ValueError("this part of the change is too long for Local Brain") from exc
