@@ -233,7 +233,7 @@ def start(store: Store, sup, svc, pid: str, ref_id: str, topic: str, route: str 
     store.x("INSERT INTO studies(id,project_id,task_id,ref_id,ref_name,topic,provider,state,created) "
             "VALUES(?,?,?,?,?,?,?,?,?)", (sid, pid, tid, ref["id"], ref["name"], topic, route, "RUNNING", time.time()))
     store.event("study_started", pid, ref=ref["name"], topic=topic, provider=route, task_id=tid)
-    threading.Thread(target=_watch, args=(store, sup, svc, pid, sid, tid, ref, topic, route), daemon=True).start()
+    threading.Thread(target=store.background(_watch), args=(store, sup, svc, pid, sid, tid, ref, topic, route), daemon=True).start()
     return get(store, sid)
 
 

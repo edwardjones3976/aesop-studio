@@ -111,7 +111,7 @@ def start(store: Store, sup: Supervisor, svc, rec: dict, *, confirm: bool) -> di
     running = {"status": "RUNNING", "prompt_chars": len(prompt), "started_at": time.time(),
                "required": len(speakers), "received": 0, "pending": len(speakers), "results": []}
     store.x("UPDATE roundtables SET compare=?, updated=? WHERE id=?", (json.dumps(running), time.time(), rid))
-    threading.Thread(target=_run, args=(store, sup, svc, rid, prompt, speakers), daemon=True).start()
+    threading.Thread(target=store.background(_run), args=(store, sup, svc, rid, prompt, speakers), daemon=True).start()
     return running
 
 

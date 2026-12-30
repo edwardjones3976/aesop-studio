@@ -1,6 +1,7 @@
 """SQLite store: authoritative local records for every Aesop Studio project."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -10,7 +11,14 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .security import profile_user
+from .security import log, profile_user
+
+
+def disk_full(e: BaseException) -> bool:
+    if isinstance(e, sqlite3.OperationalError):  # the second code: no room for the file that readers and writers share
+        return getattr(e, "sqlite_errorcode", None) in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR_SHMSIZE) \
+            or "disk is full" in str(e)
+    return isinstance(e, OSError) and (e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112))
 
 
 class _Handle:
@@ -128,7 +136,8 @@ class Store:
                 yield c
                 c.execute("COMMIT")
             except BaseException:
-                c.execute("ROLLBACK")
+                if c.in_transaction:  # after a full disk SQLite has already undone it
+                    c.execute("ROLLBACK")
                 raise
 
     def q(self, sql: str, args=()) -> list[dict]:
@@ -140,8 +149,28 @@ class Store:
         return rows[0] if rows else None
 
     def x(self, sql: str, args=()) -> None:
-        with self.tx() as c:
-            c.execute(sql, args)
+        said = False
+        while True:
+            try:
+                with self.tx() as c:
+                    c.execute(sql, args)
+                return
+            except sqlite3.OperationalError as e:
+                if self.closed or not getattr(self._local, "background", False) or not (
+                        disk_full(e) or getattr(e, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY):
+                    raise
+                if not said:
+                    log(f"finished work can't be saved yet ({e}); trying again until it can")
+                    said = True
+            time.sleep(1)
+
+    def background(self, work):
+        """work, for a thread of its own. Nobody is there to repeat what it saves with x(), so while the disk is full it
+        waits instead of losing the result and leaving a task that never ends."""
+        def go(*args, **kw):
+            self._local.background = True
+            work(*args, **kw)
+        return go
 
     def event(self, kind: str, project_id: str | None, /, **data) -> None:  # positional-only: data may use "kind"
         self.x("INSERT INTO events(kind,project_id,data,created) VALUES(?,?,?,?)",

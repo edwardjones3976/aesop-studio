@@ -1,8 +1,11 @@
 """What real projects, files and answers bring along: long texts, Windows files, big folders, slow answers, signed-out CLIs."""
+import contextlib
 import http.client
 import importlib.util
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -54,6 +57,12 @@ class Base(unittest.TestCase):
         while (t := self.sup.final(tid))["state"] not in TERMINAL and time.time() < end:
             time.sleep(0.05)
         return t
+
+    def until(self, what, seconds=20):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue(what())
 
     def run_child(self, code, route="claude", mode="chat", **more):
         """One task whose CLI is this Python code."""
@@ -489,12 +498,6 @@ class TestSleepAndPowerLoss(Base):
         self.awake = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.awake)
 
-    def until(self, what, seconds=20):
-        end = time.time() + seconds
-        while not what() and time.time() < end:
-            time.sleep(0.02)
-        self.assertTrue(what())
-
     def test_windows_is_asked_to_stay_up_only_while_something_runs(self):
         calls = []
         self.awake._request = lambda flags: calls.append(flags) or 1
@@ -614,6 +617,94 @@ class TestSleepAndPowerLoss(Base):
             with mock.patch.object(awake, "uptime", return_value=up), mock.patch.object(server.Handler, "_log") as log:
                 server.note_start(self.store.data_dir, self.store)
             self.assertIn(said, log.call_args_list[0][0][0])
+
+
+class TestFullDisk(Base):
+    """The disk fills up, also for a moment only. The error is made here: no test may fill a real disk."""
+
+    def full(self, after=0):
+        """Every write to the database after the first ones fails like on a full disk until free() is called."""
+        real, state = self.store.tx, {"left": after, "full": True}
+
+        @contextlib.contextmanager
+        def tx():
+            with real() as c:
+                yield c
+                if state["full"] and state["left"] <= 0:
+                    raise sqlite3.OperationalError("database or disk is full")
+                state["left"] -= 1
+        patch = mock.patch.object(self.store, "tx", tx)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(state.update, full=False)
+        return lambda: state.update(full=False)
+
+    def test_a_write_that_sqlite_has_undone_itself_reports_the_real_fault(self):
+        with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"), self.store.tx() as c:
+            c.execute("ROLLBACK")  # what SQLite does on some full disks
+            raise sqlite3.OperationalError("database or disk is full")
+        self.store.x("INSERT INTO kv(k,v) VALUES('after','1')")
+
+    def test_an_answer_that_comes_while_the_disk_is_full_is_saved_later(self):
+        go = self.tmp / "go"
+        tid = []
+
+        def ask():
+            tid.append(self.run_child(f"import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(.05)\nprint('the answer')"))
+        t = threading.Thread(target=ask)
+        t.start()
+        self.until(lambda: self.store.one("SELECT 1 FROM tasks WHERE state='RUNNING'"), 20)
+        free = self.full()
+        go.touch()
+        time.sleep(1.5)
+        self.assertEqual(self.store.one("SELECT state FROM tasks")["state"], "RUNNING")
+        free()
+        t.join(30)
+        self.assertEqual((tid[0]["state"], json.loads(tid[0]["checkpoint"])["result"].strip()), ("COMPLETED", "the answer"))
+        self.assertEqual(self.store.q("SELECT id FROM ledger WHERE status='reserved'"), [])
+
+    def test_a_start_that_fails_halfway_leaves_nothing_behind_that_blocks_the_project(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (f"agent_ack:{self.pid}", "on"))
+        for after in range(1, 4):
+            free = self.full(after)
+            with self.assertRaises(sqlite3.OperationalError):
+                self.sup.create(self.p, "simulated", "x", mode="agent")
+            free()
+            self.until(lambda: not self.store.q("SELECT id FROM tasks WHERE state NOT IN ('FAILED','COMPLETED')"), 10)
+            self.assertEqual(self.store.q("SELECT id FROM ledger WHERE status='reserved'"), [])
+        self.assertEqual(self.wait(self.sup.create(self.p, "simulated", "x", mode="agent"))["state"], "COMPLETED")
+
+    def test_output_that_can_not_be_written_does_not_stop_the_program(self):
+        real = tasks._RedactingLog
+
+        def broken(*a, **k):
+            log = real(*a, **k)
+            log.f = mock.MagicMock(wraps=log.f, write=mock.Mock(side_effect=OSError(28, "No space left on device")))
+            log.f.__exit__.side_effect = lambda *_: real_file.close()
+            real_file = log.f._mock_wraps
+            return log
+        with mock.patch.object(tasks, "_RedactingLog", broken):
+            t = self.run_child("for _ in range(4000): print('y' * 50)\nprint('the end')")
+        self.assertEqual(t["state"], "COMPLETED", t["error"])
+        self.assertTrue(json.loads(t["checkpoint"])["result"].strip().endswith("the end"))
+
+    def test_studio_says_why_it_does_not_start(self):
+        said = io.StringIO()
+        with mock.patch.object(server, "make_server", side_effect=sqlite3.OperationalError("database or disk is full")), \
+                contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            server.main(["--data", str(self.tmp / "data")])
+        self.assertIn("is full. Free some space", said.getvalue())
+
+    def test_how_a_project_looked_is_kept_only_while_a_build_can_be_continued(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (f"agent_ack:{self.pid}", "on"))
+        kept = lambda: {f.name.split(".")[0] for f in (self.store.data_dir / "task-output").glob("*.before.json")}  # noqa: E731
+        self.wait(self.sup.create(self.p, "simulated", "x", mode="agent"))
+        self.until(lambda: not kept(), 5)
+        failed = self.run_child("raise SystemExit(1)", route="simulated", mode="agent")
+        time.sleep(0.3)
+        self.assertEqual((failed["state"], kept()), ("FAILED", {failed["id"]}))
+        self.wait(team.go_on(self.store, self.sup, self.svc, failed["id"])["id"])
+        self.until(lambda: not kept(), 5)
 
 
 class TestFolders(Base):

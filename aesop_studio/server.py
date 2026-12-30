@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import faulthandler
 import hmac
 import json
@@ -47,7 +46,7 @@ from . import (
 from .security import MAX_UPLOAD_BYTES, ScopeError, profile_user, redact
 from .services import Conflict, Services
 from .sessions import SESSION_DAYS, Sessions
-from .store import Store
+from .store import Store, disk_full
 from . import tasks as tasks_mod
 from .tasks import BUILD_TIMEOUT, Supervisor
 
@@ -264,7 +263,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if isinstance(e, sqlite3.OperationalError) and re.search("locked|busy", str(e)):
                 return self._refuse(503, "Studio's database is busy. Wait a moment, then try again.")
-            if isinstance(e, OSError) and (e.errno == errno.ENOSPC or getattr(e, "winerror", None) == 112):
+            if disk_full(e):
                 return self._refuse(507, "The disk is full. Free some space, then try again.")
             self._refuse(500, f"Studio hit an internal error ({type(e).__name__}). "
                               "Check whether the action took effect before you repeat it. Details are in the server log.")
@@ -904,7 +903,7 @@ class Handler(BaseHTTPRequestHandler):
         t = self._task(tid)
         if t["state"] != "COMPLETED":
             raise ValueError("tests run on completed builds only")
-        threading.Thread(target=team.run_tests, args=(self.app.store, self.app.sup, self.app.svc, tid), daemon=True).start()
+        threading.Thread(target=self.app.store.background(team.run_tests), args=(self.app.store, self.app.sup, self.app.svc, tid), daemon=True).start()
         self.json({"started": True}, 202)
 
     @route("POST", r"/api/tasks/(\w+)/tests/stop")
@@ -1219,6 +1218,12 @@ def main(argv=None):
     except (InstanceLockError, PortUnavailableError, PermissionError, safety.DataDamagedError) as e:
         print(f"Aesop Studio not started: {e}", file=sys.stderr)
         raise SystemExit(2)
+    except (OSError, sqlite3.OperationalError) as e:
+        if not disk_full(e):
+            raise
+        print(f"Aesop Studio not started: the disk that holds {a.data} is full. Free some space, then start it again.",
+              file=sys.stderr)
+        raise SystemExit(2)
     a.port = srv.app.port
     try:
         faulthandler.enable()  # when Python itself crashes, the log says where
@@ -1279,7 +1284,7 @@ def main(argv=None):
                 Handler._log(f"The daily copy of the database was not made: {type(e).__name__}: {redact(str(e))}\n")
             time.sleep(3600)
 
-    threading.Thread(target=srv.app.sup.note_changes, args=(srv.app.reconciled,), daemon=True).start()
+    threading.Thread(target=srv.app.store.background(srv.app.sup.note_changes), args=(srv.app.reconciled,), daemon=True).start()
     threading.Thread(target=relogin_watch, daemon=True).start()
     threading.Thread(target=copy_watch, daemon=True).start()
     threading.Thread(target=reverify_watch, daemon=True).start()

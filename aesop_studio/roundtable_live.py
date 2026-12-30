@@ -223,7 +223,7 @@ class Broker:
                         + (f" Researcher on call ({', '.join(researcher.DISPLAY.get(b, b) for b in researcher.backends())}"
                            f" web search, up to {state['researcher']['cap']} lookups): a line 'RESEARCH: <question>' "
                            "in any message pulls public sources into the timeline." if r_on else ""), phase="setup")
-            t = threading.Thread(target=self._run, args=(rec["id"],), daemon=True)
+            t = threading.Thread(target=self.store.background(self._run), args=(rec["id"],), daemon=True)
             sess["thread"] = t
             self.sessions[rec["id"]] = sess
             t.start()
