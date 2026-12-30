@@ -1,8 +1,11 @@
 """What real projects, files and answers bring along: long texts, Windows files, big folders, slow answers, signed-out CLIs."""
+import contextlib
 import http.client
 import importlib.util
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -10,12 +13,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
 os.environ["AESOP_PROBE_OFFLINE"] = "1"
 
-from aesop_studio import awake, local_builder, plan, providers, roundtable_live, server, services, tasks, team, testrun  # noqa: E402
+from aesop_studio import awake, local_builder, locks, plan, providers, roundtable_live, server, services, study, tasks, team, testrun  # noqa: E402
 from aesop_studio.security import extract  # noqa: E402
 from aesop_studio.server import _sendable, make_server  # noqa: E402
 from aesop_studio.services import Services  # noqa: E402
@@ -54,6 +58,12 @@ class Base(unittest.TestCase):
         while (t := self.sup.final(tid))["state"] not in TERMINAL and time.time() < end:
             time.sleep(0.05)
         return t
+
+    def until(self, what, seconds=20):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue(what())
 
     def run_child(self, code, route="claude", mode="chat", **more):
         """One task whose CLI is this Python code."""
@@ -307,14 +317,60 @@ class TestProjects(Base):
         self.assertTrue(self.ended(pid))
 
     @unittest.skipUnless(os.name == "nt", "only Windows starts them paused")
-    def test_a_test_run_that_windows_does_not_let_go_on_leaves_nothing_behind(self):
+    def test_a_program_that_windows_does_not_let_go_on_is_started_the_ordinary_way(self):
         self.write("test_a.py")
         pids, real = [], testrun.winjob.contain
         with mock.patch.object(testrun.winjob, "contain", lambda pid: pids.append(pid) or real(pid)), \
                 mock.patch.object(testrun.winjob, "_resume", return_value=False):
-            r = testrun.run(str(self.root))
-        self.assertEqual((r["state"], r["note"]), ("ERROR", "could not start: OSError"))
+            self.assertEqual(testrun.run(str(self.root))["state"], "PASSED")
+            t = self.run_child("import sys; print(sys.stdin.read())")
+        self.assertEqual((t["state"], self.sup.output(t["id"])[0].strip()), ("COMPLETED", "do it"))
+        self.assertEqual(len(pids), 4)  # each was started twice
+        for pid in pids:
+            self.assertTrue(self.ended(pid))
+
+    def test_a_paused_program_that_can_not_be_ended_does_not_keep_its_job(self):
+        for fault in ({"kill.side_effect": PermissionError("access denied")},
+                      {"wait.side_effect": subprocess.TimeoutExpired("x", 10)}):  # refused, or not done in time
+            paused = mock.Mock(**fault)
+            with self.subTest(fault), mock.patch.multiple(
+                    testrun.winjob, os=SimpleNamespace(name="nt"), contain=mock.Mock(return_value=7),
+                    subprocess=mock.Mock(**{"Popen.return_value": paused, "TimeoutExpired": subprocess.TimeoutExpired}),
+                    _resume=mock.Mock(return_value=False), terminate=mock.Mock(return_value=False), close=mock.DEFAULT) as made:
+                with self.assertRaises(OSError):
+                    testrun.winjob.start(["x"])
+                made["close"].assert_called_once_with(7)
+                self.assertTrue(paused.stdin.close.called and paused.stdout.close.called and paused.stderr.close.called)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
+    def test_closing_the_job_ends_a_paused_program_that_can_not_be_ended(self):
+        pids, real = [], testrun.winjob.contain
+        with mock.patch.multiple(testrun.winjob, contain=lambda pid: pids.append(pid) or real(pid),
+                                 _resume=mock.Mock(return_value=False), terminate=mock.Mock(return_value=False)), \
+                mock.patch.object(subprocess.Popen, "kill", side_effect=PermissionError("access denied")):
+            with self.assertRaises(PermissionError):
+                testrun.winjob.start([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)
+        self.assertEqual(len(pids), 1)
         self.assertTrue(self.ended(pids[0]))
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
+    def test_what_a_program_starts_at_once_ends_with_it(self):
+        """Its job is made slowly here. A program that was already running would have started its child outside of it."""
+        pid_file = (self.root / "pid.txt").as_posix()
+        code = ("import os, subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', \"import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(90)\"], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x200)\n"
+                "while not (os.path.exists(%r) and os.path.getsize(%r)): time.sleep(0.05)\n") % (pid_file, pid_file, pid_file)
+        self.write("test_starts.py", code + "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
+        real = testrun.winjob.contain
+        ways = {"task": lambda: self.run_child(code)["state"], "test run": lambda: testrun.run(str(self.root))["state"],
+                "check of a provider": lambda: providers._contained([sys.executable, "-c", code], 30)[0]}
+        with mock.patch.object(testrun.winjob, "contain", lambda pid: time.sleep(1) or real(pid)):
+            for name, way in ways.items():
+                with self.subTest(name):
+                    (self.root / "pid.txt").unlink(missing_ok=True)
+                    self.assertIn(way(), ("COMPLETED", "PASSED", 0))
+                    self.assertTrue(self.ended(self.stuck_test_runs()))
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
@@ -467,12 +523,6 @@ class TestSleepAndPowerLoss(Base):
         self.awake = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.awake)
 
-    def until(self, what, seconds=20):
-        end = time.time() + seconds
-        while not what() and time.time() < end:
-            time.sleep(0.02)
-        self.assertTrue(what())
-
     def test_windows_is_asked_to_stay_up_only_while_something_runs(self):
         calls = []
         self.awake._request = lambda flags: calls.append(flags) or 1
@@ -592,6 +642,174 @@ class TestSleepAndPowerLoss(Base):
             with mock.patch.object(awake, "uptime", return_value=up), mock.patch.object(server.Handler, "_log") as log:
                 server.note_start(self.store.data_dir, self.store)
             self.assertIn(said, log.call_args_list[0][0][0])
+
+
+class TestFullDisk(Base):
+    """The disk fills up, also for a moment only. The error is made here: no test may fill a real disk."""
+
+    def full(self, after=0):
+        """Every write to the database after the first ones fails like on a full disk until free() is called."""
+        real, state = self.store.tx, {"left": after, "full": True}
+
+        @contextlib.contextmanager
+        def tx():
+            with real() as c:
+                yield c
+                if state["full"] and state["left"] <= 0:
+                    raise sqlite3.OperationalError("database or disk is full")
+                state["left"] -= 1
+        patch = mock.patch.object(self.store, "tx", tx)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(state.update, full=False)
+        return lambda: state.update(full=False)
+
+    def test_a_write_that_sqlite_has_undone_itself_reports_the_real_fault(self):
+        with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"), self.store.tx() as c:
+            c.execute("ROLLBACK")  # what SQLite does on some full disks
+            raise sqlite3.OperationalError("database or disk is full")
+        self.store.x("INSERT INTO kv(k,v) VALUES('after','1')")
+
+    def test_an_answer_that_comes_while_the_disk_is_full_is_saved_later(self):
+        go = self.tmp / "go"
+        tid = []
+
+        def ask():
+            tid.append(self.run_child(f"import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(.05)\nprint('the answer')"))
+        t = threading.Thread(target=ask)
+        t.start()
+        self.until(lambda: self.store.one("SELECT 1 FROM tasks WHERE state='RUNNING'"), 20)
+        free = self.full()
+        go.touch()
+        time.sleep(1.5)
+        self.assertEqual(self.store.one("SELECT state FROM tasks")["state"], "RUNNING")
+        free()
+        t.join(30)
+        self.assertEqual((tid[0]["state"], json.loads(tid[0]["checkpoint"])["result"].strip()), ("COMPLETED", "the answer"))
+        self.assertEqual(self.store.q("SELECT id FROM ledger WHERE status='reserved'"), [])
+
+    def test_a_start_that_fails_halfway_leaves_nothing_behind_that_blocks_the_project(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (f"agent_ack:{self.pid}", "on"))
+        for after in range(1, 4):
+            free = self.full(after)
+            with self.assertRaises(sqlite3.OperationalError):
+                self.sup.create(self.p, "simulated", "x", mode="agent")
+            free()
+            self.until(lambda: not self.store.q("SELECT id FROM tasks WHERE state NOT IN ('FAILED','COMPLETED')"), 10)
+            self.assertEqual(self.store.q("SELECT id FROM ledger WHERE status='reserved'"), [])
+        self.assertEqual(self.wait(self.sup.create(self.p, "simulated", "x", mode="agent"))["state"], "COMPLETED")
+
+    def test_output_that_can_not_be_written_does_not_stop_the_program(self):
+        real = tasks._RedactingLog
+
+        def broken(*a, **k):
+            log = real(*a, **k)
+            log.f = mock.MagicMock(wraps=log.f, write=mock.Mock(side_effect=OSError(28, "No space left on device")))
+            log.f.__exit__.side_effect = lambda *_: real_file.close()
+            real_file = log.f._mock_wraps
+            return log
+        with mock.patch.object(tasks, "_RedactingLog", broken):
+            t = self.run_child("for _ in range(4000): print('y' * 50)\nprint('the end')")
+        self.assertEqual(t["state"], "COMPLETED", t["error"])
+        self.assertTrue(json.loads(t["checkpoint"])["result"].strip().endswith("the end"))
+
+    def waits_without_keeping_others_out(self, work, *others):
+        """work, in the background on a full disk, waits; meanwhile the page is told at once, and `others` can go on."""
+        free, out = self.full(), []
+        worker = threading.Thread(target=self.store.background(lambda: out.append(work())), daemon=True)
+        worker.start()
+        time.sleep(0.4)
+        self.assertTrue(worker.is_alive(), "it did not wait")
+
+        def page():
+            try:
+                self.store.x("INSERT INTO kv(k,v) VALUES('page','1')")
+            except sqlite3.OperationalError as e:
+                out.append(str(e))
+            for lock in others:
+                with lock:
+                    out.append("free")
+        t = threading.Thread(target=page, daemon=True)
+        t.start()
+        t.join(5)
+        self.assertEqual(out, ["database or disk is full"] + ["free"] * len(others))
+        free()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        return out[-1]
+
+    def test_notes_about_a_model_wait_without_keeping_the_page_out(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES('routes',?)", (json.dumps({"cursor": {"state": "READY_INCLUDED"}}),))
+        rid = "antigravity"
+        self.waits_without_keeping_others_out(lambda: providers.record_model_success(self.store, rid, "m1"))
+        self.assertEqual(providers._model_state(self.store, rid)["model_in_use"], "m1")
+        self.waits_without_keeping_others_out(lambda: providers.record_model_quota(self.store, rid, "m1", 1, "429 quota reached"))
+        self.assertEqual([e["model"] for e in providers._model_state(self.store, rid)["models_exhausted"]], ["m1"])
+        self.waits_without_keeping_others_out(lambda: providers.mark_signed_out(self.store, "cursor"), providers._REFRESH_LOCK)
+        self.assertEqual(json.loads(self.store.one("SELECT v FROM kv WHERE k='routes'")["v"])["cursor"]["state"], "AUTH_REQUIRED")
+
+    def test_plan_steps_and_a_finished_study_wait_without_keeping_the_page_out(self):
+        self.waits_without_keeping_others_out(lambda: plan.add(self.store, self.pid, "first step"))
+        study.ensure_schema(self.store)
+        self.store.x("INSERT INTO studies(id,project_id,ref_id,ref_name,topic,provider,state,created) VALUES('s',?,'r','R','t','codex','RUNNING',1)",
+                     (self.pid,))
+        task = {"id": "t", "state": "COMPLETED", "checkpoint": json.dumps({"result": "text"})}
+        found = {"findings": [{"claim": "c", "evidence": "e", "limitation": ""}], "steps": ["first step", "second step"], "report": "r"}
+        with mock.patch.object(study, "parse", return_value=found):
+            ref = {"name": "R", "id": "r", "path": "p", "target": "p", "kind": "folder"}
+            self.waits_without_keeping_others_out(
+                lambda: study.finish(self.store, self.sup, self.svc, self.pid, "s", task, ref, "t", "codex"), study._finish_lock(self.pid))
+        self.assertEqual([i["content"] for i in plan.list_items(self.store, self.sup, self.pid)], ["first step", "second step"])
+        self.assertEqual(study.get(self.store, "s")["state"], "DONE")
+        self.assertEqual(self.store.one("SELECT COUNT(*) n FROM findings")["n"], 1)
+
+    def test_a_live_roundtable_waits_without_blocking_its_own_stop(self):
+        live = roundtable_live.Broker(self.store, self.sup)
+        s = {"state": {"a": {"state": "idle"}}}
+        with mock.patch.object(live, "_save") as save:
+            save.side_effect = lambda rt, **k: self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES('said',?)", (json.dumps(k),))
+            self.waits_without_keeping_others_out(lambda: live._set_speaker("rt", s, "a", state="working"), live.lock)
+        self.assertIn("working", self.store.one("SELECT v FROM kv WHERE k='said'")["v"])
+        self.waits_without_keeping_others_out(lambda: live._event("rt", "system", "hello"), live.lock)
+        self.assertEqual([e["content"] for e in live.events("rt")], ["hello"])
+
+    def test_nothing_waits_for_the_disk_while_it_holds_a_lock(self):
+        """The rule itself: whichever of Studio's locks is held, the fault comes back at once."""
+        for lock in (self.store.write_lock, locks.Lock(), locks.RLock(), locks.Condition()):
+            free, out = self.full(), []
+
+            def work():
+                try:
+                    with lock:
+                        self.store.x("INSERT INTO kv(k,v) VALUES('x','1')")
+                except sqlite3.OperationalError as e:
+                    out.append((str(e), locks.held()))
+            t = threading.Thread(target=self.store.background(work), daemon=True)
+            t.start()
+            t.join(5)
+            free()
+            self.assertEqual(out, [("database or disk is full", 0)])
+        for f in Path(locks.__file__).parent.glob("*.py"):  # and every lock is one that is counted
+            if f.name != "locks.py":
+                self.assertNotRegex(f.read_text(encoding="utf-8"), r"threading\.(R?Lock|Condition|Semaphore|BoundedSemaphore)\b|\bimport R?Lock\b", f.name)
+
+    def test_studio_says_why_it_does_not_start(self):
+        said = io.StringIO()
+        with mock.patch.object(server, "make_server", side_effect=sqlite3.OperationalError("database or disk is full")), \
+                contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            server.main(["--data", str(self.tmp / "data")])
+        self.assertIn("is full. Free some space", said.getvalue())
+
+    def test_how_a_project_looked_is_kept_only_while_a_build_can_be_continued(self):
+        self.store.x("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (f"agent_ack:{self.pid}", "on"))
+        kept = lambda: {f.name.split(".")[0] for f in (self.store.data_dir / "task-output").glob("*.before.json")}  # noqa: E731
+        self.wait(self.sup.create(self.p, "simulated", "x", mode="agent"))
+        self.until(lambda: not kept(), 5)
+        failed = self.run_child("raise SystemExit(1)", route="simulated", mode="agent")
+        time.sleep(0.3)
+        self.assertEqual((failed["state"], kept()), ("FAILED", {failed["id"]}))
+        self.wait(team.go_on(self.store, self.sup, self.svc, failed["id"])["id"])
+        self.until(lambda: not kept(), 5)
 
 
 class TestFolders(Base):

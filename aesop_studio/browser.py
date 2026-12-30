@@ -17,6 +17,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import locks
+
 REPO = Path(__file__).resolve().parent.parent
 WORKER = Path(__file__).with_name("browser_worker.py")
 LAUNCH_TIMEOUT = 60
@@ -71,7 +73,7 @@ def _port_open(port: int = CDP_PORT) -> bool:
 
 class Browser:
     def __init__(self, data_dir=None):  # data_dir kept for call compatibility; nothing is stored any more
-        self.lock = threading.Lock()
+        self.lock = locks.Lock()
         self.proc: subprocess.Popen | None = None
         self.q: queue.Queue = queue.Queue()
         self.last = {"url": "", "title": ""}

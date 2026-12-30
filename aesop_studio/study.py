@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import awake, plan, providers
+from . import awake, locks, plan, providers
 from .security import ScopeError, redact, validate_root
 from .store import Store, new_id
 from .tasks import TERMINAL
@@ -233,7 +233,7 @@ def start(store: Store, sup, svc, pid: str, ref_id: str, topic: str, route: str 
     store.x("INSERT INTO studies(id,project_id,task_id,ref_id,ref_name,topic,provider,state,created) "
             "VALUES(?,?,?,?,?,?,?,?,?)", (sid, pid, tid, ref["id"], ref["name"], topic, route, "RUNNING", time.time()))
     store.event("study_started", pid, ref=ref["name"], topic=topic, provider=route, task_id=tid)
-    threading.Thread(target=_watch, args=(store, sup, svc, pid, sid, tid, ref, topic, route), daemon=True).start()
+    threading.Thread(target=store.background(_watch), args=(store, sup, svc, pid, sid, tid, ref, topic, route), daemon=True).start()
     return get(store, sid)
 
 
@@ -246,13 +246,13 @@ def _watch(store, sup, svc, pid, sid, tid, ref, topic, route) -> None:
     finish(store, sup, svc, pid, sid, t, ref, topic, route)
 
 
-_FINISH_LOCKS: dict[str, threading.Lock] = {}
-_FINISH_LOCKS_GUARD = threading.Lock()
+_FINISH_LOCKS: dict[str, locks.Lock] = {}
+_FINISH_LOCKS_GUARD = locks.Lock()
 
 
-def _finish_lock(pid: str) -> threading.Lock:
+def _finish_lock(pid: str) -> locks.Lock:
     with _FINISH_LOCKS_GUARD:
-        return _FINISH_LOCKS.setdefault(pid, threading.Lock())
+        return _FINISH_LOCKS.setdefault(pid, locks.Lock())
 
 
 def finish(store: Store, sup, svc, pid: str, sid: str, task: dict | None, ref: dict, topic: str, route: str) -> dict:
@@ -275,16 +275,19 @@ def finish(store: Store, sup, svc, pid: str, sid: str, task: dict | None, ref: d
     added = 0
     # Ruling R-1 (Fix B, Foreman 2026-10-26): the snapshot-then-insert below is serialized per project, so
     # studies finishing at once cannot both add the same step. plan.add itself stays permissive for owner input.
-    with _finish_lock(pid):
-        existing = {r["content"].lower() for r in plan.list_items(store, sup, pid)}
-        for s in d["steps"]:
-            if s.lower() not in existing:
-                try:
-                    plan.add(store, pid, s, source=f"Study: {ref['name']}"[:40])
-                    added += 1
-                    existing.add(s.lower())
-                except ValueError:
-                    break  # plan full
+    def add_steps():
+        nonlocal added
+        with _finish_lock(pid):
+            existing = {r["content"].lower() for r in plan.list_items(store, sup, pid)}
+            for s in d["steps"]:
+                if s.lower() not in existing:
+                    try:
+                        plan.add(store, pid, s, source=f"Study: {ref['name']}"[:40])
+                        added += 1
+                        existing.add(s.lower())
+                    except ValueError:
+                        break  # plan full
+    store.patiently(add_steps)
     store.x("UPDATE studies SET state='DONE', findings=?, steps=?, report=?, ended=? WHERE id=?",
             (json.dumps(d["findings"]), json.dumps(d["steps"]), d["report"], time.time(), sid))
     store.event("study_done", pid, ref=ref["name"], topic=topic, ok=True, findings=len(d["findings"]),

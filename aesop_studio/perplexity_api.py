@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import openai_api, research_routes
+from . import locks, openai_api, research_routes
 
 ApiError = openai_api.ApiError
 BASE_URL = "https://api.perplexity.ai/orchestrator/v1"
@@ -22,7 +22,7 @@ PRICE_SOURCE = "docs.perplexity.ai/docs/getting-started/pricing; catalog USD/1M 
 DEFAULT_MAX_OUTPUT = openai_api.DEFAULT_MAX_OUTPUT
 CATALOG_TTL = 300
 _catalog = {}
-_catalog_lock = threading.Lock()
+_catalog_lock = locks.Lock()
 
 
 def key_present() -> bool:

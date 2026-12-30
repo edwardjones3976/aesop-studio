@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -24,9 +25,9 @@ import threading
 import time
 from pathlib import Path
 
-from . import awake, ledger, openai_api, perplexity_api, providers, winjob
+from . import awake, ledger, locks, openai_api, perplexity_api, providers, winjob
 from .security import log, redact, validate_root
-from .store import Store, new_id
+from .store import Store, disk_full, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # production full-reply capture ceiling (was 512 KiB; issue #8)
@@ -325,6 +326,12 @@ def _remove_chat_dir(cwd: str | None) -> None:
     remove_tree(p)
 
 
+def later_build(store: Store, t: dict) -> bool:
+    """Whether another build has worked in the project since this one."""
+    return bool(store.one("SELECT id FROM tasks WHERE project_id=? AND created>? AND started IS NOT NULL AND checkpoint "
+                          "LIKE '%\"mode\": \"agent\"%'", (t["project_id"], t["created"])))
+
+
 class _RedactingLog:
     """Streams text to the task log with redaction over whole spans and a hard byte cap.
 
@@ -352,8 +359,12 @@ class _RedactingLog:
         if len(data) > self.left:
             text = data[:self.left].decode("utf-8", errors="ignore")
             self.truncated = True
-        self.f.write(text)
-        self.f.flush()
+        try:
+            self.f.write(text)
+            self.f.flush()
+        except OSError:  # a full disk: the program goes on, and what it says last is kept like that of a long output
+            self.left, self.truncated = 0, True
+            return
         self.left -= len(text.encode("utf-8"))
 
     def write(self, delta: str) -> None:
@@ -377,9 +388,12 @@ class _RedactingLog:
         if self.buf:
             self._emit(redact(self.buf))
             self.buf = ""
-        if self.truncated:
-            self.f.write("\n[output truncated at limit]\n")
-        self.f.close()
+        try:
+            with self.f:
+                if self.truncated:
+                    self.f.write("\n[output truncated at limit]\n")
+        except OSError:
+            self.truncated = True
 
 
 class Supervisor:
@@ -391,7 +405,7 @@ class Supervisor:
         self.cancel_flags: set[str] = set()
         self.saving: set[str] = set()  # projects whose accepted work is being committed; changed inside store.tx()
         self.retry_successors: dict[str, str] = {}  # original task id -> its automatic retry, so Stop reaches both
-        self.lock = threading.Lock()
+        self.lock = locks.Lock()
 
     # ---- state ----
     def _set(self, task_id: str, state: str, **fields) -> None:
@@ -438,8 +452,13 @@ class Supervisor:
         time.sleep(2)  # brief back-off before the single retry
         if tid in self.cancel_flags or tid + ":timeout" in self.cancel_flags:
             return None  # Stop landed during the back-off: do not start the successor at all
-        new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
-                          images=cp.get("images"))
+        try:
+            new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
+                              images=cp.get("images"))
+        except sqlite3.OperationalError as e:
+            if not disk_full(e):
+                raise
+            return None  # no room for a second try: the first one ends with its own reason
         # Publish the successor, then re-read the flag; cancel() sets the flag, then reads the successor. Whichever
         # side runs second sees the other, so a Stop during creation can never leave the retry running.
         with self.lock:
@@ -541,6 +560,25 @@ class Supervisor:
                                                   **({"images": images} if images else {}),
                                                   **({"study": study} if study else {}),
                                                   **({"continues": continues} if continues else {})})))
+        try:
+            return self._begin(tid, project, route_id, route, prompt, out_path, mode, timeout, images, research, study,
+                               continues, busy)
+        except sqlite3.OperationalError:  # nothing was started: end it as soon as it can be written down
+            threading.Thread(target=self.store.background(self._give_up), args=(tid,), daemon=True).start()
+            raise
+
+    def _give_up(self, tid: str) -> None:
+        for row in self.store.q("SELECT id FROM ledger WHERE task_ref=? AND status='reserved'", (tid,)):
+            ledger.settle(self.store, row["id"], 0)
+        t = self.get(tid)
+        if t and t["state"] not in TERMINAL:
+            if json.loads(t["checkpoint"] or "{}").get("mode") != "agent":
+                _remove_chat_dir(t["cwd"])
+            self._end(tid, "FAILED", None, 0, error="Studio could not write to its disk, so this was not started. "
+                                                    "Free some space, then try again.")
+
+    def _begin(self, tid, project, route_id, route, prompt, out_path, mode, timeout, images, research, study, continues,
+               busy) -> str:
         self.store.event("task_state", project["id"], task_id=tid, state="CREATED", mode=mode)
         if busy:
             self._end(tid, "BLOCKED_OWNER", None, None,
@@ -583,7 +621,7 @@ class Supervisor:
         except Exception as e:  # noqa: BLE001 - nothing was dispatched: release the reservation
             self._end(tid, "FAILED", lid, 0, error=f"could not prepare the task: {type(e).__name__}: {str(e)[:200]}")
             return tid
-        threading.Thread(target=self._awake, args=(self._run, tid, route_id, mode, cwd, prompt, out_path, timeout, lid,
+        threading.Thread(target=self.store.background(self._awake), args=(self._run, tid, route_id, mode, cwd, prompt, out_path, timeout, lid,
                                                  project.get("model"), images, study), daemon=True).start()
         return tid
 
@@ -601,6 +639,21 @@ class Supervisor:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def drop_snapshots(self) -> None:
+        """Remove how projects looked before builds, except where a build still runs or can still be continued: over a
+        megabyte for each build in a project with many files."""
+        for f in (self.store.data_dir / "task-output").glob("*.log.before.json"):
+            t = self.get(f.name.removesuffix(".log.before.json"))
+            if not t or t["state"] not in TERMINAL:
+                continue
+            if t["state"] in ("FAILED", "INTERRUPTED") and not json.loads(t["checkpoint"] or "{}").get("continued_as") \
+                    and not later_build(self.store, t):
+                continue
+            try:
+                f.unlink()
+            except OSError:
+                pass  # the next build or start tries again
+
     def note_changes(self, outcomes: list[dict]) -> None:
         """After a restart: what an interrupted build had changed by then, so that the owner can see it."""
         for tid in [o["task_id"] for o in outcomes if o.get("to") == "INTERRUPTED" and "task_id" in o]:
@@ -610,6 +663,7 @@ class Supervisor:
                 after, cut = snapshot(t["cwd"])
                 self.store.x("UPDATE tasks SET changed_files=? WHERE id=? AND changed_files IS NULL",
                              (json.dumps(diff_snapshots(before[0], after, before[1] or cut)), tid))
+        self.drop_snapshots()
 
     # ---- research API route (Firecrawl): one bounded HTTPS call, no subprocess ----
     def _start_research(self, tid, route_id, route, payload, out_path) -> str:
@@ -644,7 +698,7 @@ class Supervisor:
                   "credits_estimate": out.get("credits"), **({"output_truncated": True} if text_truncated else {})}
             self._end(tid, "COMPLETED", lid, 0.0, exit_code=0, checkpoint=json.dumps(cp))
 
-        threading.Thread(target=self._awake, args=(go,), daemon=True).start()
+        threading.Thread(target=self.store.background(self._awake), args=(go,), daemon=True).start()
         return tid
 
     # ---- metered API route (no subprocess; streamed, reserved, settled from real usage) ----
@@ -673,7 +727,7 @@ class Supervisor:
         ev = threading.Event()
         with self.lock:
             self.api_cancel[tid] = ev
-        threading.Thread(target=self._awake, args=(self._run_api, tid, prompt, out_path, timeout, lid, model, max_out, ev, images, api, rates),
+        threading.Thread(target=self.store.background(self._awake), args=(self._run_api, tid, prompt, out_path, timeout, lid, model, max_out, ev, images, api, rates),
                          daemon=True).start()
         return tid
 
@@ -813,16 +867,17 @@ class Supervisor:
                 try:
                     # Claude Code-based routes write banners/diagnostics to stderr: keep them out of the answer.
                     errf = open(out_path + ".err", "wb") if route_id in SEPARATE_STDERR_ROUTES else None
-                    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=errf if errf else subprocess.STDOUT, creationflags=NEW_GROUP,
-                                            start_new_session=os.name != "nt", env=env)
-                    if errf:
-                        errf.close()  # the child holds its own handle
+                    try:  # the job holds the whole tree, including detached descendants
+                        proc, job = winjob.start(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                 stderr=errf if errf else subprocess.STDOUT, creationflags=NEW_GROUP,
+                                                 start_new_session=os.name != "nt", env=env)
+                    finally:
+                        if errf:
+                            errf.close()  # the child holds its own handle
                 except OSError as e:
                     if mode == "chat":
                         _remove_chat_dir(cwd)
                     return self._end(tid, "FAILED", lid, 0, error=f"launch failed: {e}")
-                job = winjob.contain(proc.pid)  # whole-tree containment, including detached descendants
                 # Register under the same lock we re-check cancel on, so Stop between check and
                 # registration cannot leave a live child unmarked.
                 with self.lock:
@@ -920,7 +975,7 @@ class Supervisor:
                 # Routes without last_file (e.g. Antigravity argv-prompt) use this attempt's stdout only.
                 if not result:
                     result = attempt_out[:MAX_OUTPUT_BYTES] if not log.truncated else (
-                        "[the output was too long to keep whole; this is the end of it]\n" + said_last)
+                        "[the output could not be kept whole; this is the end of it]\n" + said_last)
                 tried.append(attempt_model)
                 if tid in self.cancel_flags:
                     state, err = "CANCELLED", "cancelled by owner (local process tree terminated)"
@@ -1003,6 +1058,8 @@ class Supervisor:
             if mode == "chat":
                 _remove_chat_dir(cwd)
             self._end(tid, state, lid, 0, exit_code=code, changed_files=changed, error=err, checkpoint=json.dumps(cp))
+            if mode == "agent":
+                self.drop_snapshots()
             if state == "EFFECT_UNKNOWN":
                 self.open_repair(tid, f"RUNNING->{state}", "task supervision / descendant cleanup")
         except BaseException as e:  # noqa: BLE001 - supervision must always reach a terminal state

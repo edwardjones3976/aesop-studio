@@ -21,9 +21,9 @@ import threading
 import time
 from pathlib import Path, PurePosixPath
 
-from . import awake, local_brain_client, providers, testrun
+from . import awake, local_brain_client, locks, providers, testrun
 from .security import log, redact
-from .tasks import BUILD_TIMEOUT, OPEN_REPAIR_STATES, TERMINAL, _is_link
+from .tasks import BUILD_TIMEOUT, OPEN_REPAIR_STATES, TERMINAL, _is_link, later_build
 
 PROMPT_CHARS = 56_000   # one review turn, for a reviewer without a limit of its own
 TURNS_BEFORE_ASKING = 40  # then a review pauses for the owner's Continue; a metered reviewer pauses after every turn
@@ -48,8 +48,8 @@ CUT_OFF = re.compile(r"abrupt|truncat|incomplete|unfinished|cut off|rest of the 
 SAME, SAME_LAST = 0.45, 0.25  # of the shorter issue's words; the last look saw the list and was told not to repeat it
 COMMON = set("this that with from which when into code function will does should could would have been only also because using used".split())
 SAVE_BRANCH = "studio/accepted"
-_accept_lock = threading.Lock()
-_review_lock = threading.Lock()
+_accept_lock = locks.Lock()
+_review_lock = locks.Lock()
 _reviewing: set[tuple[int, str]] = set()  # one review per build, however often its button is pressed
 _stops: set[tuple[int, str]] = set()      # reviews the owner has stopped
 _testing: dict[tuple[int, str], threading.Event] = {}  # one test run per build; setting its event stops it
@@ -764,7 +764,7 @@ def watch(store, sup, svc, build_tid: str) -> None:
             rec.update(state="FAILED", note=f"review could not run: {type(e).__name__}: {redact(str(e))[:200]}")
             _put(store, build_tid, rec)
             _record(store, sup, build_tid, rec)
-    threading.Thread(target=go, daemon=True).start()
+    threading.Thread(target=store.background(go), daemon=True).start()
 
 
 def resume(store, sup, svc) -> int:
@@ -875,8 +875,7 @@ def go_on(store, sup, svc, tid: str) -> dict:
             raise ValueError("only a build that was cut off or failed can be continued")
         if cp.get("continued_as"):
             raise ValueError("this build was already continued")
-        if store.one("SELECT id FROM tasks WHERE project_id=? AND created>? AND started IS NOT NULL AND checkpoint LIKE "
-                     "'%\"mode\": \"agent\"%'", (old["project_id"], old["created"])):
+        if later_build(store, old):
             raise ValueError("another build has worked in this project since, so the two can't be told apart any more; "
                              "start this one again as a new task")
         first = old

@@ -10,11 +10,11 @@ import hashlib
 import hmac
 import json
 import secrets
-import threading
 import time
 from pathlib import Path
 from contextlib import contextmanager
 
+from . import locks
 from .security import atomic_write, profile_user
 
 SESSION_DAYS = 30
@@ -30,7 +30,7 @@ class Sessions:
         self.path = Path(data_dir) / "sessions.json"
         directory = self.path.parent.resolve(strict=True)
         self.principal = _h(f"{profile_user(directory)}\0{directory}\0{directory.stat().st_ino}")
-        self.lock = threading.Lock()
+        self.lock = locks.Lock()
         self.items: dict[str, dict] = {}
         self._saved = 0.0
         self._link: str | None = None
