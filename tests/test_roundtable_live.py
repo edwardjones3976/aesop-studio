@@ -252,6 +252,33 @@ class TestResearcher(TestBroker):
         follow_up = self.broker.events(rid, after=second)
         self.assertEqual([(r["label"], r["seen_label"]) for r in follow_up], [("E3", "E2")])
 
+    @mock.patch.dict(os.environ, AESOP_SIM_ASK_RESEARCH="0")
+    def test_a_full_disk_in_the_middle_only_delays_the_session(self):
+        import contextlib
+        import sqlite3
+        rec = self.draft()
+        clock = {"limit_s": 60, "reserve_s": 5, "turn_timeout": 30}
+        self.assertTrue(self.broker.start(rec, self.svc.project(self.p["id"]), clock=clock)["started"])
+        end = time.time() + 20
+        while time.time() < end and not any(e["kind"] == "opening" for e in self.broker.events(rec["id"])):
+            time.sleep(0.02)
+        real, refused = self.store.tx, []
+
+        @contextlib.contextmanager
+        def full():
+            with real() as c:
+                yield c
+                refused.append(1)
+                raise sqlite3.OperationalError("database or disk is full")
+        with mock.patch.object(self.store, "tx", full):
+            time.sleep(2)
+        end = time.time() + 60
+        while time.time() < end and self.broker.status(rec["id"])["live_status"] == "RUNNING":
+            time.sleep(0.1)
+        self.assertTrue(refused)
+        self.assertEqual(self.broker.status(rec["id"])["live_status"], "COMPLETED")
+        self.assertEqual([e["content"] for e in self.broker.events(rec["id"]) if "Relay error" in e["content"]], [])
+
     # The two owner requests control the gates. Simulated speakers have their own test.
     @mock.patch.dict(os.environ, AESOP_SIM_ASK_RESEARCH="0")
     def test_research_releases_rinflight_once_when_set_speaker_errors(self):

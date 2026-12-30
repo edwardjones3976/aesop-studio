@@ -197,11 +197,14 @@ def daily_used(store) -> int:
 
 def _bump(store) -> None:
     k = f"research_calls:{time.strftime('%Y-%m-%d')}"
-    with store.tx() as c:
-        row = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
-        if row and int(row[0]) >= DAILY_CAP:
-            raise RuntimeError(f"daily research cap ({DAILY_CAP}) reached")
-        c.execute("INSERT INTO kv(k,v) VALUES(?, '1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1", (k,))
+
+    def count():
+        with store.tx() as c:
+            row = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+            if row and int(row[0]) >= DAILY_CAP:
+                raise RuntimeError(f"daily research cap ({DAILY_CAP}) reached")
+            c.execute("INSERT INTO kv(k,v) VALUES(?, '1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1", (k,))
+    store.patiently(count)
 
 
 def research(store, query, **options) -> dict:

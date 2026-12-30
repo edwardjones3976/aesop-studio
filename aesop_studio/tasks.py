@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import awake, ledger, locks, openai_api, perplexity_api, providers, winjob
 from .security import log, redact, validate_root
-from .store import Store, disk_full, new_id
+from .store import Store, new_id
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_OWNER", "EFFECT_UNKNOWN"}
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # production full-reply capture ceiling (was 512 KiB; issue #8)
@@ -452,13 +452,8 @@ class Supervisor:
         time.sleep(2)  # brief back-off before the single retry
         if tid in self.cancel_flags or tid + ":timeout" in self.cancel_flags:
             return None  # Stop landed during the back-off: do not start the successor at all
-        try:
-            new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
-                              images=cp.get("images"))
-        except sqlite3.OperationalError as e:
-            if not disk_full(e):
-                raise
-            return None  # no room for a second try: the first one ends with its own reason
+        new = self.create(dict(proj), route_id, t["prompt"], mode="chat", timeout=cp.get("timeout") or DEFAULT_TIMEOUT,
+                          images=cp.get("images"))
         # Publish the successor, then re-read the flag; cancel() sets the flag, then reads the successor. Whichever
         # side runs second sees the other, so a Stop during creation can never leave the retry running.
         with self.lock:
@@ -548,18 +543,21 @@ class Supervisor:
         prompt = _UNSENDABLE.sub("\ufffd", prompt)
         route = providers.recheck_sign_in(self.store, route_id)
         tid = new_id("task")
-        now = time.time()
         out_path = str(self.store.data_dir / "task-output" / f"{tid}.log")
-        with self.store.tx() as c:  # busy check + insert are atomic
-            busy = mode == "agent" and (self._busy(c, project["id"])
-                                        or project["id"] in self.saving and ("saving accepted work",))
-            c.execute("INSERT INTO tasks(id,project_id,provider,prompt,state,cwd,output_path,created,checkpoint) "
-                      "VALUES(?,?,?,?,?,?,?,?,?)",
-                      (tid, project["id"], route_id, prompt, "CREATED", project["root"] if mode == "agent" else None,
-                       out_path, now, json.dumps({"mode": mode, "timeout": timeout,
-                                                  **({"images": images} if images else {}),
-                                                  **({"study": study} if study else {}),
-                                                  **({"continues": continues} if continues else {})})))
+
+        def enter():
+            with self.store.tx() as c:  # busy check + insert are atomic
+                busy = mode == "agent" and (self._busy(c, project["id"])
+                                            or project["id"] in self.saving and ("saving accepted work",))
+                c.execute("INSERT INTO tasks(id,project_id,provider,prompt,state,cwd,output_path,created,checkpoint) "
+                          "VALUES(?,?,?,?,?,?,?,?,?)",
+                          (tid, project["id"], route_id, prompt, "CREATED", project["root"] if mode == "agent" else None,
+                           out_path, time.time(), json.dumps({"mode": mode, "timeout": timeout,
+                                                      **({"images": images} if images else {}),
+                                                      **({"study": study} if study else {}),
+                                                      **({"continues": continues} if continues else {})})))
+                return busy
+        busy = self.store.patiently(enter)  # a roundtable or a review starts its next task in the background
         try:
             return self._begin(tid, project, route_id, route, prompt, out_path, mode, timeout, images, research, study,
                                continues, busy)

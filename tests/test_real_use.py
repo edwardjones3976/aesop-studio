@@ -773,6 +773,12 @@ class TestFullDisk(Base):
         self.waits_without_keeping_others_out(lambda: live._event("rt", "system", "hello"), live.lock)
         self.assertEqual([e["content"] for e in live.events("rt")], ["hello"])
 
+    def test_a_task_that_the_background_starts_waits_for_room(self):
+        tid = self.waits_without_keeping_others_out(lambda: self.sup.create(self.p, "simulated", "hello", mode="chat"))
+        self.assertEqual(self.wait(tid)["state"], "COMPLETED")
+        self.assertEqual(self.store.one("SELECT COUNT(*) n FROM tasks")["n"], 1)
+        self.assertEqual(self.store.q("SELECT id FROM ledger WHERE status='reserved'"), [])
+
     def test_nothing_waits_for_the_disk_while_it_holds_a_lock(self):
         """The rule itself: whichever of Studio's locks is held, the fault comes back at once."""
         for lock in (self.store.write_lock, locks.Lock(), locks.RLock(), locks.Condition()):

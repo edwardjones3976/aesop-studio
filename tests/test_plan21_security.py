@@ -226,6 +226,21 @@ class ProfileChecks(unittest.TestCase):
         self.data = self.tmp / "data"
         self.data.mkdir()
 
+    def test_the_last_link_stays_valid_until_the_next_one_could_be_written(self):
+        sessions, link = Sessions(self.data), self.data / "link.txt"
+        old = sessions.issue_link()
+
+        def full(code):
+            raise OSError(28, "No space left on device")
+        for _ in range(2):
+            with self.assertRaises(OSError):
+                sessions.issue_link(full)
+        first, _, _ = sessions.create(old)
+        self.assertIsNotNone(sessions.get(first))
+        new = sessions.issue_link(link.write_text)
+        self.assertEqual(link.read_text(), new)
+        sessions.create(new)
+
     def test_sign_in_needs_a_fresh_link_and_replaces_the_last_one(self):
         sessions = Sessions(self.data)
         link = sessions.issue_link()

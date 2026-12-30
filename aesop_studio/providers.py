@@ -8,6 +8,7 @@ import json
 import re
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import locks
-from .store import Store
+from .store import Store, disk_full
 
 STATES = ("UNVERIFIED", "AUTH_REQUIRED", "READY_INCLUDED", "READY_LOCAL", "READY_METERED", "READY_METERED_DISABLED",
           "HANDOFF_ONLY", "UNAVAILABLE", "BLOCKED_POLICY", "SIMULATED")
@@ -690,9 +691,13 @@ def refresh(store: Store) -> dict[str, dict]:
     # Serialized: a slow probe that started before a Verify must not overwrite the newer snapshot.
     with _REFRESH_LOCK:
         routes = _overlay_models(store, _named(probe(store)))
-        store.x("INSERT INTO kv(k,v) VALUES('routes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                (json.dumps(routes),))
-        store.event("routes_probed", None, states={k: v["state"] for k, v in routes.items()})
+        try:
+            store.x("INSERT INTO kv(k,v) VALUES('routes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (json.dumps(routes),))
+            store.event("routes_probed", None, states={k: v["state"] for k, v in routes.items()})
+        except sqlite3.OperationalError as e:
+            if not disk_full(e):
+                raise  # only a copy could not be kept: what was found is true all the same, and gets looked up again
     return routes
 
 

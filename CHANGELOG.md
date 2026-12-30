@@ -13,6 +13,7 @@ All notable changes to this repository are documented here. The server uses cale
 
 ## Unreleased
 
+- **A full disk only delays a live roundtable:** A roundtable that had to start its next turn while the disk was full ended with "Relay error". Now it goes on once there is room, and so do reviews and look-ups. A sign-in link that is still open stays valid until the next one could be written.
 - **A full disk no longer leaves work hanging:** When the disk filled up while a chat or build ran, it stayed "running" until Studio was restarted, its answer was lost, and the project took no new build. Now the answer waits and is saved as soon as there is room, every message says that the disk is full, and Studio says so too when it can't start for that reason. Studio also removes its record of how a project looked before each build once it is no longer needed, over a megabyte for each build in a big project.
 - **Only your chats ask others:** Local Brain took any request with a line `[user]` in it for your chat. A roundtable turn, a review or a web page that quoted one, such as a git config, could make it ask other assistants. Now only your own chats can. Stopping a chat while Brain asks others no longer leaves its question behind in Windows' temp folder.
 - **What the others said is always shown:** When a message to Local Brain has an attached file and also asks another assistant, the answer now always includes what that assistant said. Brain could leave it out. "Ask another question" no longer counts as asking an assistant.

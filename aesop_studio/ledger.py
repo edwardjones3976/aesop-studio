@@ -137,6 +137,10 @@ def reserve(store: Store, provider: str, route: str, billing_basis: str, amount_
         raise BudgetError(f"{provider} is not an authorized biller; incremental spend must be $0")
     if amount_usd is None or amount_usd <= 0:
         raise BudgetError("metered dispatch needs a bounded positive maximum reservation")
+    return store.patiently(lambda: _reserve_metered(store, provider, route, billing_basis, amount_usd, task_ref, price_source, purpose))
+
+
+def _reserve_metered(store: Store, provider, route, billing_basis, amount_usd, task_ref, price_source, purpose) -> str:
     with store.tx() as c:
         on = c.execute("SELECT v FROM kv WHERE k='billable_permit'").fetchone()
         lim_row = c.execute("SELECT v FROM kv WHERE k='runtime_limit_usd'").fetchone()

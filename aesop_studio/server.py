@@ -43,7 +43,7 @@ from . import (
     roundtable_compare,
     safety,
 )
-from .security import MAX_UPLOAD_BYTES, ScopeError, profile_user, redact
+from .security import MAX_UPLOAD_BYTES, ScopeError, atomic_write, profile_user, redact
 from .services import Conflict, Services
 from .sessions import SESSION_DAYS, Sessions
 from .store import Store, disk_full
@@ -1268,9 +1268,9 @@ def main(argv=None):
                     continue
                 wanted = True
             if wanted:
-                srv.app.login_code = srv.app.sessions.issue_link()
                 try:
-                    link_file.write_text(f"http://127.0.0.1:{a.port}/login?code={srv.app.login_code}", encoding="utf-8")
+                    srv.app.login_code = srv.app.sessions.issue_link(lambda code: atomic_write(
+                        link_file, f"http://127.0.0.1:{a.port}/login?code={code}".encode()))
                     wanted = False
                 except OSError:
                     pass  # a full disk: the watcher goes on and writes it once there is room

@@ -51,10 +51,13 @@ class Sessions:
         atomic_write(self.path, json.dumps(self.items).encode())
         self._saved = time.time()
 
-    def issue_link(self) -> str:
+    def issue_link(self, publish=lambda code: None) -> str:
+        """A new one-use code, which ends the one before it. When publish(code) fails, the one before stays valid."""
         with self.lock:
-            self._link = secrets.token_urlsafe(24)
-            return self._link
+            code = secrets.token_urlsafe(24)
+            publish(code)
+            self._link = code
+            return code
 
     @contextmanager
     def active(self, sess: str):
