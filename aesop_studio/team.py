@@ -392,6 +392,8 @@ def _where(body: str, quote: str) -> tuple[list[int], bool]:
             continue
         if diff and n < 2 and line.startswith(("--- ", "+++ ")):
             continue
+        if diff and line.startswith("\\ No newline"):  # git's remark, no line of the file
+            continue
         plain = _plain(line)
         gone = diff and line.startswith("-")
         if wanted in plain or len(also) >= 6 and also in plain:
@@ -407,7 +409,8 @@ def _check(issue: dict, files: list[tuple[str, str]], cut: set[str]) -> dict:
     """The issue with its real line, and `shown`: whether the line it quotes is in the change. A reviewer can make up both.
     `cut` are the files that were reviewed in pieces, where "it ends abruptly" is most likely Studio's own cut."""
     name = issue["file"].replace("\\", "/").removeprefix("./")
-    mine = [f for f in files if name and (f[0] == name or f[0].endswith("/" + name) or name.endswith("/" + f[0]))]
+    mine = ([f for f in files if f[0] == name]
+            or [f for f in files if name and (f[0].endswith("/" + name) or name.endswith("/" + f[0]))])
     out, quote = {**issue, "shown": False}, issue.get("quote") or ""
     for file, body in mine or files:
         lines, removed = _where(body, quote) if quote else ([], False)

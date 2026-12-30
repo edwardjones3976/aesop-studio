@@ -803,6 +803,11 @@ class TestLongReviews(unittest.TestCase):
         self.assertEqual(checked(quote=")", line=2), ("src/a.py", 2, False))
         self.assertEqual(checked(["src/a.py"], quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, False))
         self.assertEqual(checked(quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, True))
+        files.append(("a.py", "\n" + code))
+        self.assertEqual(checked(quote="def run(x):"), ("a.py", 4, True))
+        files.append(("one.py", "diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-first = 1\n"
+                      "\\ No newline at end of file\n+second = 2\n\\ No newline at end of file\n"))
+        self.assertEqual(checked(file="one.py", quote="second = 2"), ("one.py", 1, True))
 
     def test_the_owner_picks_a_small_models_findings(self):
         def answer(p, n):
