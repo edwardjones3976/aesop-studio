@@ -330,14 +330,17 @@ class TestProjects(Base):
             self.assertTrue(self.ended(pid))
 
     def test_a_paused_program_that_can_not_be_ended_does_not_keep_its_job(self):
-        paused = mock.Mock(**{"kill.side_effect": PermissionError("access denied")})
-        with mock.patch.multiple(testrun.winjob, os=SimpleNamespace(name="nt"), contain=mock.Mock(return_value=7),
-                                 subprocess=mock.Mock(**{"Popen.return_value": paused}), _resume=mock.Mock(return_value=False),
-                                 terminate=mock.Mock(return_value=False), close=mock.DEFAULT) as made:
-            with self.assertRaises(PermissionError):
-                testrun.winjob.start(["x"])
-        made["close"].assert_called_once_with(7)
-        self.assertTrue(paused.stdin.close.called and paused.stdout.close.called and paused.stderr.close.called)
+        for fault in ({"kill.side_effect": PermissionError("access denied")},
+                      {"wait.side_effect": subprocess.TimeoutExpired("x", 10)}):  # refused, or not done in time
+            paused = mock.Mock(**fault)
+            with self.subTest(fault), mock.patch.multiple(
+                    testrun.winjob, os=SimpleNamespace(name="nt"), contain=mock.Mock(return_value=7),
+                    subprocess=mock.Mock(**{"Popen.return_value": paused, "TimeoutExpired": subprocess.TimeoutExpired}),
+                    _resume=mock.Mock(return_value=False), terminate=mock.Mock(return_value=False), close=mock.DEFAULT) as made:
+                with self.assertRaises(OSError):
+                    testrun.winjob.start(["x"])
+                made["close"].assert_called_once_with(7)
+                self.assertTrue(paused.stdin.close.called and paused.stdout.close.called and paused.stderr.close.called)
 
     @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
     def test_closing_the_job_ends_a_paused_program_that_can_not_be_ended(self):

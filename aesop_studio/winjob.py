@@ -126,6 +126,8 @@ def start(argv: list[str], creationflags: int = 0, **more):
         if not terminate(job):
             p.kill()
         p.wait(10)
+    except subprocess.TimeoutExpired:
+        raise OSError("Windows did not end the paused program") from None  # to every caller a start that failed
     finally:  # also when Windows refuses to end it: closing its job ends it then
         for pipe in (p.stdin, p.stdout, p.stderr):
             if pipe:
