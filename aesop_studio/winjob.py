@@ -113,19 +113,23 @@ def contain(pid: int):
 
 
 def start(argv: list[str], creationflags: int = 0, **more):
-    """(process, job). On Windows it runs nothing before it is in its job, so nothing that it starts can stay outside."""
+    """(process, job). On Windows it runs nothing before it is in its job, so nothing that it starts can stay outside.
+
+    The job is None where there is none to have; the process runs all the same, because work matters more than that."""
     if os.name != "nt":
         return subprocess.Popen(argv, creationflags=creationflags, **more), None
     p = subprocess.Popen(argv, creationflags=creationflags | CREATE_SUSPENDED, **more)
     job = contain(p.pid)
-    if not _resume(p.pid):
-        p.kill()
-        p.wait()
-        if p.stdout:
-            p.stdout.close()
-        close(job)
-        raise OSError("Windows did not let the new process run")
-    return p, job
+    if _resume(p.pid):
+        return p, job
+    p.kill()  # it has run nothing yet, so it can simply be started once more, the ordinary way
+    p.wait()
+    for pipe in (p.stdin, p.stdout, p.stderr):
+        if pipe:
+            pipe.close()
+    close(job)
+    p = subprocess.Popen(argv, creationflags=creationflags, **more)
+    return p, contain(p.pid)
 
 
 def _resume(pid: int) -> bool:

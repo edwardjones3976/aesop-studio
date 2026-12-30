@@ -351,11 +351,10 @@ def _contained(argv: list[str], timeout: int, cwd: str | None = None, input_text
     from . import winjob
     env = {k: v for k, v in os.environ.items() if k.upper() not in BILLING_ENV}
     try:
-        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+        p, job = winjob.start(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
     except OSError as e:
         return -1, str(e)
-    job = winjob.contain(p.pid)
     try:
         try:
             out, _ = p.communicate(input_text.encode("utf-8") if input_text is not None else None, timeout=timeout)

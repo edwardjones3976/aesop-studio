@@ -813,16 +813,17 @@ class Supervisor:
                 try:
                     # Claude Code-based routes write banners/diagnostics to stderr: keep them out of the answer.
                     errf = open(out_path + ".err", "wb") if route_id in SEPARATE_STDERR_ROUTES else None
-                    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=errf if errf else subprocess.STDOUT, creationflags=NEW_GROUP,
-                                            start_new_session=os.name != "nt", env=env)
-                    if errf:
-                        errf.close()  # the child holds its own handle
+                    try:  # the job holds the whole tree, including detached descendants
+                        proc, job = winjob.start(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                 stderr=errf if errf else subprocess.STDOUT, creationflags=NEW_GROUP,
+                                                 start_new_session=os.name != "nt", env=env)
+                    finally:
+                        if errf:
+                            errf.close()  # the child holds its own handle
                 except OSError as e:
                     if mode == "chat":
                         _remove_chat_dir(cwd)
                     return self._end(tid, "FAILED", lid, 0, error=f"launch failed: {e}")
-                job = winjob.contain(proc.pid)  # whole-tree containment, including detached descendants
                 # Register under the same lock we re-check cancel on, so Stop between check and
                 # registration cannot leave a live child unmarked.
                 with self.lock:

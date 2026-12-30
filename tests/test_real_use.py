@@ -307,14 +307,35 @@ class TestProjects(Base):
         self.assertTrue(self.ended(pid))
 
     @unittest.skipUnless(os.name == "nt", "only Windows starts them paused")
-    def test_a_test_run_that_windows_does_not_let_go_on_leaves_nothing_behind(self):
+    def test_a_program_that_windows_does_not_let_go_on_is_started_the_ordinary_way(self):
         self.write("test_a.py")
         pids, real = [], testrun.winjob.contain
         with mock.patch.object(testrun.winjob, "contain", lambda pid: pids.append(pid) or real(pid)), \
                 mock.patch.object(testrun.winjob, "_resume", return_value=False):
-            r = testrun.run(str(self.root))
-        self.assertEqual((r["state"], r["note"]), ("ERROR", "could not start: OSError"))
-        self.assertTrue(self.ended(pids[0]))
+            self.assertEqual(testrun.run(str(self.root))["state"], "PASSED")
+            t = self.run_child("import sys; print(sys.stdin.read())")
+        self.assertEqual((t["state"], self.sup.output(t["id"])[0].strip()), ("COMPLETED", "do it"))
+        self.assertEqual(len(pids), 4)  # each was started twice
+        for pid in pids:
+            self.assertTrue(self.ended(pid))
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
+    def test_what_a_program_starts_at_once_ends_with_it(self):
+        """Its job is made slowly here. A program that was already running would have started its child outside of it."""
+        code = ("import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', \"import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(90)\"], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x200)\n"
+                "time.sleep(1.5)\n") % str(self.root / "pid.txt")
+        self.write("test_starts.py", code + "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
+        real = testrun.winjob.contain
+        ways = {"task": lambda: self.run_child(code)["state"], "test run": lambda: testrun.run(str(self.root))["state"],
+                "check of a provider": lambda: providers._contained([sys.executable, "-c", code], 30)[0]}
+        with mock.patch.object(testrun.winjob, "contain", lambda pid: time.sleep(1) or real(pid)):
+            for name, way in ways.items():
+                with self.subTest(name):
+                    (self.root / "pid.txt").unlink(missing_ok=True)
+                    self.assertIn(way(), ("COMPLETED", "PASSED", 0))
+                    self.assertTrue(self.ended(self.stuck_test_runs()))
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
