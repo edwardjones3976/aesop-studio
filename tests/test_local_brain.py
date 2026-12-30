@@ -1155,11 +1155,13 @@ class LocalBrain(unittest.TestCase):
         for said in ('{"pc": false}', '{"pc": "yes"}', "no json", "[]"):  # names a path, but Brain sees no job in it
             answer, log = self.ask(self.CHAT + "[user]\nWhat does cd C:\\Work do?", FAKE_PC=said)
             self.assertEqual(log, ["pc", "sort", "wish"], said)
-        self.assertIn("Never say that you can't open files at all", answer)
+        self.assertIn("say that you can, and ask for the full path", answer)
+        self.assertNotIn("no web, files on disk", answer)
         (self.brain / "conversations.json").unlink()
         answer, log = self.ask(self.CHAT + "[user]\nRead C:\\a.txt", **self.PC)
         self.assertEqual(log, ["sort"])  # no tools on this PC, so nothing is promised
-        self.assertNotIn("You do have tools", answer)
+        self.assertNotIn("goes to your tools", answer)
+        self.assertIn("no web, files on disk", answer)
 
     def test_a_job_on_the_pc_that_fails_says_so_plainly(self):
         self.talker({"event": "stopped", "reason": "The questions are switched off."}, code=1)
