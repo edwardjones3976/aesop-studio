@@ -444,6 +444,8 @@ def _same(a: dict, b: dict) -> bool:
     short = min(len(x), len(y))
     if a["problem"] == b["problem"]:
         return a["line"] == b["line"]
+    if a["line"] and b["line"] and a["line"] != b["line"] or a.get("shown") and b.get("shown") and _plain(a["quote"]) != _plain(b["quote"]):
+        return False  # alike in words, but about different code: a repeat in the list does less harm than a lost issue
     if a.get("last") and not b.get("last"):
         return any(re.search(r"[_\d]", w) for w in x & y) or short >= 4 and len(x & y) >= SAME_LAST * short
     return short >= 4 and len(x & y) >= SAME * short
