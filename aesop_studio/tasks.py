@@ -1085,8 +1085,12 @@ class Supervisor:
             api_ev.set()
             return True
         t = self.get(tid)
-        if not t or t["state"] in TERMINAL:
+        if not t:
             return False
+        if t["state"] in TERMINAL:  # it may have failed and be running again as its automatic retry
+            with self.lock:
+                successor = self.retry_successors.get(tid)
+            return bool(successor) and self.cancel(successor)
         # Remember Stop even when no process is registered (multi-model quota→next-model gap).
         self.cancel_flags.add(tid)
         with self.lock:

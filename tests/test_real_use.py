@@ -328,6 +328,36 @@ class TestRoundtable(Base):
         prompt, _ = broker._fitted("r", {"names": {}}, "antigravity", 60_000, lambda t: "Objective\n" + t)
         self.assertLessEqual(providers.prompt_size("antigravity", prompt), providers.MAX_ARGV_PROMPT)
 
+    def test_stop_reaches_the_retry_of_a_memo_whose_first_try_failed(self):
+        made = []
+
+        def build(route, mode, cwd, last, model, prompt=None, **_more):
+            made.append(1)
+            code = "import sys; print('503 service unavailable', file=sys.stderr); sys.exit(1)" if len(made) == 1 \
+                else "import time; time.sleep(60)"
+            return [sys.executable, "-c", code]
+        broker = roundtable_live.Broker(self.store, self.sup)
+        broker._fitted = lambda *_: ("Write the memo", 0)
+        s = {"rec": {"objective": "x", "deliverable": ""}, "project": self.svc.project(self.pid), "inflight": {},
+             "stop": threading.Event(), "cond": threading.Condition()}
+        ended = []
+        with mock.patch.object(providers, "build_argv", build), mock.patch.object(tasks, "RETRY_ROUTES", {"simulated"}):
+            turn = threading.Thread(target=lambda: ended.append(broker._memo_turn("rt", s, {"name": "Sim", "route_id": "simulated"})))
+            turn.start()
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                tid = s["inflight"].get("memo")
+                last = self.sup.final(tid) if tid else None
+                if last and last["id"] != tid and last["state"] == "RUNNING" and last["pid"]:
+                    break
+                time.sleep(0.05)
+            self.assertEqual((self.sup.get(tid)["state"], last["state"]), ("FAILED", "RUNNING"))
+            with mock.patch.object(broker, "_live", lambda _id: s), mock.patch.object(broker, "status", lambda _id: None):
+                broker.stop("rt")
+            turn.join(15)
+        self.assertFalse(turn.is_alive())
+        self.assertTrue(ended[0][0].startswith("CANCELLED"), ended)
+
     def test_another_speaker_writes_the_memo_when_the_first_can_not(self):
         broker = roundtable_live.Broker.__new__(roundtable_live.Broker)
         broker.store, seen, saved = self.store, [], {}
