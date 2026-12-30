@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["AESOP_SIMULATED_ROUTE"] = "1"
@@ -327,6 +328,27 @@ class TestProjects(Base):
         self.assertEqual(len(pids), 4)  # each was started twice
         for pid in pids:
             self.assertTrue(self.ended(pid))
+
+    def test_a_paused_program_that_can_not_be_ended_does_not_keep_its_job(self):
+        paused = mock.Mock(**{"kill.side_effect": PermissionError("access denied")})
+        with mock.patch.multiple(testrun.winjob, os=SimpleNamespace(name="nt"), contain=mock.Mock(return_value=7),
+                                 subprocess=mock.Mock(**{"Popen.return_value": paused}), _resume=mock.Mock(return_value=False),
+                                 terminate=mock.Mock(return_value=False), close=mock.DEFAULT) as made:
+            with self.assertRaises(PermissionError):
+                testrun.winjob.start(["x"])
+        made["close"].assert_called_once_with(7)
+        self.assertTrue(paused.stdin.close.called and paused.stdout.close.called and paused.stderr.close.called)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
+    def test_closing_the_job_ends_a_paused_program_that_can_not_be_ended(self):
+        pids, real = [], testrun.winjob.contain
+        with mock.patch.multiple(testrun.winjob, contain=lambda pid: pids.append(pid) or real(pid),
+                                 _resume=mock.Mock(return_value=False), terminate=mock.Mock(return_value=False)), \
+                mock.patch.object(subprocess.Popen, "kill", side_effect=PermissionError("access denied")):
+            with self.assertRaises(PermissionError):
+                testrun.winjob.start([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)
+        self.assertEqual(len(pids), 1)
+        self.assertTrue(self.ended(pids[0]))
 
     @unittest.skipUnless(os.name == "nt", "only Windows has jobs")
     def test_what_a_program_starts_at_once_ends_with_it(self):

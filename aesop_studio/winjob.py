@@ -122,12 +122,15 @@ def start(argv: list[str], creationflags: int = 0, **more):
     job = contain(p.pid)
     if _resume(p.pid):
         return p, job
-    p.kill()  # it has run nothing yet, so it can simply be started once more, the ordinary way
-    p.wait()
-    for pipe in (p.stdin, p.stdout, p.stderr):
-        if pipe:
-            pipe.close()
-    close(job)
+    try:  # it has run nothing yet, so it can simply be ended and started once more, the ordinary way
+        if not terminate(job):
+            p.kill()
+        p.wait(10)
+    finally:  # also when Windows refuses to end it: closing its job ends it then
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            if pipe:
+                pipe.close()
+        close(job)
     p = subprocess.Popen(argv, creationflags=creationflags, **more)
     return p, contain(p.pid)
 
