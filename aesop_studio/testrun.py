@@ -121,22 +121,23 @@ def _run(root: str, stop: threading.Event) -> dict:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CI"] = "1"  # otherwise some npm runners wait for changes for ever instead of ending
     from .tasks import kill_tree
-    t0, code, timed_out, text, limit = time.time(), 0, False, "", awake.Limit(TIMEOUT_S)
-    for argv in [cmd["argv"], *cmd.get("more", [])]:
+    t0, code, timed_out, stopped, text, limit = time.time(), 0, False, False, "", awake.Limit(TIMEOUT_S)
+    argvs = [cmd["argv"], *cmd.get("more", [])]
+    for argv in argvs:
         try:
-            p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                 env=env, creationflags=NEW_GROUP, start_new_session=os.name != "nt")
+            p, job = winjob.start(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                  env=env, creationflags=NEW_GROUP, start_new_session=os.name != "nt")
         except OSError as e:
             return {"state": "ERROR", "label": cmd["label"], "note": f"could not start: {type(e).__name__}"}
-        job, out = winjob.contain(p.pid), b""
+        out = b""
         try:
             while True:
                 try:
                     out, _ = p.communicate(timeout=0.5)
                     break
                 except subprocess.TimeoutExpired:
-                    timed_out = limit.left() <= 0
-                if timed_out or stop.is_set():
+                    timed_out, stopped = limit.left() <= 0, stop.is_set()
+                if timed_out or stopped:
                     winjob.terminate(job) or kill_tree(p.pid)
                     try:
                         out, _ = p.communicate(timeout=10)
@@ -146,7 +147,7 @@ def _run(root: str, stop: threading.Event) -> dict:
         finally:
             winjob.close(job)  # ends what the tests left running
         text += redact((out or b"").decode("utf-8", "replace")) + "\n"
-        if stop.is_set():
+        if stopped or stop.is_set() and argv is not argvs[-1]:  # a run that was done by then keeps its result
             return {"state": "STOPPED", "label": cmd["label"], "note": "you stopped them", "duration_s": round(time.time() - t0, 1),
                     "output": text[-OUTPUT_TAIL:]}
         if timed_out:

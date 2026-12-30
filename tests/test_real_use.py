@@ -276,9 +276,27 @@ class TestProjects(Base):
         self.assertIn("the owner stopped them", team._tests_text(tests))
         self.assertTrue(self.ended(pid))
 
+    def test_a_stop_that_comes_too_late_keeps_the_result(self):
+        stop = threading.Event()
+        stop.set()  # pressed while the last tests end by themselves
+        self.write("test_a.py")
+        real = testrun.winjob.start
+
+        def done_at_once(*a, **k):
+            p, job = real(*a, **k)
+            p.wait(30)
+            return p, job
+        with mock.patch.object(testrun.winjob, "start", side_effect=done_at_once) as start:
+            self.assertEqual(testrun.run(str(self.root), stop)["state"], "PASSED")
+            self.write("tests/test_b.py")
+            self.assertEqual(testrun.run(str(self.root), stop)["state"], "STOPPED")  # there was more to run
+        self.assertEqual(start.call_count, 2)
+
     @unittest.skipUnless(os.name == "nt", "only Windows ends them with Studio")
     def test_a_test_run_ends_when_studio_goes_down(self):
-        self.write("test_stuck.py", self.STUCK)
+        """Also what a test has started, which is the process that is looked at here."""
+        (self.tmp / "child.py").write_text(self.STUCK, encoding="utf-8")
+        self.write("test_stuck.py", f"import subprocess, sys\nsubprocess.run([sys.executable, {str(self.tmp / 'child.py')!r}])\n")
         studio = subprocess.Popen([sys.executable, "-c", f"from aesop_studio import testrun; testrun.run({str(self.root)!r})"],
                                   cwd=Path(__file__).resolve().parent.parent)
         try:
