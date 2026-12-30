@@ -136,17 +136,21 @@ def _change_files(root: str, changed: dict | None) -> tuple[str, list[tuple[str,
         if why:
             (named if why in ("generated", "not text", "a link") else unread).append(f"{f} ({why})")
         else:
-            files.append((f, redact(body)))
+            # An indented heading such as "=== Usage ===" can't be taken for the start of another file.
+            files.append((f, re.sub(r"(?m)^(?==== )", " ", redact(body, keep_lines=True))))
 
     try:
         inside = _git(root, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true" and not _own_programs(root)
         if inside:
-            diff = _git(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty",
-                        "--src-prefix=a/", "--dst-prefix=b/", "HEAD").stdout
+            ask = ("-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty",
+                   "--src-prefix=a/", "--dst-prefix=b/")
+            diff = _git(root, *ask, "HEAD").stdout
+            names = [f for f in _git(root, *ask, "--name-only", "-z", "HEAD").stdout.split("\0") if f]
             new = [f for f in _git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if f]
-            for part in re.split(r"(?m)^(?=diff --git )", diff):
-                if part.strip():
-                    add(part.split("\n", 1)[0].rsplit(" b/", 1)[-1].strip('"'), part)
+            pieces = [part for part in re.split(r"(?m)^(?=diff --git )", diff) if part.strip()]
+            for n, part in enumerate(pieces):
+                name = names[n] if len(names) == len(pieces) else part.split("\n", 1)[0].rsplit(" b/", 1)[-1].strip('"')
+                add(name, part, "not text" if re.search(r"(?m)^Binary files .* differ$", part.split("\n@@", 1)[0]) else "")
             for f in new:
                 body, why = _read(root, f)
                 add(f, f"--- /dev/null\n+++ b/{f}  (new, untracked)\n" + "\n".join("+" + l for l in body.split("\n")), why)
@@ -377,55 +381,51 @@ def _plain(line: str) -> str:
     return "".join(line.split()).replace("\\", "")
 
 
-def _where(body: str, quote: str) -> tuple[list[int], bool]:
-    """The numbers of the lines that hold the quote, as in the file; for a diff, as in the new file. Also whether a line
-    that the diff removed holds it: that line is not in the file any more."""
+def _lines(body: str, diff: bool):
+    """(number in the file, text, removed) for every line shown of a file; a diff's numbers are those of the new file."""
+    if not diff:
+        yield from ((n, line, False) for n, line in enumerate(body.split("\n"), 1))
+        return
+    # A file that git does not know yet has two lines of heading and no "@@".
+    number, inside = 1, body.startswith("--- /dev/null\n")
+    for line in body.split("\n")[2 if inside else 0:]:
+        if hunk := re.match(r"@@ -\S+ \+(\d+)", line):
+            number, inside = int(hunk[1]), True
+        elif inside and line[:1] in ("+", "-", " ", ""):  # not git's own "\\ No newline at end of file"
+            yield number, line[1:], line[:1] == "-"
+            number += line[:1] != "-"
+
+
+def _where(body: str, quote: str, diff: bool) -> tuple[list[int], bool]:
+    """The numbers of the lines that hold the quote, and whether a line that the change removed holds it: that one is not
+    in the file any more. A quote from a diff can start with the diff's own + or -."""
     wanted = max((_plain(x) for x in quote.split("\n")), key=len)
-    if len(wanted) < 6:  # a lone bracket or "else:" is on every page
-        return [], False
-    diff = body.startswith(("diff --git ", "--- /dev/null\n"))
-    also = _plain(re.sub(r"^\s*[+-]", "", quote)) if diff and "\n" not in quote else wanted
-    found, removed, number = [], False, 1
-    for n, line in enumerate(body.split("\n")):
-        if diff and (hunk := re.match(r"@@ -\S+ \+(\d+)", line)):
-            number = int(hunk[1])
-            continue
-        if diff and n < 2 and line.startswith(("--- ", "+++ ")):
-            continue
-        if diff and line.startswith("\\ No newline"):  # git's remark, no line of the file
-            continue
-        plain = _plain(line)
-        gone = diff and line.startswith("-")
-        if wanted in plain or len(also) >= 6 and also in plain:
-            if gone:
-                removed = True
-            else:
-                found.append(number)
-        number += not gone
-    return found, removed
+    either = {wanted, wanted[1:] if diff and wanted[:1] in ("+", "-") else wanted}
+    either = {w for w in either if len(w) >= 6}  # a lone bracket or "else:" is on every page
+    hits = [(n, gone) for n, line, gone in _lines(body, diff) if any(w in _plain(line) for w in either)]
+    return [n for n, gone in hits if not gone], any(gone for _, gone in hits)
 
 
-def _check(issue: dict, files: list[tuple[str, str]], cut: set[str]) -> dict:
+def _check(issue: dict, files: list[tuple[str, str]], cut: set[str], diff: bool) -> dict:
     """The issue with its real line, and `shown`: whether the line it quotes is in the change. A reviewer can make up both.
     `cut` are the files that were reviewed in pieces, where "it ends abruptly" is most likely Studio's own cut."""
     name = issue["file"].replace("\\", "/").removeprefix("./")
     mine = ([f for f in files if f[0] == name]
             or [f for f in files if name and (f[0].endswith("/" + name) or name.endswith("/" + f[0]))])
-    out, quote = {**issue, "shown": False}, issue.get("quote") or ""
-    for file, body in mine or files:
-        lines, removed = _where(body, quote) if quote else ([], False)
-        if removed and not lines:
-            out.update(file=file, line=None, removed=True)
-            break
-        if lines:
-            near = issue["line"]
-            out.update(file=file, shown=True, line=min(lines, key=lambda n: abs(n - near)) if near else lines[0] if len(lines) == 1 else None)
-            break
-    else:
-        if not mine or issue["line"] and all(issue["line"] > body.count("\n") + 1 for _, body in mine):
+    out, quote, near = {**issue, "shown": False}, issue.get("quote") or "", issue["line"]
+    found = [(file, *_where(body, quote, diff)) for file, body in mine or files] if quote else []
+    now, before = [f for f in found if f[1]], [f for f in found if f[2]]
+    if len(now) == 1:  # with the same line in several files, nobody knows which one is meant
+        file, lines, _ = now[0]
+        out.update(file=file, shown=True, line=min(lines, key=lambda n: abs(n - near)) if near else lines[0] if len(lines) == 1 else None)
+    elif len(before) == 1 and not now:
+        out.update(file=before[0][0], line=None, removed=True)
+    elif len(mine) == 1:
+        out["file"] = mine[0][0]
+        if near and near not in {n for n, _, gone in _lines(mine[0][1], diff) if not gone}:
             out["line"] = None
-        if len(mine) == 1:
-            out["file"] = mine[0][0]
+    else:
+        out["line"] = None
     if out["file"] in cut and CUT_OFF.search(issue["problem"]):
         out["shown"] = False
     return out
@@ -461,10 +461,11 @@ def _issues(replies: list[dict]) -> list[dict]:
     return sorted(kept, key=lambda i: (order(i), not i.get("shown", True)))
 
 
-def _merge(replies: list[dict | None], final: dict | None, whole: bool, files=(), parts=(), reviewer: str = "") -> dict:
+def _merge(replies: list[dict | None], final: dict | None, whole: bool, files=(), parts=(), reviewer: str = "",
+           diff: bool = False) -> dict:
     """One result from the parts and the last look. It is an approval only when everything was read and approved."""
     cut = {m[1] for p in parts for m in HEAD.finditer(p) if m[0] != f"=== {m[1]} ==="}
-    every = [{**r, "issues": [_check(i, files, cut) for i in r["issues"]]} for r in [*replies, final] if r]
+    every = [{**r, "issues": [_check(i, files, cut, diff) for i in r["issues"]]} for r in [*replies, final] if r]
     verdicts = {r["verdict"] for r in every}
     verdict = "changes" if "changes" in verdicts else "approve" if whole and verdicts == {"approve"} else "unclear"
     if final or len(replies) == 1:
@@ -668,7 +669,8 @@ def _run_review(store, sup, svc, build_tid: str, stopped) -> dict:
     rec["task_cut"] = [turns.task_shown, task] if turns.task_shown < task else None
     if any(replies):
         rec.update(state="DONE", ended=time.time(), note=pause, can_continue=bool(pause),
-                   **_merge(replies, final, whole=not unread and not pause, files=files, parts=parts, reviewer=reviewer))
+                   **_merge(replies, final, whole=not unread and not pause, files=files, parts=parts, reviewer=reviewer,
+                            diff=kind.startswith("git diff")))
     else:
         rec.update(state="FAILED", note=f"the review stopped: {pause}" if pause == "you stopped it" else pause, ended=time.time(),
                    can_continue=bool(work.get("split")))  # starting over would send the same too long part again

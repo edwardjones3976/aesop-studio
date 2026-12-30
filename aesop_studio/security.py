@@ -54,9 +54,10 @@ _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _PEM_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 
 
-def redact(text: str) -> str:
+def redact(text: str, keep_lines: bool = False) -> str:
+    """keep_lines leaves an empty line for each one a key took up, so that the lines after it keep their numbers."""
     for p in _SECRET_PATTERNS:
-        text = p.sub("[REDACTED]", text)
+        text = p.sub((lambda m: "[REDACTED]" + "\n" * m[0].count("\n")) if keep_lines else "[REDACTED]", text)
     return _URL_USERINFO.sub(r"\1[REDACTED]@", text)
 
 

@@ -787,27 +787,73 @@ class TestLongReviews(unittest.TestCase):
         _, sup = self.review(lambda p, n: ("COMPLETED", APPROVE))
         self.assertIn("never report code as incomplete, missing or ending abruptly", sup.turns[0])
 
+    def checked(self, files, cut=(), diff=False, **issue):
+        i = team._check({"file": "a.py", "line": None, "quote": "", "problem": "p", **issue}, files, set(cut), diff)
+        return i["file"], i["line"], i["shown"]
+
     def test_an_issue_counts_only_with_a_line_of_the_change(self):
         code = "import os\n\ndef run(x):\n    return os.system(x)\n"
-        diff = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -10,2 +20,2 @@ def g():\n keep = 1\n-old = 2\n+value = eval(x)\n"
-        files = [("src/a.py", code), ("b.py", diff)]
-
-        def checked(cut=(), **issue):
-            i = team._check({"file": "a.py", "line": None, "quote": "", "problem": "p", **issue}, files, set(cut))
-            return i["file"], i["line"], i["shown"]
-        self.assertEqual(checked(quote="return  os.system(x)", line=10 ** 15), ("src/a.py", 4, True))
-        self.assertEqual(checked(file="b.py", quote="+value = eval(x)"), ("b.py", 21, True))
-        self.assertEqual(checked(file="b.py", quote="-old = 2", line=20), ("b.py", None, False))
-        self.assertEqual(checked(quote="subprocess.run(x)", line=3), ("src/a.py", 3, False))
-        self.assertEqual(checked(line=10 ** 15), ("src/a.py", None, False))
-        self.assertEqual(checked(quote=")", line=2), ("src/a.py", 2, False))
-        self.assertEqual(checked(["src/a.py"], quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, False))
-        self.assertEqual(checked(quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, True))
+        files = [("src/a.py", code), ("b.py", "keep = 1\n")]
+        self.assertEqual(self.checked(files, quote="return  os.system(x)", line=10 ** 15), ("src/a.py", 4, True))
+        self.assertEqual(self.checked(files, quote="subprocess.run(x)", line=3), ("src/a.py", 3, False))
+        self.assertEqual(self.checked(files, line=10 ** 15), ("src/a.py", None, False))
+        self.assertEqual(self.checked(files, quote=")", line=2), ("src/a.py", 2, False))
+        self.assertEqual(self.checked(files, ["src/a.py"], quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, False))
+        self.assertEqual(self.checked(files, quote="def run(x):", problem="run ends abruptly"), ("src/a.py", 3, True))
+        self.assertEqual(self.checked(files, file="gone.py", quote="def run(x):"), ("src/a.py", 3, True))
+        files.append(("lib/a.py", code))
+        self.assertEqual(self.checked(files, quote="def run(x):", line=3), ("a.py", None, False), "either file could be meant")
         files.append(("a.py", "\n" + code))
-        self.assertEqual(checked(quote="def run(x):"), ("a.py", 4, True))
-        files.append(("one.py", "diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-first = 1\n"
-                      "\\ No newline at end of file\n+second = 2\n\\ No newline at end of file\n"))
-        self.assertEqual(checked(file="one.py", quote="second = 2"), ("one.py", 1, True))
+        self.assertEqual(self.checked(files, quote="def run(x):"), ("a.py", 4, True))
+        files.append(("fix.patch", "diff --git a/x b/x\n@@ -90 +90 @@\n+patched = 1\n"))
+        self.assertEqual(self.checked(files, file="fix.patch", quote="+patched = 1"), ("fix.patch", 3, True))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_lines_and_names_of_a_git_change_are_the_real_ones(self):
+        repo = self.tmp / "g"
+        text = "".join(f"line number {n} here\n" for n in range(1, 60))
+        before = {"moves.py": text, "gone.py": text + "only_here = 1\n", "crlf.py": text, "caf\u00e9 x.py": text, "a b/c.py": text,
+                  "end.py": "alpha = 1", "note.sql": "-- old comment here\nselect one;\n"}
+        after = {"crlf.py": ("number 7", "number seven"), "caf\u00e9 x.py": ("number 8", "number eight"),
+                 "a b/c.py": ("number 9", "number nine"), "end.py": ("alpha = 1", "beta = 22"),
+                 "note.sql": ("-- old comment here", "++ new comment here")}
+        for name, body in before.items():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(body, encoding="utf-8", newline="\r\n" if name == "crlf.py" else "\n")
+        (repo / "pic.dat").write_bytes(bytes(range(256)))
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", *args],
+                           cwd=repo, check=True, capture_output=True)
+        git("init", "-q")
+        git("config", "core.autocrlf", "false")  # as Studio's own git command sees it on Windows
+        git("add", "-A")
+        git("commit", "-qm", "x")
+        for name, (old, new) in after.items():
+            body = (repo / name).read_bytes().decode("utf-8")
+            (repo / name).write_bytes(body.replace(old, new, 1).encode("utf-8"))
+        (repo / "pic.dat").write_bytes(bytes(range(255, -1, -1)))
+        (repo / "gone.py").unlink()
+        git("mv", "moves.py", "moved.py")
+        (repo / "new.py").write_text("one = 1\ntwo_new = 2\n", encoding="utf-8")
+        _, files, named, unread = team._change_files(str(repo), {})
+        self.assertEqual(sorted(f for f, _ in files), sorted([*after, "gone.py", "moved.py", "new.py"]))
+        self.assertEqual((named, unread), (["pic.dat (not text)"], []))
+        for name, quote, line in (("crlf.py", "line number seven here", 7), ("caf\u00e9 x.py", "+line number eight here", 8),
+                                  ("a b/c.py", "line number nine here", 9), ("end.py", "beta = 22", 1),
+                                  ("note.sql", "++ new comment here", 1), ("new.py", "two_new = 2", 2)):
+            self.assertEqual(self.checked(files, diff=True, file=name, quote=quote), (name, line, True))
+        for name, quote in (("gone.py", "only_here = 1"), ("note.sql", "-- old comment here"), ("end.py", "-alpha = 1")):
+            self.assertEqual(self.checked(files, diff=True, file=name, quote=quote, line=1), (name, None, False))
+        self.assertEqual(self.checked(files, diff=True, file="crlf.py", line=50), ("crlf.py", None, False), "not a line it was shown")
+
+    def test_a_hidden_key_or_a_heading_does_not_shift_the_lines(self):
+        key = "-----BEGIN " + "PRIVATE KEY-----\n" + "A1b2C3d4" * 4 + "\n-----END " + "PRIVATE KEY-----\n"
+        (self.root / "mod 0.py").write_text(key + "=== Usage ===\nlast_line = 5\n", encoding="utf-8")
+        _, files, _, _ = team._change_files(str(self.root), {"added": ["mod 0.py"]})
+        self.assertNotIn("A1b2C3d4", files[0][1])
+        self.assertEqual(self.checked(files, file="mod 0.py", quote="last_line = 5"), ("mod 0.py", 5, True))
+        self.assertEqual(team._names(team._split(files, 5000, 5000, len)[0]), "mod 0.py")
 
     def test_the_owner_picks_a_small_models_findings(self):
         def answer(p, n):
