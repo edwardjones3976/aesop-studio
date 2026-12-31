@@ -513,6 +513,8 @@ class Services:
                              + "]")
         if cid:
             parts.extend(self._history(cid, provider, before, scale))
+        if provider == "local-brain":  # its client finds the latest message by the last such line, and a copied chat can hold one
+            text = re.sub(r"\[user\](?=[\r\n]|\Z)", "[user] ", text)
         parts.append(f"[user]\n{text}")
         if images:
             parts.append(f"[{len(images)} photo{'s' if len(images) > 1 else ''} attached by the user: "
